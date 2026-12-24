@@ -174,6 +174,20 @@ fn platformer_can_be_won() {
     assert!(r.contains("end") && r.contains("goal"), "{r}{}", String::from_utf8(e.run(b"state").text).unwrap());
 }
 
+// The rules shown in AGENTS.md, played to their end.
+#[test]
+fn the_documented_rules_work() {
+    let doc = std::fs::read_to_string("../AGENTS.md").unwrap();
+    let block = doc.split("## Rules by example\n\n```\n").nth(1).unwrap().split("```").next().unwrap();
+    let (head, rules) = block.split_once("\n\n").unwrap();
+    let mut e = Engine::new();
+    good(&mut e, &format!("tags lift enemy\nspawn floor body=static pos=0,-0.5,0 size=40,1,40\n{head}"));
+    good(&mut e, "spawn player #player body=dynamic pos=0,0.5,0 friction=0\nspawn #enemy body=dynamic pos=0,0.5,6\nspawn #enemy body=dynamic pos=0,0.5,9");
+    good(&mut e, rules);
+    let r = good(&mut e, "press fire\nstep 900");
+    assert!(r.contains("end win") && !r.contains("fault"), "{r}");
+}
+
 #[test]
 fn views_agree() {
     let mut e = Engine::new();

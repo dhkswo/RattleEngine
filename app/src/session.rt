@@ -540,10 +540,13 @@ impl App {
         let mut last = b"ok ran=0\n".to_vec();
         let mut ran = 0;
         while ran < n {
-            if let Err(mut r) = self.exchange() {
-                lines.extend_from_slice(&r.text);
-                r.text = lines;
-                return r;
+            match self.exchange() {
+                Ok(news) => lines.extend_from_slice(&news),
+                Err(mut r) => {
+                    lines.extend_from_slice(&r.text);
+                    r.text = lines;
+                    return r;
+                }
             }
             let r = self.engine.run(&one);
             if !r.ok {
@@ -572,16 +575,20 @@ impl App {
     }
 
     // Brings everyone's moves for the next tick into the world. If it fails, it can be called again.
-    fn exchange(&mut self) -> Result<(), Reply> {
+    // Returns what `step` has to print of it.
+    fn exchange(&mut self) -> Result<Vec<u8>, Reply> {
         let tick = self.engine.world.tick;
         let due = tick > 0 && tick % HASH_EVERY == 0;
         let hash = if due { self.hash() } else { Vec::new() };
         let mut lost = false;
-        let mut result = Ok(());
+        let mut result = Ok(Vec::new());
         if let Some(s) = &mut self.session {
             let gathered = if s.me == 1 { s.gather(tick, hash) } else { s.follow(tick, hash) };
             match gathered {
-                Ok(moves) => net::apply(&mut self.engine.world, &moves),
+                Ok(moves) => {
+                    net::apply(&mut self.engine.world, &moves);
+                    result = Ok(farewells(tick + 1, &moves));
+                }
                 Err(Wait::Late) => result = Err(refuse(b"waiting", b"step", b"the others have not stepped; step again")),
                 Err(Wait::Gone) => {
                     lost = true;
@@ -598,6 +605,18 @@ impl App {
         }
         result
     }
+}
+
+fn farewells(tick: i64, moves: &Vec<Move>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < moves.len() {
+        if moves[i].kind == 33 {
+            out.extend_from_slice(format!("ev {tick} log left player={}\n", moves[i].player).as_bytes());
+        }
+        i += 1;
+    }
+    out
 }
 
 // The host's half of joining. False sends the newcomer away.

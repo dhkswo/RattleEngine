@@ -16,7 +16,7 @@ host/target/release/rattle-engine games/courtyard.rw       # runs files, then re
 
 As an MCP server: `rattle-engine --mcp`, run in the folder that holds the games. For Claude Code: `claude mcp add rattle -- PATH/rattle-engine --mcp`. Its tools are `run` (the commands below; `shot - 480 270` returns the picture), `read` and `write`.
 
-On Windows, people use `rattle-studio.exe` (`docs/STUDIO.md`): it shows the game and has a chat with an AI, which reaches the running game through the same three tools. There, the game `main` is the one on screen.
+On Windows, people use `rattle-studio.exe` (`docs/STUDIO.md`): it shows the game and has a chat with an AI, which reaches the running game through the same three tools. There, the game `main` is the one on screen, and several AIs can work at once: the tool `team` shows who is here and carries tasks and messages. Any MCP client joins the open studio with `rattle-studio --mcp`.
 
 `tools/rattle-build.sh` builds the same sources with Rattle's own bootstrap toolchain (x86-64 Linux).
 

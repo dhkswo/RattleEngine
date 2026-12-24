@@ -1,5 +1,5 @@
 // Stands in for Claude Code in tests of the chat window: starts the MCP server that the config names, asks it for the
-// state of the game, adds something to the game on screen, and reports in Claude Code's output format.
+// state of the game, gives a teammate a task if the prompt says `share NAME` and ends one that came to it, adds something to the game on screen, and reports in Claude Code's output format.
 //   cargo build --example fake_claude
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
@@ -37,11 +37,23 @@ fn main() {
     let mut from = BufReader::new(child.stdout.take().unwrap());
     println!(r#"{{"type":"system","subtype":"init","session_id":"fake"}}"#);
     let mut last = String::new();
-    let calls = [
+    let call = |tool: &str, arguments: String| format!(r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#);
+    let mut calls = vec![
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fake","version":"1"}}}"#.to_string(),
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"commands":"spawn tower size=1,6,1 pos=0,3,0 color=0xff3030\nstate @tower"}}}"#.to_string(),
     ];
+    if let Some(name) = prompt.split("share ").nth(1) {
+        calls.push(call("team", format!(r#"{{"doing":"나눠 맡기는 중","task":"벽돌 텍스처를 만들어 줘","to":{}}}"#, quoted(name.trim()))));
+    } else if let Some((_, rest)) = prompt.split_once("] task ")
+        && prompt.contains("is for you")
+    {
+        let id = rest.split(' ').next().unwrap();
+        calls.push(call("team", format!(r#"{{"take":{id},"doing":"벽돌 텍스처"}}"#)));
+        calls.push(call("write", r#"{"path":"games/brick.rw","text":"texture brick 16 { color = 0xb05030; }\n"}"#.into()));
+        calls.push(call("team", format!(r#"{{"done":{id},"result":"games/brick.rw 의 brick"}}"#)));
+    }
     for call in calls {
+        std::thread::sleep(std::time::Duration::from_millis(700));
         writeln!(to, "{call}").unwrap();
         last.clear();
         from.read_line(&mut last).unwrap();

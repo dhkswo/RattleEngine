@@ -9,6 +9,7 @@ mod system;
 mod session;
 mod files;
 mod library;
+mod team;
 mod mcp;
 
 use session::App;
@@ -52,7 +53,7 @@ fn serve(mut server: mcp::Server) {
             buffer = buffer[looked + 1..].to_vec();
             looked = 0;
             if line.len() > 1 {
-                if let Some(mut out) = server.answer(&line) {
+                if let Some(mut out) = server.answer(&line, 1) {
                     out.push(10);
                     print(&out);
                 }
@@ -86,7 +87,9 @@ fn main() -> std::process::ExitCode {
     if serves {
         // stdout is for messages only.
         let _ = std::io::stderr().write_all(&out);
-        serve(mcp::Server::new(app));
+        let mut server = mcp::Server::new(app);
+        let _ = server.team.join(b"AI", b"", false);
+        serve(server);
         return std::process::ExitCode::from(0);
     }
     print(&out);

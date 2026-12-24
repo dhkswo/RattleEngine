@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::chat::{Chat, Settings};
+use crate::chat::{self, Agent, Chat, Settings};
 use crate::data::{self, Field};
 use crate::pack;
 use crate::play::{self, Input, Shared, lock};
@@ -39,8 +39,13 @@ const UNDO: usize = 22;
 const SEND: usize = 30;
 const STOP: usize = 31;
 const FRESH: usize = 32;
+const WHO: usize = 33;
+const ADD: usize = 34;
+const REMOVE: usize = 35;
+const RENAME: usize = 36;
 const SAVE: usize = 40;
 const BROWSE: usize = 41;
+const SIGN_IN: usize = 42;
 const FRAME: u32 = WM_APP + 1;
 
 struct Ui {
@@ -69,10 +74,18 @@ struct Ui {
     told: HWND,
     ask: HWND,
     talk_buttons: Vec<HWND>,
+    who: HWND, // the list: the board, then each AI
+    name: HWND,
+    role: HWND,
+    talks: Vec<(usize, String)>, // what each AI's conversation shows so far, by member
+    listed: Vec<String>,
+    shown: usize, // member whose conversation is on screen, or 0 for the board
+    board: (i64, Vec<(usize, bool)>), // what the board was made from
     settings: HWND,
     instructions: HWND,
     custom: HWND,
     claude: HWND,
+    fps: HWND,
     settings_rest: Vec<HWND>, // labels and buttons, in order
 }
 
@@ -238,12 +251,19 @@ pub fn main(game: Option<String>) {
         let apply = make.button(data, "저장", APPLY);
         let undo = make.button(data, "되돌리기", UNDO);
 
-        let talk = make.window("RattleChat", "AI 대화", s(620), s(720));
+        let talk = make.window("RattleChat", "AI 대화", s(820), s(720));
         let told = make.many_lines(talk, true);
         let ask = make.many_lines(talk, false);
-        let talk_buttons = vec![make.button(talk, "보내기", SEND), make.button(talk, "멈추기", STOP), make.button(talk, "새 대화", FRESH)];
+        let talk_buttons = vec![make.button(talk, "보내기", SEND), make.button(talk, "멈추기", STOP), make.button(talk, "새 대화", FRESH),
+            make.button(talk, "AI 추가", ADD), make.button(talk, "AI 빼기", REMOVE), make.button(talk, "바꾸기", RENAME),
+            make.control(talk, "STATIC", "이름", 0, 0), make.control(talk, "STATIC", "역할", 0, 0)];
+        let who = make.control(talk, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | WS_BORDER | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32, WHO);
+        let name = make.one_line(talk);
+        let role = make.one_line(talk);
+        SendMessageW(role, EM_SETCUEBANNER, 1, wide("예: 맵을 만든다. 비워 두어도 됩니다").as_ptr() as LPARAM);
+        SendMessageW(ask, EM_SETCUEBANNER, 1, wide("게임에 대해 부탁해 보세요").as_ptr() as LPARAM);
 
-        let options = make.window("RattleSettings", "설정", s(640), s(560));
+        let options = make.window("RattleSettings", "설정", s(700), s(620));
         let label = |t: &str| make.control(options, "STATIC", t, 0, 0);
         let settings_rest = vec![
             label("개인 지침 (AI가 대화할 때마다 따릅니다. 예: 존댓말로 짧게 답해 줘)"),
@@ -251,10 +271,16 @@ pub fn main(game: Option<String>) {
             make.button(options, "찾기", BROWSE),
             label("Claude Code 파일의 위치 (비워 두면 자동으로 찾습니다)"),
             make.button(options, "저장", SAVE),
+            label("최대 FPS (10에서 500, 0은 무제한. 높이면 움직임이 부드러워지고, 느린 PC에서는 그만큼 그림이 흐려집니다)"),
+            make.button(options, "Claude 로그인", SIGN_IN),
         ];
         let instructions = make.many_lines(options, false);
         let custom = make.one_line(options);
         let claude = make.one_line(options);
+        let fps = make.one_line(options);
+        let most = play::read_fps(&settings.read("max-fps.txt")).unwrap_or(60);
+        shared.max_fps.store(packed.as_ref().map_or(most, |p| p.fps), Ordering::Relaxed);
+        set_text(fps, &most.to_string());
         set_text(instructions, &lines(&settings.read("instructions.md")));
         set_text(custom, settings.read("custom.txt").trim());
         set_text(claude, settings.read("claude-path.txt").trim());
@@ -264,9 +290,9 @@ pub fn main(game: Option<String>) {
         UI.set(Some(Ui {
             shared: shared.clone(), chat, dpi, packed: is_packed, shipping: is_packed, old_place: zeroed(), main, view, buttons,
             status, log, command, data, list, meaning, value, apply, undo, fields: Vec::new(), path: String::new(), history: Vec::new(), talk, told, ask,
-            talk_buttons, settings: options, instructions, custom, claude, settings_rest,
+            talk_buttons, who, name, role, talks: Vec::new(), listed: Vec::new(), shown: usize::MAX, board: (-1, Vec::new()), settings: options, instructions, custom, claude, fps, settings_rest,
         }));
-        append(told, "게임에 대해 무엇이든 부탁해 보세요. 예: 꼬리잡기 게임에 점프대를 두 개 놓아 줘\n이 PC에 설치되어 있고 로그인된 Claude Code가 답합니다.\n");
+        choose_ai(1);
         if let Some(p) = packed {
             set_text(main, &p.name);
             shared.send(Input::Packed(p));
@@ -421,8 +447,8 @@ fn ship(on: bool) {
 }
 
 fn refresh_status() {
-    let Some((shared, chat, status, log, told, run, main, packed, send_button)) = with(|u| {
-        (u.shared.clone(), u.chat.clone(), u.status, u.log, u.told, u.buttons[1], u.main, u.packed, u.talk_buttons[0])
+    let Some((shared, chat, status, log, run, main, packed)) = with(|u| {
+        (u.shared.clone(), u.chat.clone(), u.status, u.log, u.buttons[1], u.main, u.packed)
     }) else {
         return;
     };
@@ -441,9 +467,7 @@ fn refresh_status() {
     let news = std::mem::take(&mut *lock(&shared.log));
     append(log, &news);
     if let Some(chat) = chat {
-        let news = std::mem::take(&mut *lock(&chat.log));
-        append(told, &news);
-        unsafe { EnableWindow(send_button, !chat.busy.load(Ordering::Relaxed) as i32) };
+        refresh_talk(&chat);
     }
 }
 
@@ -540,7 +564,7 @@ fn export(main: HWND, shared: &Shared) {
     if game.is_empty() {
         return message(main, "먼저 게임을 열어 주세요.");
     }
-    let made = pack::collect(&game, &custom).and_then(|p| {
+    let made = pack::collect(&game, &custom, shared.max_fps.load(Ordering::Relaxed)).and_then(|p| {
         let exe = std::fs::read(std::env::current_exe()?)?;
         Ok((p.name.clone(), pack::pack(&exe, &p)))
     });
@@ -667,6 +691,7 @@ fn apply() {
     let before = std::fs::read(&path).unwrap_or_default();
     match data::save(&path, &custom, &field, &text_of(value)) {
         Ok(()) => {
+            lock(&shared.server).team.has_written(crate::team::PERSON, path.as_bytes());
             with(|u| u.history.push((path, before)));
             fill(true);
             shared.send(Input::Restart);
@@ -683,6 +708,7 @@ fn undo() {
     let Some((shared, meaning, last)) = with(|u| (u.shared.clone(), u.meaning, u.history.pop())) else { return };
     match last {
         Some((path, bytes)) if std::fs::write(&path, &bytes).is_ok() => {
+            lock(&shared.server).team.has_written(crate::team::PERSON, path.as_bytes());
             fill(true);
             shared.send(Input::Restart);
             set_text(meaning, "마지막으로 저장한 것을 되돌렸습니다.");
@@ -732,38 +758,197 @@ unsafe extern "system" fn data_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
 
 // ---- the chat ----
 
-fn send() {
-    let Some((Some(chat), ask)) = with(|u| (u.chat.clone(), u.ask)) else { return };
-    let text = text_of(ask).replace("\r\n", "\n");
-    if !text.trim().is_empty() && !chat.busy.load(Ordering::Relaxed) {
-        set_text(ask, "");
-        chat.ask(text.trim().to_string());
+const HELLO: &str = "게임에 대해 무엇이든 부탁해 보세요. 예: 꼬리잡기 게임에 점프대를 두 개 놓아 줘\n이 PC에 설치되어 있고 로그인된 Claude Code가 답합니다.\n\"AI 추가\"로 여러 AI를 동시에 쓸 수 있습니다. 서로 일을 나누고 결과를 알립니다. 사용량도 AI 수만큼 늘어납니다.\n";
+
+fn agent_of(chat: &Chat, member: usize) -> Option<Arc<Agent>> {
+    lock(&chat.agents).iter().find(|a| a.member == member).cloned()
+}
+
+// Shows the board (0) or the conversation with an AI.
+fn choose_ai(member: usize) {
+    let Some((Some(chat), told, name, role, buttons, text)) = with(|u| {
+        u.shown = member;
+        u.board.0 = -1;
+        (u.chat.clone(), u.told, u.name, u.role, u.talk_buttons.clone(), u.talks.iter().find(|t| t.0 == member).map(|t| t.1.clone()))
+    }) else {
+        return;
+    };
+    let about = {
+        let server = lock(&chat.shared.server);
+        server.team.members.get(member).filter(|_| member > 0).map(|m| (String::from_utf8_lossy(&m.name).into_owned(), String::from_utf8_lossy(&m.role).into_owned()))
+    };
+    unsafe {
+        for w in [name, role, buttons[5], buttons[1], buttons[2], buttons[4]] {
+            EnableWindow(w, about.is_some() as i32);
+        }
     }
+    let (n, r) = about.unwrap_or_default();
+    set_text(name, &n);
+    set_text(role, &r);
+    set_text(told, &lines(&text.unwrap_or_else(|| if member > 0 { HELLO.into() } else { String::new() })));
+    unsafe {
+        let end = GetWindowTextLengthW(told);
+        SendMessageW(told, EM_SETSEL, end as usize, end as isize);
+        SendMessageW(told, EM_SCROLLCARET, 0, 0);
+    }
+    refresh_talk(&chat);
+}
+
+fn refresh_talk(chat: &Chat) {
+    let agents = lock(&chat.agents).clone();
+    let busy: Vec<(usize, bool)> = agents.iter().map(|a| (a.member, a.busy.load(Ordering::Relaxed))).collect();
+    let Some((told, who, shown, listed, board)) = with(|u| (u.told, u.who, u.shown, u.listed.clone(), u.board.clone())) else { return };
+    for a in &agents {
+        let news = std::mem::take(&mut *lock(&a.log));
+        if news.is_empty() {
+            continue;
+        }
+        with(|u| {
+            let at = u.talks.iter().position(|t| t.0 == a.member).unwrap_or_else(|| {
+                u.talks.push((a.member, HELLO.into()));
+                u.talks.len() - 1
+            });
+            let talk = &mut u.talks[at].1;
+            talk.push_str(&news);
+            if talk.len() > 400_000 {
+                let cut = (200_000..).find(|i| talk.is_char_boundary(*i)).unwrap_or(0);
+                talk.drain(..cut);
+            }
+        });
+        if a.member == shown {
+            append(told, &news);
+        }
+    }
+    // The game thread lets go of the server between two pictures. Commands on screen may hold it for long, and then the names can wait.
+    let until = std::time::Instant::now() + Duration::from_millis(40);
+    let server = loop {
+        match chat.shared.server.try_lock() {
+            Ok(server) => break server,
+            Err(_) if std::time::Instant::now() < until => std::thread::yield_now(),
+            Err(_) => return,
+        }
+    };
+    let names: Vec<String> = std::iter::once("전체 현황".to_string()).chain(busy.iter().map(|(m, b)| {
+        format!("{}{}", if *b { "● " } else { "   " }, String::from_utf8_lossy(&server.team.members[*m].name))
+    })).collect();
+    let now = (server.team.changes, busy.clone());
+    let text = if shown == 0 && now != board { Some(chat::board(&server.team, &busy)) } else { None };
+    drop(server);
+    if let Some(text) = text {
+        with(|u| u.board = now);
+        unsafe {
+            let line = SendMessageW(told, EM_GETFIRSTVISIBLELINE, 0, 0);
+            set_text(told, &lines(&text));
+            SendMessageW(told, EM_LINESCROLL, 0, line);
+        }
+    }
+    unsafe {
+        if names != listed {
+            SendMessageW(who, WM_SETREDRAW, 0, 0);
+            SendMessageW(who, LB_RESETCONTENT, 0, 0);
+            for n in &names {
+                SendMessageW(who, LB_ADDSTRING, 0, wide(n).as_ptr() as LPARAM);
+            }
+            SendMessageW(who, WM_SETREDRAW, 1, 0);
+            InvalidateRect(who, null(), 1);
+            with(|u| u.listed = names);
+        }
+        let at = busy.iter().position(|b| b.0 == shown).map_or(0, |i| i + 1);
+        if SendMessageW(who, LB_GETCURSEL, 0, 0) != at as isize {
+            SendMessageW(who, LB_SETCURSEL, at, 0);
+        }
+    }
+}
+
+// To the AI on screen, or from the board to all of them.
+fn send() {
+    let Some((Some(chat), ask, shown)) = with(|u| (u.chat.clone(), u.ask, u.shown)) else { return };
+    let text = text_of(ask).replace("\r\n", "\n");
+    if text.trim().is_empty() {
+        return;
+    }
+    let agent = agent_of(&chat, shown);
+    if shown > 0 && agent.is_none() {
+        return;
+    }
+    set_text(ask, "");
+    chat.tell(agent.as_ref(), text.trim());
 }
 
 unsafe extern "system" fn chat_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     unsafe {
         match m {
             WM_SIZE => {
-                if let Some((told, ask, buttons, dpi)) = with(|u| (u.told, u.ask, u.talk_buttons.clone(), u.dpi)) {
+                if let Some((told, ask, buttons, who, name, role, dpi)) =
+                    with(|u| (u.told, u.ask, u.talk_buttons.clone(), u.who, u.name, u.role, u.dpi))
+                {
                     let (wide, high) = ((b & 0xffff) as i32, (b >> 16 & 0xffff) as i32);
                     let s = |n: i32| n * dpi / 96;
-                    place(told, s(8), s(8), wide - s(16), high - s(120));
-                    place(ask, s(8), high - s(104), wide - s(112), s(96));
-                    for (i, button) in buttons.iter().enumerate() {
+                    let left = s(168);
+                    place(who, s(8), s(8), left - s(16), high - s(54));
+                    place(buttons[3], s(8), high - s(38), s(74), s(30));
+                    place(buttons[4], s(86), high - s(38), s(74), s(30));
+                    place(buttons[6], left, s(13), s(32), s(20));
+                    place(name, left + s(34), s(8), s(110), s(26));
+                    place(buttons[7], left + s(154), s(13), s(32), s(20));
+                    place(role, left + s(188), s(8), wide - left - s(276), s(26));
+                    place(buttons[5], wide - s(80), s(7), s(72), s(28));
+                    place(told, left, s(42), wide - left - s(8), high - s(154));
+                    place(ask, left, high - s(104), wide - left - s(104), s(96));
+                    for (i, button) in buttons.iter().take(3).enumerate() {
                         place(*button, wide - s(96), high - s(104) + i as i32 * s(33), s(88), s(29));
                     }
                 }
             }
+            WM_COMMAND if a & 0xffff == WHO && a >> 16 == LBN_SELCHANGE as usize => {
+                let Some((Some(chat), who)) = with(|u| (u.chat.clone(), u.who)) else { return 0 };
+                let at = SendMessageW(who, LB_GETCURSEL, 0, 0);
+                let member = lock(&chat.agents).get((at - 1).max(-1) as usize).map_or(0, |a| a.member);
+                choose_ai(if at > 0 { member } else { 0 });
+            }
             WM_COMMAND if b != 0 && a >> 16 == 0 => {
-                let Some(Some(chat)) = with(|u| u.chat.clone()) else { return 0 };
+                let Some((Some(chat), shown, name, role)) = with(|u| (u.chat.clone(), u.shown, u.name, u.role)) else { return 0 };
+                let agent = agent_of(&chat, shown);
                 match a & 0xffff {
                     SEND => send(),
-                    STOP => chat.stop(),
+                    STOP => {
+                        agent.inspect(|a| a.stop());
+                    }
                     FRESH => {
-                        chat.stop();
-                        chat.forget();
-                        chat.say("\n──── 새 대화 ────\n");
+                        if let Some(a) = agent {
+                            a.stop();
+                            a.forget();
+                            a.say("\n──── 새 대화 ────\n");
+                        }
+                    }
+                    ADD => {
+                        let n = lock(&chat.agents).len() + 1;
+                        match chat.add(&format!("AI {n}"), "") {
+                            Some(a) => {
+                                chat.save_team();
+                                choose_ai(a.member);
+                                SetFocus(role);
+                            }
+                            None => message(w, &format!("AI는 {}개까지 둘 수 있습니다.", chat::MOST_AGENTS)),
+                        }
+                    }
+                    REMOVE => {
+                        if lock(&chat.agents).len() < 2 {
+                            message(w, "마지막 AI는 뺄 수 없습니다.");
+                        } else if let Some(a) = agent {
+                            chat.remove(&a);
+                            with(|u| u.talks.retain(|t| t.0 != shown));
+                            chat.save_team();
+                            choose_ai(0);
+                        }
+                    }
+                    RENAME => {
+                        if let Some(a) = agent {
+                            chat.change(&a, &text_of(name), &text_of(role));
+                            chat.save_team();
+                            a.say("\n[이름과 역할을 바꿨습니다. 다음 말부터 적용됩니다.]\n");
+                            choose_ai(shown);
+                        }
                     }
                     _ => {}
                 }
@@ -783,19 +968,22 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
     unsafe {
         match m {
             WM_SIZE => {
-                if let Some((instructions, custom, claude, rest, dpi)) =
-                    with(|u| (u.instructions, u.custom, u.claude, u.settings_rest.clone(), u.dpi))
+                if let Some((instructions, custom, claude, fps, rest, dpi)) =
+                    with(|u| (u.instructions, u.custom, u.claude, u.fps, u.settings_rest.clone(), u.dpi))
                 {
                     let (wide, high) = ((b & 0xffff) as i32, (b >> 16 & 0xffff) as i32);
                     let s = |n: i32| n * dpi / 96;
                     let full = wide - s(16);
                     place(rest[0], s(8), s(8), full, s(20));
-                    place(instructions, s(8), s(30), full, high - s(206));
+                    place(instructions, s(8), s(30), full, high - s(266));
+                    place(rest[5], s(8), high - s(226), full, s(20));
+                    place(fps, s(8), high - s(204), s(80), s(26));
                     place(rest[1], s(8), high - s(166), full, s(20));
                     place(custom, s(8), high - s(144), full - s(78), s(26));
                     place(rest[2], wide - s(78), high - s(145), s(70), s(28));
                     place(rest[3], s(8), high - s(106), full, s(20));
-                    place(claude, s(8), high - s(84), full, s(26));
+                    place(claude, s(8), high - s(84), full - s(128), s(26));
+                    place(rest[6], wide - s(128), high - s(85), s(120), s(28));
                     place(rest[4], wide - s(98), high - s(44), s(90), s(32));
                 }
             }
@@ -813,9 +1001,16 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                     }
                 }
             }
+            WM_COMMAND if a & 0xffff == SIGN_IN => {
+                if let Some(Some(chat)) = with(|u| u.chat.clone()) {
+                    if let Err(why) = chat::sign_in(&chat.settings) {
+                        message(w, &why);
+                    }
+                }
+            }
             WM_COMMAND if a & 0xffff == SAVE => {
-                let Some((Some(chat), shared, instructions, custom, claude)) =
-                    with(|u| (u.chat.clone(), u.shared.clone(), u.instructions, u.custom, u.claude))
+                let Some((Some(chat), shared, instructions, custom, claude, fps)) =
+                    with(|u| (u.chat.clone(), u.shared.clone(), u.instructions, u.custom, u.claude, u.fps))
                 else {
                     return 0;
                 };
@@ -824,7 +1019,13 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                     message(w, "Custom 폴더가 없습니다. 있는 폴더를 골라 주세요.");
                     return 0;
                 }
+                let Some(most) = play::read_fps(&text_of(fps)) else {
+                    message(w, "최대 FPS는 10에서 500 사이의 숫자이거나, 무제한을 뜻하는 0이어야 합니다.");
+                    return 0;
+                };
+                shared.max_fps.store(most, Ordering::Relaxed);
                 let done = chat.settings.write("instructions.md", &text_of(instructions).replace("\r\n", "\n")).is_ok()
+                    && chat.settings.write("max-fps.txt", &most.to_string()).is_ok()
                     && chat.settings.write("custom.txt", &folder).is_ok()
                     && chat.settings.write("claude-path.txt", text_of(claude).trim()).is_ok();
                 let wanted = if folder.is_empty() { "Custom".to_string() } else { folder };
@@ -833,7 +1034,7 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                 if changed {
                     shared.send(Input::Restart);
                 }
-                message(w, if done { "저장했습니다. 개인 지침은 다음 말부터 적용됩니다." } else { "저장하지 못했습니다." });
+                message(w, if done { "저장했습니다. 최대 FPS는 바로, 개인 지침은 다음 말부터 적용됩니다." } else { "저장하지 못했습니다." });
             }
             WM_CLOSE => {
                 ShowWindow(w, SW_HIDE);

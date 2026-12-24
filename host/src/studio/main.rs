@@ -1,6 +1,7 @@
 // RattleStudio: the windows for people. Test (debug or shipping), data, chat with the AI, settings.
 //   rattle-studio [GAME.rw]       opens the windows
-//   rattle-studio --bridge PORT   what Claude Code starts to reach them
+//   rattle-studio --mcp           for any MCP client: joins the AIs in the open studio
+//   rattle-studio --bridge PORT   the same for the studio's own AIs
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -19,6 +20,9 @@ fn main() {
         && first == "--bridge"
     {
         return chat::bridge(port);
+    }
+    if words == ["--mcp"] {
+        return chat::visit();
     }
     #[cfg(windows)]
     win::main(words.first().cloned());

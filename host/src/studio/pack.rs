@@ -6,6 +6,7 @@ const MARK: &[u8; 16] = b"RattlePackedGame";
 pub struct Packed {
     pub name: String,
     pub files: Vec<(String, Vec<u8>)>,
+    pub fps: i64, // at most
 }
 
 fn word(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -13,10 +14,11 @@ fn word(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-// exe, then name and files, then how long those are, then the mark.
+// exe, then name, frames a second and files, then how long those are, then the mark.
 pub fn pack(exe: &[u8], game: &Packed) -> Vec<u8> {
     let mut body = Vec::new();
     word(&mut body, game.name.as_bytes());
+    word(&mut body, game.fps.to_string().as_bytes());
     for (name, bytes) in &game.files {
         word(&mut body, name.as_bytes());
         word(&mut body, bytes);
@@ -52,15 +54,16 @@ pub fn unpack(exe: &[u8]) -> Option<Packed> {
     };
     let text = |b: Vec<u8>| String::from_utf8(b).ok();
     let name = text(next()?)?;
+    let fps = text(next()?)?.parse().ok()?;
     let mut files = Vec::new();
     while let Some(file) = next() {
         files.push((text(file)?, next()?));
     }
-    Some(Packed { name, files })
+    Some(Packed { name, files, fps })
 }
 
 // The files that `open` would load, in its order.
-pub fn collect(game: &str, custom: &str) -> std::io::Result<Packed> {
+pub fn collect(game: &str, custom: &str, fps: i64) -> std::io::Result<Packed> {
     let name = Path::new(game).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut paths = scripts(custom);
     paths.push(game.to_string());
@@ -69,7 +72,7 @@ pub fn collect(game: &str, custom: &str) -> std::io::Result<Packed> {
     for path in paths {
         files.push((path.clone(), std::fs::read(&path)?));
     }
-    Ok(Packed { name, files })
+    Ok(Packed { name, files, fps })
 }
 
 fn scripts(folder: &str) -> Vec<String> {
@@ -86,12 +89,12 @@ mod tests {
 
     #[test]
     fn packs_and_unpacks() {
-        let game = collect("../games/tag.rw", "../examples/Custom").unwrap();
+        let game = collect("../games/tag.rw", "../examples/Custom", 144).unwrap();
         assert_eq!(game.files.len(), 3);
         assert!(unpack(b"MZ a program without a game").is_none());
         let one = pack(b"MZ program", &game);
         let back = unpack(&one).unwrap();
-        assert!(one.starts_with(b"MZ program") && back.name == "tag" && back.files == game.files);
+        assert!(one.starts_with(b"MZ program") && back.name == "tag" && back.files == game.files && back.fps == 144);
         // Packing a packed game replaces what was there.
         assert_eq!(pack(&one, &game), one);
         let mut broken = one.clone();

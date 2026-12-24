@@ -353,7 +353,7 @@ impl Engine {
                 if table == 1 {
                     f.v[i] = values[k];
                 } else {
-                    if !raw {
+                    if !PROP[i + k].fixed {
                         located(check_value(&PROP[i + k], values[k], self.world.meshes.len()), t)?;
                     }
                     let gone = values[k] != 0 && !self.world.is_live(values[k] >> 16);
@@ -829,6 +829,9 @@ impl Engine {
         } else {
             let n = literal(p)? >> 16;
             if eq(&what, b"next") {
+                if w.ents.len() > 0 && w.ents[w.ents.len() - 1].id >= n {
+                    return Err(fail(b"bad_value", 0, b"next", b"above every id"));
+                }
                 w.next_id = n;
             } else if eq(&what, b"started") {
                 w.started = n != 0;
@@ -847,23 +850,26 @@ impl Engine {
 // Whether a command can write before it is sure to succeed: `do`, `step`, `raw`, lists of definitions, and functions with effects.
 fn acts(text: &[u8]) -> bool {
     let (word, _) = first_word(text, 0);
-    if eq(&word, b"do") || eq(&word, b"step") || eq(&word, b"raw") || eq(&word, b"var") || eq(&word, b"global") {
+    if eq(&word, b"rule") {
+        return false;
+    }
+    // A word this does not know may still be a command to the lexer, as `do@x` is.
+    if find_row(&COMMAND, &word) < 0 || eq(&word, b"do") || eq(&word, b"step") || eq(&word, b"var") || eq(&word, b"global") {
         return true;
     }
-    let mut i = 0;
-    while i < text.len() {
-        if text[i] == 40 {
-            let mut a = i;
-            while a > 0 && (is_name(text[a - 1]) || text[a - 1] == 32) {
-                a -= 1;
-            }
-            let (name, _) = first_word(&part(text, a, i), 0);
-            let f = find_row(&FUNC, &name);
+    let mut a = 0;
+    while a < text.len() {
+        let mut b = a;
+        while b < text.len() && is_name(text[b]) {
+            b += 1;
+        }
+        if b > a {
+            let f = find_row(&FUNC, &part(text, a, b));
             if f == F_RAND as i64 || f >= F_SPAWN as i64 {
-                return !eq(&word, b"rule");
+                return true;
             }
         }
-        i += 1;
+        a = b + 1;
     }
     false
 }

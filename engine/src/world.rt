@@ -169,8 +169,13 @@ impl World {
     pub fn next_tagged(&self, tag: usize, id: i64) -> i64 {
         let mut i = 0;
         if id > 0 {
-            while i < self.ents.len() && self.ents[i].id <= id {
-                i += 1;
+            let at = self.index(id);
+            if at >= 0 {
+                i = at as usize + 1;
+            } else {
+                while i < self.ents.len() && self.ents[i].id <= id {
+                    i += 1;
+                }
             }
         }
         while i < self.ents.len() {

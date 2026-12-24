@@ -224,7 +224,7 @@ fn fuzz() {
         }
     }
     for l in ["step 20", "do @player.vel = 1000, -1000, 1000;", "do spawn(spark, 16000, -16000, 0);", "state", "diff", "look 20 9", "map xz 0 0 9 9 1", "press jump 2",
-        "shot a.png 16 9", "dump", "check", "help rule", "ray 0 9 0 0 -1 0", "eval 1073741824 * 1073741824 * -9, sqrt(1073741823), 1/0.00002", "world fov=5 ortho=4000", "raw tick 5", "get @player", "events 5", "rules"] {
+        "shot a.png 16 9", "dump", "check", "help rule", "ray 0 9 0 0 -1 0", "eval 1073741824 * 1073741824 * -9, sqrt(1073741823), 1/0.00002", "world fov=5 ortho=4000", "raw tick 5", "raw spawn q id=900 mesh=9 shape=mesh", "raw next 1000", "raw contact 1 9", "raw due 9 respawn 77", "do @player.mesh = 4; @player.shape = mesh;", "get @player", "events 5", "rules"] {
         lines.push(l.to_string());
     }
     let words: Vec<&str> = "0 1 -1 0.5 16000 -16000 1073741823 0.00001 99999999999 ( ) { } , ; = . * / % && @player @1 #hero $score self other box sphere mesh dynamic kinematic pos vel size mass bounce parent=@player ttl=1 shape=mesh rand( destroy( spawn( hero hat while if".split(' ').collect();

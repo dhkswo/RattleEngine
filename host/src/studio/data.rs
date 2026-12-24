@@ -19,7 +19,7 @@ fn is_sign(t: &Token, c: u8) -> bool {
 }
 
 // How many tokens `NAME =` or `NAME.x =` takes at `i`; 0 if there is none.
-fn assigns(t: &[Token], i: usize) -> usize {
+pub fn assigns(t: &[Token], i: usize) -> usize {
     if t[i].kind != T_NAME {
         return 0;
     }

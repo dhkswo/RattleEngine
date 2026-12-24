@@ -51,6 +51,16 @@ pub struct Status {
     pub ai: bool,
 }
 
+// What a picture of the running game cost, in microseconds.
+#[derive(Default, Clone, Copy)]
+pub struct Pace {
+    pub ticks: u32,
+    pub draw: u32,
+    pub lines: u32, // rows of the picture
+}
+
+pub const PACES: usize = 240;
+
 pub struct Shared {
     pub server: Mutex<Server>, // games[0] is the one on screen
     pub inputs: Mutex<VecDeque<Input>>,
@@ -58,6 +68,7 @@ pub struct Shared {
     pub status: Mutex<Status>,
     pub scene: Mutex<Scene>,
     pub preview: Mutex<crate::assets::Preview>,
+    pub pace: Mutex<VecDeque<Pace>>, // of the last pictures
     pub log: Mutex<String>, // new lines for the window to take
     pub audio: Mutex<VecDeque<Vec<i16>>>, // a tick of left, right each
     pub size: Mutex<(usize, usize)>, // of the view on screen
@@ -81,6 +92,7 @@ impl Shared {
             status: Mutex::default(),
             scene: Mutex::default(),
             preview: Mutex::default(),
+            pace: Mutex::default(),
             log: Mutex::default(),
             audio: Mutex::default(),
             size: Mutex::new((960, 540)),
@@ -272,13 +284,14 @@ struct Game {
     lines: usize, // of picture
     before: Before,
     editor: Editor,
+    ticked: Duration, // spent on ticks since the last picture
     wrote: bool, // the editor has changed the file
     quiet: bool,
     sounded: i64, // the last tick whose sound was mixed
 }
 
 pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
-    let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), wrote: false, quiet: false, sounded: 0 };
+    let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), ticked: Duration::ZERO, wrote: false, quiet: false, sounded: 0 };
     let (mut frames, mut second, mut fps) = (0, Instant::now(), 0);
     let mut drawn = (u64::MAX, (0, 0), 0, g.editor.looks());
     let mut rough = false; // the last picture was drawn quickly, and wants a better one once nothing moves
@@ -352,6 +365,14 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
             *lock(&shared.frame) = frame;
             draw_ms = Some(took.as_millis() as i64);
             frames += 1;
+            let ticked = std::mem::take(&mut g.ticked);
+            if goes {
+                let mut all = lock(&shared.pace);
+                all.push_back(Pace { ticks: ticked.as_micros() as u32, draw: took.as_micros() as u32, lines: height as u32 });
+                while all.len() > PACES {
+                    all.pop_front();
+                }
+            }
             // As sharp as this computer can draw in time.
             let time = Duration::from_micros(1_000_000 / if most > 0 { most as u64 } else { 60 });
             if !goes {
@@ -518,7 +539,9 @@ impl Game {
         let rate = (app.engine.world.settings[RATE] / ONE).max(1) as u32;
         let mut ran = 0;
         while self.running && self.due <= Instant::now() && !app.engine.world.over {
+            let t = Instant::now();
             self.one(app);
+            self.ticked += t.elapsed();
             self.due += Duration::from_secs(1) / rate;
             ran += 1;
             if ran == 6 {
@@ -630,6 +653,7 @@ mod tests {
         let tick = lock(&shared.status).tick;
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(lock(&shared.status).tick, tick);
+        assert!(lock(&shared.pace).iter().any(|p| p.ticks > 0 && p.draw > 0 && p.lines > 0));
         // Back to editing: the start of the game, standing still.
         shared.ai_until.store(-1, Ordering::Relaxed);
         shared.send(Input::Debug(true));

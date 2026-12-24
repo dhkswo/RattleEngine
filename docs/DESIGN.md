@@ -45,7 +45,7 @@ Patterns, for a reader who knows them by name: Prototype (`Prefab`), Command and
 
 All modules are in Rattle's Rust dialect (`#![dialect(Rust)]`), limited to the part that rustc also accepts. That gives one source and two builds:
 
-- `tools/rattle-build.sh`: Rattle's bootstrap toolchain, which is AnTT, the reference front end and the verified small backend. It checks no contracts and optimizes little.
+- `tools/rattle-build.sh`: Rattle's bootstrap toolchain, which is AnTT, the reference front end and the verified small backend. It checks no contracts or borrows, an overflow there has no defined result, and it optimizes little. The first run takes about half an hour on 4 cores.
 - `host/`: rustc, with overflow checks on. It runs the tests and gives fast binaries on any OS.
 
 `BUILD.bazel` files are for the full Rattle compiler. In this dialect, overflow and bad indices panic, so memory safety needs no contract. **Nothing has been proved yet**: the prover comes with the full compiler, which takes hours to bootstrap and hasn't been built for this project. The first candidates for contracts are `fixed.rt` (bounds of each result), `World::index` and `merge_sort`.

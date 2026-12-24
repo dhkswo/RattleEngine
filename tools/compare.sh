@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the same commands through the Rattle build and the rustc build, and compares the replies byte for byte.
+# Runs the same commands through the Rattle build and the rustc build, and compares the replies byte for byte. Also one picture from each.
 cd "$(dirname "$0")/.." || exit 1
 failed=0
 for game in games/*.rw; do
@@ -9,5 +9,9 @@ for game in games/*.rw; do
   else
     failed=1
   fi
+  echo 'shot build/a.png 160 90' | build/rattle-engine "$game" > /dev/null
+  echo 'shot build/b.png 160 90' | host/target/release/rattle-engine "$game" > /dev/null
+  cmp build/a.png build/b.png || failed=1
+  rm -f build/a.png build/b.png
 done
 exit $failed

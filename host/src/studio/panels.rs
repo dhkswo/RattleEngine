@@ -60,7 +60,8 @@ pub struct Docks {
     pub about: HWND,
     pub preview: Preview,
     pub graph: play::Frame,
-    pub carried: Option<String>, // an asset or a prefab on its way to the picture
+    pub carried: Option<String>, // an asset or a prefab on its way to the picture, or a thing to its parent in the list
+    over: Option<usize>, // the line of the list that would take it
     pub scene: Scene,
     pub rows: Vec<Row>, // of the list, without what is folded
     pub props: Vec<PropRow>, // of the inspector; a heading has only a group
@@ -213,7 +214,7 @@ pub fn make_docks(make: &Maker, main: HWND, dpi: i32, saved: &str) -> Docks {
         Docks {
             sizes: numbers.try_into().unwrap_or([230, 310, 200, 400]), pulled: None, low: Low::Log, chat: false, low_buttons, filter, trouble: false,
             log: String::new(), files_list, files: Vec::new(), file: String::new(), assets_list, assets: Vec::new(), asset: String::new(), picture, about,
-            preview: Preview::default(), graph: play::Frame::default(), carried: None,
+            preview: Preview::default(), graph: play::Frame::default(), carried: None, over: None,
             // Not as any game is, so that the first look at one sets every button.
             scene: Scene { undo: true, redo: true, ..Scene::default() }, rows: Vec::new(), props: Vec::new(), folded: Vec::new(), search, list, title, props_list, meaning, editor,
             editing: String::new(), was: String::new(), brushes: [CreateSolidBrush(rgb(BACK)), CreateSolidBrush(rgb(PANEL))],
@@ -453,7 +454,8 @@ pub fn notified(b: LPARAM) -> LRESULT {
                 let d = &*(b as *const NMLISTVIEW);
                 let main = with(|u| {
                     let key = rows_of(u, which).get(d.iItem.max(0) as usize).map(|r| r.key.clone()).unwrap_or_default();
-                    let fits = ["p:", "texture ", "model ", "anim "].iter().any(|k| key.starts_with(k)) && which != Which::Files;
+                    let thing = which == Which::Things && is_thing(&key) && !u.docks.scene.playing;
+                    let fits = thing || ["p:", "texture ", "model ", "anim "].iter().any(|k| key.starts_with(k)) && which != Which::Files;
                     u.docks.carried = Some(key).filter(|_| fits);
                     u.docks.carried.as_ref().map(|_| u.main)
                 });
@@ -533,6 +535,10 @@ fn held(key: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(key as i32) < 0 }
 }
 
+fn is_thing(key: &str) -> bool {
+    key.strip_prefix('e').is_some_and(|n| n.parse::<i64>().is_ok())
+}
+
 fn rows_of(u: &Ui, which: Which) -> &[Row] {
     match which {
         Which::Files => &u.docks.files,
@@ -590,6 +596,7 @@ fn paint_of(u: &Ui, which: Which, at: usize) -> (u32, u32) {
             _ => &u.docks.scene.selected,
         };
         return match rows_of(u, which).get(at) {
+            Some(_) if which == Which::Things && u.docks.over == Some(at) => (0xffffff, LIVE),
             Some(r) if r.key.is_empty() => (FAINT, PANEL),
             Some(r) if r.key == *chosen || which == Which::Things && u.docks.scene.marked.contains(&r.key) => (0xffffff, PICKED),
             _ => (TEXT, PANEL),
@@ -975,6 +982,35 @@ pub fn arrange_docks(r: &RECT) {
     repaint_buttons();
 }
 
+// A thing on its way over the list: another thing becomes its parent, and the heading of the things takes it from one.
+fn carry(w: HWND, m: u32, mut at: POINT, key: &str, shared: &Shared) {
+    unsafe {
+        let Some(list) = with(|u| u.docks.list) else { return };
+        MapWindowPoints(w, list, &mut at, 1);
+        let mut under: LVHITTESTINFO = zeroed();
+        under.pt = at;
+        let line = usize::try_from(SendMessageW(list, LVM_HITTEST, 0, &mut under as *mut _ as isize)).ok();
+        let Some((parent, line, old)) = with(|u| {
+            let rows = &u.docks.rows;
+            let heading = rows.iter().rposition(|r| r.key.is_empty());
+            let goal = line.filter(|i| rows.get(*i).is_some_and(|r| is_thing(&r.key) && r.key != key) || line == heading);
+            (goal.map(|i| rows[i].key.clone()), goal, std::mem::replace(&mut u.docks.over, goal))
+        }) else { return };
+        if m == WM_LBUTTONUP {
+            with(|u| (u.docks.carried, u.docks.over) = (None, None));
+            ReleaseCapture();
+            if let Some(parent) = parent {
+                shared.send(Input::Edit(Edit::Parent(key.into(), parent)));
+            }
+        } else {
+            SetCursor(LoadCursorW(null_mut(), if line.is_some() { IDC_HAND } else { IDC_NO }));
+        }
+        if m == WM_LBUTTONUP || old != line {
+            InvalidateRect(list, null(), 0);
+        }
+    }
+}
+
 // The mouse on the gaps between the docks. True if the message was about one.
 pub fn pull(w: HWND, m: u32, b: LPARAM) -> bool {
     unsafe {
@@ -985,6 +1021,10 @@ pub fn pull(w: HWND, m: u32, b: LPARAM) -> bool {
         }
         // An asset on its way from a list to the picture.
         if let Some((Some(key), view, shared)) = with(|u| (u.docks.carried.clone(), u.view, u.shared.clone())) {
+            if is_thing(&key) {
+                carry(w, m, at, &key, &shared);
+                return true;
+            }
             let mut v: RECT = zeroed();
             GetClientRect(view, &mut v);
             MapWindowPoints(w, view, &mut at, 1);

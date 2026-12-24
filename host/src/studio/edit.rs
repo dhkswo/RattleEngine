@@ -4,7 +4,7 @@
 use rattle_engine::fixed::ONE;
 use rattle_engine::lexer::{T_AT, T_END, T_NAME, T_TAG, T_TEXT, depth, lex};
 use rattle_engine::rig;
-use rattle_engine::schema::{CAM, FOV, LOOK, ORTHO, PARENT, PITCH, POS, ROLL, SHAPE_P, SIZE, VISIBLE, YAW};
+use rattle_engine::schema::{CAM, FOV, LOOK, OFF, ORTHO, PARENT, PITCH, POS, ROLL, SHAPE_P, SIZE, VISIBLE, YAW};
 use rattle_engine::world::World;
 
 use crate::data::{self, Field};
@@ -65,6 +65,19 @@ fn put(text: &[u8], span: (usize, usize), name: &str, value: &str) -> Vec<u8> {
         }
     };
     [&text[..from], new.as_bytes(), &text[to..]].concat()
+}
+
+// Takes a value out of a command, also if it is written in parts, as `off.x=1`.
+fn without(text: &[u8], name: &str) -> Vec<u8> {
+    let mut out = text.to_vec();
+    let part = |n: &str| n.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    while let Some(f) = data::fields(&out).into_iter().rfind(|f| part(&f.name)) {
+        // The name goes too, with the space before it.
+        let named = out[..f.start].windows(f.name.len()).rposition(|w| w == f.name.as_bytes()).unwrap_or(f.start);
+        let from = out[..named].iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |i| i + 1);
+        out.drain(from..f.end);
+    }
+    out
 }
 
 // The words of a spawn before its properties: where its name is, if it has one, and where they end.
@@ -245,6 +258,17 @@ fn frame_of(w: &World, i: usize) -> ([f64; 3], [[f64; 3]; 3], [f64; 3]) {
     (three(&p[POS..]), rig::axes(p[PITCH], p[YAW], p[ROLL]).map(|a| three(&a)), half)
 }
 
+fn corners((at, axes, half): &([f64; 3], [[f64; 3]; 3], [f64; 3])) -> [[f64; 3]; 8] {
+    std::array::from_fn(|n| (0..3).fold(*at, |p, k| add(p, axes[k], if n >> k & 1 == 1 { half[k] } else { -half[k] })))
+}
+
+// What a child's `off` has to be, so that it stays where it is. The engine turns it by the parent's yaw.
+fn offset(child: &[i64], parent: &[i64]) -> [f64; 3] {
+    let d = add(three(&child[POS..]), three(&parent[POS..]), -1.0);
+    let (s, c) = real(parent[YAW]).to_radians().sin_cos();
+    [d[0] * c - d[2] * s, d[1], d[2] * c + d[0] * s]
+}
+
 // The nearest thing under a place in the picture.
 fn pick(w: &World, eye: &Eye, x: f64, y: f64) -> Option<(f64, i64)> {
     let (from, along) = eye.ray(x, y);
@@ -384,6 +408,7 @@ pub enum Edit {
     GameCamera,
     Add(String), // box, ball, floor, or a prefab's name
     Use(String), // an asset, as `KIND NAME`, by what is selected
+    Parent(String, String), // what follows the second from now on; the second is empty for nothing
     Drop(String, f64, f64), // an asset, or a prefab as `p:NAME`, let go over the picture
     Copy,
     Remove,
@@ -445,8 +470,16 @@ struct Pull {
     moved: bool,
 }
 
+// The mouse draws a box around things to choose them.
+struct Band {
+    from: (f64, f64),
+    to: (f64, f64),
+    drawn: bool,    // the mouse went far enough to mean it
+    kept: Vec<i64>, // what was chosen before and stays
+}
+
 // All that a picture shows of the editor.
-pub type Looks = (Option<View>, String, Vec<i64>, Tool, bool, bool);
+pub type Looks = (Option<View>, String, Vec<i64>, Tool, bool, bool, (f64, f64));
 
 #[derive(Default)]
 pub struct Editor {
@@ -466,6 +499,7 @@ pub struct Editor {
     changes: Vec<Change>,
     done: usize, // how many of them are in the file
     pull: Option<Pull>,
+    band: Option<Band>,
 }
 
 const GROUPS: [(&str, &[&str]); 4] = [
@@ -505,7 +539,8 @@ fn triple(v: [f64; 3]) -> String {
 
 impl Editor {
     pub fn looks(&self) -> Looks {
-        (self.view.filter(|_| !self.playing), self.selected.clone(), self.also.clone(), self.tool, self.pull.is_some(), self.no_grid || self.playing)
+        let band = self.band.as_ref().filter(|b| b.drawn).map_or((-1.0, -1.0), |b| b.to);
+        (self.view.filter(|_| !self.playing), self.selected.clone(), self.also.clone(), self.tool, self.pull.is_some(), self.no_grid || self.playing, band)
     }
 
     fn id(&self) -> i64 {
@@ -821,6 +856,7 @@ impl Editor {
                 None => self.choose(key),
             },
             Edit::Mark(x, y) => {
+                self.band = Some(Band { from: (x, y), to: (x, y), drawn: false, kept: self.ids() });
                 let eye = self.eye(app, aspect);
                 if let Some((_, id)) = pick(&app.engine.world, &eye, x, y) {
                     self.toggle(id);
@@ -856,7 +892,7 @@ impl Editor {
             Edit::Down(x, y) => self.down(app, aspect, x, y),
             Edit::Drag(x, y) => self.drag(app, aspect, x, y),
             Edit::Up => return self.up(app),
-            Edit::Undo | Edit::Redo | Edit::Add(_) | Edit::Drop(..) | Edit::Copy | Edit::Remove if self.playing => {
+            Edit::Undo | Edit::Redo | Edit::Add(_) | Edit::Drop(..) | Edit::Parent(..) | Edit::Copy | Edit::Remove if self.playing => {
                 self.note = "실행 중에는 파일을 바꾸지 않습니다. 편집으로 돌아가서 해 주세요.".into();
             }
             Edit::Undo | Edit::Redo => {
@@ -936,6 +972,7 @@ impl Editor {
                 };
                 return self.insert(&line, next);
             }
+            Edit::Parent(child, parent) => return self.parent(app, &child, &parent),
             Edit::Copy => {
                 self.read(app);
                 let Some(mut spans) = self.spans() else { return false };
@@ -949,7 +986,7 @@ impl Editor {
                     if let Some((from, to)) = head(&line, (0, line.len())).0 {
                         line.splice(from..to, self.free_name(w, &show(&e.name), &lines).into_bytes());
                     }
-                    let (what, at) = if e.p[PARENT] != 0 { ("off", rattle_engine::schema::OFF) } else { ("pos", POS) };
+                    let (what, at) = if e.p[PARENT] != 0 { ("off", OFF) } else { ("pos", POS) };
                     let whole = (0, line.len());
                     lines += if lines.is_empty() { "" } else { "\n" };
                     lines += &show(&put(&line, whole, what, &triple(add(three(&e.p[at..]), AXIS[0], 1.0))));
@@ -1006,6 +1043,7 @@ impl Editor {
 
     fn down(&mut self, app: &mut App, aspect: f64, x: f64, y: f64) {
         self.note.clear();
+        self.band = None;
         let eye = self.eye(app, aspect);
         let w = &app.engine.world;
         if let (Some(i), false, false) = (self.index(w), self.tool == Tool::Select, self.playing) {
@@ -1032,9 +1070,109 @@ impl Editor {
             }
         }
         self.choose(pick(w, &eye, x, y).map_or(String::new(), |(_, id)| format!("e{id}")));
+        self.band = Some(Band { from: (x, y), to: (x, y), drawn: false, kept: Vec::new() }).filter(|_| !self.playing);
+    }
+
+    // Chooses what is whole in the box, so that the floor under it isn't.
+    fn surround(&mut self, app: &mut App, aspect: f64, x: f64, y: f64) {
+        let eye = self.eye(app, aspect);
+        let Some(band) = &mut self.band else { return };
+        band.to = (x, y);
+        band.drawn |= ((x - band.from.0) * aspect).hypot(y - band.from.1) > 0.015;
+        if !band.drawn {
+            return;
+        }
+        let w = &app.engine.world;
+        let within = |a: f64, b: f64, v: f64| a.min(b) <= v && v <= a.max(b);
+        let inside = |b: &Boxed| corners(&b.1).iter().all(|c| eye.place(*c).is_some_and(|p| within(band.from.0, x, p.0) && within(band.from.1, y, p.1)));
+        let mut ids: Vec<i64> = boxes(w).iter().filter(|b| inside(b)).map(|b| w.ents[b.0].id).collect();
+        ids.retain(|id| !band.kept.contains(id));
+        ids.splice(0..0, band.kept.iter().copied());
+        self.selected = ids.first().map_or(String::new(), |id| format!("e{id}"));
+        self.also = ids.drain(1.min(ids.len())..).collect();
+    }
+
+    // Makes a thing follow another one, or none, and leaves it where it is.
+    fn parent(&mut self, app: &mut App, child: &str, parent: &str) -> bool {
+        self.note.clear();
+        self.read(app);
+        let id_of = |key: &str| key.strip_prefix('e').and_then(|n| n.parse::<i64>().ok()).unwrap_or(0);
+        let (child, parent) = (id_of(child), id_of(parent));
+        let w = &app.engine.world;
+        let (Ok(i), up) = (usize::try_from(w.index(child)), usize::try_from(w.index(parent)).ok()) else { return false };
+        let now = w.ents[i].p[PARENT] >> 16;
+        if child == parent || now == parent {
+            return false;
+        }
+        let follows = |id: i64, whom: i64| {
+            let mut at = id;
+            while at != 0 && at != whom {
+                at = usize::try_from(w.index(at)).map_or(0, |k| w.ents[k].p[PARENT] >> 16);
+            }
+            at == whom
+        };
+        if parent != 0 && follows(parent, child) {
+            self.note = "자기 자식을 부모로 삼을 수는 없습니다.".into();
+            return false;
+        }
+        let Some(span) = self.spawns.iter().find(|s| s.0 == child).copied() else {
+            self.note = "게임 파일에 없는 물체입니다. Custom 폴더나 규칙이 만든 것입니다.".into();
+            return false;
+        };
+        let mut line = self.text[span.1..span.2].to_vec();
+        for name in ["parent", "off"] {
+            line = without(&line, name);
+        }
+        let whole = |line: &Vec<u8>| (0, line.len());
+        if let Some(j) = up {
+            if w.ents[j].name.is_empty() {
+                self.note = "부모가 될 물체에 먼저 이름을 지어 주세요. 속성 맨 위에 있습니다.".into();
+                return false;
+            }
+            line = put(&line, whole(&line), "parent", &format!("@{}", show(&w.ents[j].name)));
+            line = put(&line, whole(&line), "off", &triple(offset(&w.ents[i].p, &w.ents[j].p)));
+        } else {
+            line = without(&line, "pos");
+            line = put(&line, whole(&line), "pos", &triple(three(&w.ents[i].p[POS..])));
+        }
+        // A parent has to come first in the file. If it doesn't, the child goes behind it, with those that follow the child.
+        let order: Vec<i64> = self.spawns.iter().map(|s| s.0).collect();
+        let place = |id: i64| order.iter().position(|o| *o == id);
+        let late = place(parent).filter(|at| Some(*at) > place(child));
+        let moved = |id: i64| late.is_some() && follows(id, child) && place(id) < late;
+        let of = |s: &Spawn| if s.0 == child { line.clone() } else { self.text[s.1..s.2].to_vec() };
+        let (mut new, mut at, mut after) = (Vec::new(), 0, Vec::new());
+        for s in &self.spawns {
+            new.extend_from_slice(&self.text[at..s.1]);
+            if moved(s.0) {
+                at = (s.2 + 1).min(self.text.len());
+                continue;
+            }
+            new.extend(of(s));
+            after.push(s.0);
+            at = s.2;
+            if s.0 == parent {
+                for m in self.spawns.iter().filter(|m| moved(m.0)) {
+                    new.push(b'\n');
+                    new.extend(of(m));
+                    after.push(m.0);
+                }
+            }
+        }
+        new.extend_from_slice(&self.text[at..]);
+        // The ids go by the order in the file.
+        let id = after.iter().position(|a| *a == child).map_or(child, |k| order[k]);
+        let ok = self.write(new);
+        if ok {
+            self.choose(format!("e{id}"));
+        }
+        ok
     }
 
     fn drag(&mut self, app: &mut App, aspect: f64, x: f64, y: f64) {
+        if self.band.is_some() {
+            return self.surround(app, aspect, x, y);
+        }
         let eye = self.eye(app, aspect);
         let w = &mut app.engine.world;
         let Some(pull) = &mut self.pull else { return };
@@ -1057,39 +1195,45 @@ impl Editor {
                 _ => p[[PITCH, YAW, ROLL][axis]] = fixed(real(was[[PITCH, YAW, ROLL][axis]]) + by),
             }
         }
+        // Children come along. One that is dragged itself has a new place next to its parent.
+        for (i, _) in &pull.was {
+            if let (Tool::Move, Ok(j)) = (self.tool, usize::try_from(w.index(w.ents[*i].p[PARENT] >> 16))) {
+                let off = offset(&w.ents[*i].p, &w.ents[j].p).map(fixed);
+                w.ents[*i].p[OFF..OFF + 3].copy_from_slice(&off);
+            }
+        }
+        rattle_engine::physics::follow(w);
     }
 
     // Lets go: what was dragged goes into the file.
     fn up(&mut self, app: &mut App) -> bool {
+        self.band = None;
         let Some(pull) = self.pull.take() else { return false };
         if !pull.moved {
             return false;
         }
         let ents = &mut app.engine.world.ents;
-        // A child keeps its place by its offset, not by its position.
-        let child = self.tool == Tool::Move && pull.was.iter().any(|(i, _)| ents[*i].p[PARENT] != 0);
         let mut values: Vec<(i64, (String, String))> = Vec::new();
         for (i, _) in &pull.was {
             let p = &ents[*i].p;
             let turn = [PITCH, YAW, ROLL][pull.axis];
             let (name, value) = match self.tool {
+                // A child keeps its place by its offset, not by its position.
+                Tool::Move if p[PARENT] != 0 => ("off", triple(three(&p[OFF..]))),
                 Tool::Move => ("pos", triple(three(&p[POS..]))),
                 Tool::Size => ("size", triple(three(&p[SIZE..]))),
                 _ => (["pitch", "yaw", "roll"][pull.axis], number(real(p[turn]))),
             };
             values.push((ents[*i].id, (name.into(), value)));
         }
-        if child {
-            self.note = "부모가 있는 물체는 속성 창의 off로 옮깁니다.".into();
-        } else {
-            self.read(app);
-            if self.write_all(|id| values.iter().filter(|v| v.0 == id).map(|v| v.1.clone()).collect()) {
-                return true;
-            }
+        self.read(app);
+        if self.write_all(|id| values.iter().filter(|v| v.0 == id).map(|v| v.1.clone()).collect()) {
+            return true;
         }
         for (i, was) in pull.was {
             app.engine.world.ents[i].p = was;
         }
+        rattle_engine::physics::follow(&mut app.engine.world);
         false
     }
 
@@ -1101,13 +1245,18 @@ impl Editor {
         if !self.no_grid && !self.playing {
             grid(w, &eye, &View::of(w), frame);
         }
+        if let Some(b) = self.band.as_ref().filter(|b| b.drawn) {
+            let ((ax, ay), (bx, by)) = (b.from, b.to);
+            for (p, q) in [((ax, ay), (bx, ay)), ((bx, ay), (bx, by)), ((bx, by), (ax, by)), ((ax, by), (ax, ay))] {
+                line(frame, p, q, [255; 3], 1);
+            }
+        }
         let Some(i) = self.index(w) else { return };
         for id in self.ids().into_iter().rev() {
             let Ok(k) = usize::try_from(w.index(id)) else { continue };
-            let (at, axes, half) = frame_of(w, k);
-            let corner = |n: usize| (0..3).fold(at, |p, k| add(p, axes[k], if n >> k & 1 == 1 { half[k] } else { -half[k] }));
+            let corner = corners(&frame_of(w, k));
             for (a, b) in (0..8).flat_map(|n| (0..3).map(move |k| (n, n | 1 << k))).filter(|(a, b)| a != b) {
-                if let (Some(a), Some(b)) = (eye.place(corner(a)), eye.place(corner(b))) {
+                if let (Some(a), Some(b)) = (eye.place(corner[a]), eye.place(corner[b])) {
                     line(frame, a, b, if k == i { [255, 170, 40] } else { [255, 225, 150] }, 1);
                 }
             }
@@ -1447,6 +1596,77 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         assert!(b.ed.selected.is_empty());
         b.go(Edit::Mark(0.62, 0.5));
         assert_eq!(b.ed.ids(), [2]);
+    }
+
+    #[test]
+    fn chooses_by_a_box() {
+        let mut b = Bench::new("band");
+        // Both things, but not the floor that is only partly in it.
+        b.go(Edit::Down(0.35, 0.2));
+        b.go(Edit::Drag(0.352, 0.2));
+        assert!(b.ed.looks().6.0 < 0.0, "too short to be meant");
+        b.go(Edit::Drag(0.95, 0.75));
+        assert_eq!(b.ed.scene(&mut b.app).marked, ["e2", "e3"]);
+        let mut f = Frame { width: 64, height: 64, bgr: vec![0; 64 * 64 * 3] };
+        b.ed.paint(&b.app.engine.world, &mut f);
+        assert!(f.bgr.chunks(3).filter(|p| *p == [255; 3]).count() > 100);
+        // It may shrink again, also to the other side.
+        b.go(Edit::Drag(0.6, 0.75));
+        assert_eq!(b.ed.ids(), [2]);
+        b.go(Edit::Drag(0.1, 0.1));
+        assert!(b.ed.selected.is_empty());
+        assert!(!b.go(Edit::Up) && b.text() == TEXT && b.ed.looks().6.0 < 0.0);
+        // With Ctrl, what was chosen stays.
+        b.go(Edit::Select("e1".into()));
+        b.go(Edit::Mark(0.65, 0.1));
+        b.go(Edit::Drag(0.95, 0.75));
+        b.go(Edit::Up);
+        assert_eq!(b.ed.ids(), [1, 3]);
+    }
+
+    #[test]
+    fn parents_and_children() {
+        let mut b = Bench::new("parent");
+        let place = |b: &Bench, id: i64| three(&b.app.engine.world.ents[b.app.engine.world.index(id) as usize].p[POS..]);
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 0.01);
+        assert!(!b.go(Edit::Parent("e2".into(), "e3".into())) && b.ed.note.contains("이름"), "{}", b.ed.note);
+        b.go(Edit::Select("e2".into()));
+        assert!(b.go(Edit::Set("yaw".into(), "90".into())));
+        assert!(b.go(Edit::Parent("e3".into(), "e2".into())));
+        assert!(b.text().contains("spawn #x pos=3,1,0 parent=@b off=0,0,3\n"), "{}", b.text());
+        assert!(near(place(&b, 3), [3.0, 1.0, 0.0]));
+        assert!(!b.go(Edit::Parent("e2".into(), "e3".into())) && b.ed.note.contains("자식"));
+        // The child comes along, also before the mouse lets go, and can be dragged by itself.
+        b.go(Edit::Select("e2".into()));
+        b.go(Edit::Tool(Tool::Move));
+        b.go(Edit::Snap(true));
+        b.go(Edit::Down(0.56, 0.5));
+        b.go(Edit::Drag(0.66, 0.5));
+        assert!(near(place(&b, 3), [4.25, 1.0, 0.0]));
+        assert!(b.go(Edit::Up) && near(place(&b, 3), [4.25, 1.0, 0.0]), "{}", b.text());
+        assert!(b.go(Edit::Undo));
+        b.go(Edit::Select("e3".into()));
+        let eye = b.ed.eye(&mut b.app, 1.0);
+        let (x, y) = eye.place([3.6, 1.0, 0.0]).unwrap();
+        b.go(Edit::Down(x, y));
+        b.go(Edit::Drag(x + 0.05, y));
+        assert!(b.go(Edit::Up) && b.text().contains("parent=@b off=0,0,3.5"), "{}", b.text());
+        assert!(near(place(&b, 3), [3.5, 1.0, 0.0]));
+        // Free again, where it is.
+        assert!(b.go(Edit::Parent("e3".into(), String::new())));
+        assert!(b.text().contains("spawn #x pos=3.5,1,0\n"), "{}", b.text());
+        // One that comes earlier in the file goes behind its new parent, with its own children.
+        assert!(b.go(Edit::Set("name".into(), "post".into())));
+        assert!(b.go(Edit::Parent("e2".into(), "e1".into())) && b.go(Edit::Parent("e1".into(), "e3".into())), "{}", b.ed.note);
+        let t = b.text();
+        let at = |s: &str| t.find(s).unwrap();
+        assert!(at("spawn post") < at("spawn floor") && at("spawn floor") < at("spawn b from"), "{t}");
+        assert!(t.contains("// the ground") && t.contains("parent=@post"));
+        assert_eq!(b.ed.selected, "e2");
+        assert!(near(place(&b, 2), [0.0, -0.5, 0.0]) && near(place(&b, 3), [0.0, 1.0, 0.0]) && near(place(&b, 1), [3.5, 1.0, 0.0]));
+        while b.go(Edit::Undo) {}
+        assert!(b.text() == TEXT);
+        assert_eq!(show(&without(b"spawn a pos.x=1 off.x=2 pos.y=3 // off=1", "pos")), "spawn a off.x=2 // off=1");
     }
 
     #[test]

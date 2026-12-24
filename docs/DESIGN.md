@@ -52,8 +52,13 @@ Patterns, for a reader who knows them by name: Prototype (`Prefab`), Command and
 
 ## The studio
 
-- One thread owns the pace of the game. Windows, the chat's connection and that thread share one `mcp::Server` behind a lock, so the AI and the person work on the same game. While the AI works on it, the game on screen waits.
-- The chat starts Claude Code with no tools but this engine's. Claude Code starts `rattle-studio --bridge PORT`, which carries lines over 127.0.0.1 to the open window. A random token, passed in the environment, keeps other programs out.
+- One thread owns the pace of the game. Windows, the AIs' connections and that thread share one `mcp::Server` behind a lock, so the AIs and the person work on the same game. While an AI works on it, the game on screen waits.
+- Pictures have their own pace, up to the most that the settings allow. Ticks keep theirs (`world rate`), so results don't depend on it. Above the tick rate, a picture shows things on their way from the last tick to this one (`Before` in `play.rs`), a tick late.
+- Commands in a game other than `main` run as a `Job` that has taken the game out of the server, so several AIs work side by side. The same game takes turns.
+- Each connection is a member of `Team`. News for a member is added to the answer of whatever tool it calls next. An idle AI with mail is started again, at most `MOST_WAKES` times after the person has spoken, since each start costs the person's usage.
+- A teammate's words are marked `[from teammate ...]` and the person's `[from the person]`. Names and texts are cleaned so that no AI can pass for the person.
+- `write` refuses a file that someone else has changed since this member last read it.
+- The chat starts Claude Code with no tools but this engine's. Claude Code starts `rattle-studio --bridge PORT`, which carries lines over 127.0.0.1 to the open window. A random token, passed in the environment, keeps other programs out. `rattle-studio --mcp` finds port and token in the user's own settings folder.
 - An exported game is a copy of the exe with the game's text at its end.
 - Changing a value rewrites only its characters in the `.rw` file. It is saved only if the file then loads with no more errors than before.
 

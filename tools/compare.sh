@@ -41,10 +41,6 @@ for build in rattle rustc; do
 done
 same "MCP" build/compare/mcp.{rattle,rustc}
 
-# A game shared by the two builds. They compare their states every 30 ticks, and would say desync.
-{ echo 'host 47113 2'; echo 'press right'; echo 'step 120'; echo state; } | $rattle games/tag.rw > build/compare/net.rattle &
-sleep 3
-{ echo 'join 127.0.0.1:47113'; echo 'press left'; echo 'step 120'; echo state; } | $rustc games/tag.rw > build/compare/net.rustc
-wait
-same "network game" <(tail -n +2 build/compare/net.rattle) <(tail -n +2 build/compare/net.rustc)
+# Stage 0 has no connections. It says so, and the game goes on.
+[ "$(printf 'host 47113 2\nstep 1\n' | $rattle | cut -d' ' -f1,2 | paste -sd,)" = "err bad_net,ok tick=1" ] || { echo "host in the stage 0 build"; failed=1; }
 exit $failed

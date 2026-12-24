@@ -7,6 +7,7 @@ use engine::text::{eq, Out};
 use crate::files;
 use crate::library;
 use crate::session::{words, App};
+use crate::system::make_folders;
 
 const NEW: &[u8] = b"2026-07-28";
 const OLD: [&[u8]; 4] = [b"2025-11-25", b"2025-06-18", b"2025-03-26", b"2024-11-05"];
@@ -388,7 +389,7 @@ impl Server {
             end -= 1;
         }
         if end > 1 {
-            let _ = std::fs::create_dir_all(text(&path[..end - 1]));
+            make_folders(&text(&path[..end - 1]));
         }
         let failed = std::fs::write(text(path), body).is_err();
         answer.text(if failed { b"It can't be written." } else { b"written" });

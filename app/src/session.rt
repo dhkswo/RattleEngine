@@ -39,6 +39,7 @@ struct Session {
 pub struct App {
     pub engine: Engine,
     pub custom: String, // folder, or empty
+    pub game: String,   // the file that was opened last
     session: Option<Session>,
 }
 
@@ -341,7 +342,7 @@ fn find(t: &[u8], what: &[u8]) -> Option<usize> {
 
 impl App {
     pub fn new() -> App {
-        App { engine: Engine::new(), custom: String::new(), session: None }
+        App { engine: Engine::new(), custom: String::new(), game: String::new(), session: None }
     }
 
     pub fn run(&mut self, text: &[u8]) -> Reply {
@@ -355,7 +356,7 @@ impl App {
         }
         let first: &[u8] = &w[0];
         let starts = eq(first, b"host") || eq(first, b"join");
-        if self.session.is_none() {
+        if !self.shares() {
             if !starts {
                 return match self.on_disk(&w) {
                     Some(reply) => reply,
@@ -580,6 +581,10 @@ impl App {
             lines.extend_from_slice(&last);
         }
         accept(lines)
+    }
+
+    pub fn shares(&self) -> bool {
+        self.session.is_some()
     }
 
     // Brings everyone's moves for the next tick into the world. If it fails, it can be called again.

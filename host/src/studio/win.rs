@@ -1,0 +1,893 @@
+// The windows themselves, in plain Win32. All state is on the UI thread; the game runs on its own (play.rs).
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Media::Audio::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::chat::{Chat, Settings};
+use crate::data::{self, Field};
+use crate::pack;
+use crate::play::{self, Input, Shared, lock};
+use crate::session::App;
+
+const OPEN: usize = 1;
+const RUN: usize = 2;
+const STEP: usize = 3;
+const RESTART: usize = 4;
+const SHIP: usize = 5;
+const DATA: usize = 6;
+const CHAT: usize = 7;
+const SETTINGS: usize = 8;
+const EXPORT: usize = 9;
+const LIST: usize = 20;
+const APPLY: usize = 21;
+const UNDO: usize = 22;
+const SEND: usize = 30;
+const STOP: usize = 31;
+const FRESH: usize = 32;
+const SAVE: usize = 40;
+const BROWSE: usize = 41;
+const FRAME: u32 = WM_APP + 1;
+
+struct Ui {
+    shared: Arc<Shared>,
+    chat: Option<Arc<Chat>>, // none in a packed game
+    dpi: i32,
+    packed: bool,
+    shipping: bool,
+    old_place: RECT,
+    main: HWND,
+    view: HWND,
+    buttons: Vec<HWND>,
+    status: HWND,
+    log: HWND,
+    command: HWND,
+    data: HWND,
+    list: HWND,
+    meaning: HWND,
+    value: HWND,
+    apply: HWND,
+    undo: HWND,
+    fields: Vec<Field>,
+    path: String,             // of the file in the data window
+    history: Vec<(String, Vec<u8>)>, // files as they were before each change
+    talk: HWND,
+    told: HWND,
+    ask: HWND,
+    talk_buttons: Vec<HWND>,
+    settings: HWND,
+    instructions: HWND,
+    custom: HWND,
+    claude: HWND,
+    settings_rest: Vec<HWND>, // labels and buttons, in order
+}
+
+thread_local! {
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+// Windows calls back into window procedures while a call is running, so nothing here may hold the state over a call
+// that sends messages. `with` is for reading and writing fields only.
+fn with<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
+    UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.as_mut().map(f)))
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn narrow(text: &[u16]) -> String {
+    let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..end])
+}
+
+fn text_of(window: HWND) -> String {
+    unsafe {
+        let mut buffer = vec![0u16; GetWindowTextLengthW(window) as usize + 1];
+        GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32);
+        narrow(&buffer)
+    }
+}
+
+fn set_text(window: HWND, text: &str) {
+    if text_of(window) != text {
+        unsafe { SetWindowTextW(window, wide(text).as_ptr()) };
+    }
+}
+
+fn lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+// Adds to the end of a text box, and forgets the oldest once it is long.
+fn append(window: HWND, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    unsafe {
+        let length = GetWindowTextLengthW(window);
+        if length > 200_000 {
+            SendMessageW(window, EM_SETSEL, 0, 100_000);
+            SendMessageW(window, EM_REPLACESEL, 0, wide("").as_ptr() as LPARAM);
+        }
+        let end = GetWindowTextLengthW(window);
+        SendMessageW(window, EM_SETSEL, end as usize, end as isize);
+        SendMessageW(window, EM_REPLACESEL, 0, wide(&lines(text)).as_ptr() as LPARAM);
+    }
+}
+
+fn message(owner: HWND, text: &str) {
+    unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide("RattleStudio").as_ptr(), MB_OK | MB_ICONINFORMATION) };
+}
+
+struct Maker {
+    instance: HINSTANCE,
+    font: HFONT,
+}
+
+impl Maker {
+    fn control(&self, parent: HWND, class: &str, text: &str, style: u32, id: usize) -> HWND {
+        unsafe {
+            let edge = if class == "EDIT" || class == "SysListView32" { WS_EX_CLIENTEDGE } else { 0 };
+            let style = WS_CHILD | WS_VISIBLE | style;
+            let w = CreateWindowExW(edge, wide(class).as_ptr(), wide(text).as_ptr(), style, 0, 0, 10, 10, parent, id as HMENU, self.instance, null());
+            SendMessageW(w, WM_SETFONT, self.font as usize, 1);
+            w
+        }
+    }
+
+    fn button(&self, parent: HWND, text: &str, id: usize) -> HWND {
+        self.control(parent, "BUTTON", text, WS_TABSTOP, id)
+    }
+
+    fn many_lines(&self, parent: HWND, read_only: bool) -> HWND {
+        let only = if read_only { ES_READONLY as u32 } else { WS_TABSTOP };
+        let w = self.control(parent, "EDIT", "", WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | only, 0);
+        unsafe { SendMessageW(w, EM_SETLIMITTEXT, 1_000_000, 0) };
+        w
+    }
+
+    fn one_line(&self, parent: HWND) -> HWND {
+        self.control(parent, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, 0)
+    }
+
+    fn window(&self, class: &str, title: &str, width: i32, height: i32) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                0, wide(class).as_ptr(), wide(title).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, width, height,
+                null_mut(), null_mut(), self.instance, null(),
+            )
+        }
+    }
+}
+
+fn place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
+    unsafe { MoveWindow(window, x, y, width.max(1), height.max(1), 1) };
+}
+
+pub fn main(game: Option<String>) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let packed = std::fs::read(&exe).ok().and_then(|bytes| pack::unpack(&bytes));
+    let settings = Settings::new();
+    let mut app = App::new();
+    let game = if packed.is_none() { prepare(&exe, &settings, &mut app, game) } else { String::new() };
+    let shared = Shared::new(app);
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
+        InitCommonControlsEx(&controls);
+        for (name, procedure) in [
+            ("RattleMain", main_window as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
+            ("RattleView", view_window), ("RattleData", data_window), ("RattleChat", chat_window), ("RattleSettings", settings_window),
+        ] {
+            let name = wide(name);
+            let mut class: WNDCLASSW = zeroed();
+            class.lpfnWndProc = Some(procedure);
+            class.hInstance = instance;
+            class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            class.hbrBackground = (COLOR_BTNFACE + 1) as usize as HBRUSH;
+            class.lpszClassName = name.as_ptr();
+            RegisterClassW(&class);
+        }
+        let dpi = GetDpiForSystem().max(96) as i32;
+        let font = |name: &str| CreateFontW(-dpi / 8, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, wide(name).as_ptr());
+        let (ui_font, mono) = (font("Malgun Gothic"), font("Consolas"));
+        let make = Maker { instance, font: ui_font };
+        let s = |n: i32| n * dpi / 96;
+        let main = make.window("RattleMain", "RattleStudio", s(1280), s(760));
+        let view = make.control(main, "RattleView", "", 0, 0);
+        let names = [
+            ("게임 열기", OPEN), ("정지", RUN), ("한 틱", STEP), ("다시 시작", RESTART), ("쉬핑으로 보기", SHIP), ("데이터", DATA), ("AI 대화", CHAT),
+            ("설정", SETTINGS), ("exe로 내보내기", EXPORT),
+        ];
+        let buttons = names.iter().map(|(t, id)| make.button(main, t, *id)).collect();
+        let status = make.control(main, "STATIC", "", 0, 0);
+        let log = make.many_lines(main, true);
+        let command = make.one_line(main);
+        SendMessageW(log, WM_SETFONT, mono as usize, 1);
+        SendMessageW(command, WM_SETFONT, mono as usize, 1);
+        SendMessageW(command, EM_SETCUEBANNER, 1, wide("엔진 명령을 적고 Enter (예: help)").as_ptr() as LPARAM);
+
+        let data = make.window("RattleData", "게임 데이터", s(760), s(620));
+        let list = make.control(data, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, LIST);
+        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as isize);
+        for (i, (title, width)) in [("종류", 90), ("대상", 130), ("이름", 130), ("값", 340)].iter().enumerate() {
+            let mut title = wide(title);
+            let mut column: LVCOLUMNW = zeroed();
+            column.mask = LVCF_TEXT | LVCF_WIDTH;
+            column.cx = s(*width);
+            column.pszText = title.as_mut_ptr();
+            SendMessageW(list, LVM_INSERTCOLUMNW, i, &column as *const _ as LPARAM);
+        }
+        let meaning = make.control(data, "STATIC", "바꿀 줄을 고르세요.", 0, 0);
+        let value = make.one_line(data);
+        let apply = make.button(data, "저장", APPLY);
+        let undo = make.button(data, "되돌리기", UNDO);
+
+        let talk = make.window("RattleChat", "AI 대화", s(620), s(720));
+        let told = make.many_lines(talk, true);
+        let ask = make.many_lines(talk, false);
+        let talk_buttons = vec![make.button(talk, "보내기", SEND), make.button(talk, "멈추기", STOP), make.button(talk, "새 대화", FRESH)];
+
+        let options = make.window("RattleSettings", "설정", s(640), s(560));
+        let label = |t: &str| make.control(options, "STATIC", t, 0, 0);
+        let settings_rest = vec![
+            label("개인 지침 (AI가 대화할 때마다 따릅니다. 예: 존댓말로 짧게 답해 줘)"),
+            label("Custom 폴더 (직접 만든 함수, 에셋, 규칙을 모든 게임에 붙입니다)"),
+            make.button(options, "찾기", BROWSE),
+            label("Claude Code 파일의 위치 (비워 두면 자동으로 찾습니다)"),
+            make.button(options, "저장", SAVE),
+        ];
+        let instructions = make.many_lines(options, false);
+        let custom = make.one_line(options);
+        let claude = make.one_line(options);
+        set_text(instructions, &lines(&settings.read("instructions.md")));
+        set_text(custom, settings.read("custom.txt").trim());
+        set_text(claude, settings.read("claude-path.txt").trim());
+
+        let is_packed = packed.is_some();
+        let chat = if is_packed { None } else { Chat::new(shared.clone(), settings).ok() };
+        UI.set(Some(Ui {
+            shared: shared.clone(), chat, dpi, packed: is_packed, shipping: is_packed, old_place: zeroed(), main, view, buttons,
+            status, log, command, data, list, meaning, value, apply, undo, fields: Vec::new(), path: String::new(), history: Vec::new(), talk, told, ask,
+            talk_buttons, settings: options, instructions, custom, claude, settings_rest,
+        }));
+        append(told, "게임에 대해 무엇이든 부탁해 보세요. 예: 꼬리잡기 게임에 점프대를 두 개 놓아 줘\n이 PC에 설치되어 있고 로그인된 Claude Code가 답합니다.\n");
+        if let Some(p) = packed {
+            set_text(main, &p.name);
+            shared.send(Input::Packed(p));
+        } else if !game.is_empty() {
+            shared.send(Input::Open(game));
+        }
+        let (copy, target) = (shared.clone(), main as isize);
+        let player = std::thread::spawn(move || play::run(copy, || {
+            PostMessageW(target as HWND, FRAME, 0, 0);
+        }));
+        let copy = shared.clone();
+        std::thread::spawn(move || sound(&copy));
+        arrange_main();
+        ShowWindow(main, SW_SHOW);
+        SetFocus(view);
+        SetTimer(main, 1, 200, None);
+        let mut m: MSG = zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            let forms = with(|u| (u.data, u.settings)).unwrap_or((null_mut(), null_mut()));
+            if !typed(&m) && IsDialogMessageW(forms.0, &m) == 0 && IsDialogMessageW(forms.1, &m) == 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        shared.send(Input::Quit);
+        with(|u| u.chat.clone()).flatten().inspect(|c| c.stop());
+        let _ = player.join();
+    }
+}
+
+// Chooses the folder to work in, puts the example games there if it has none, and returns the game to open.
+fn prepare(exe: &std::path::Path, settings: &Settings, app: &mut App, game: Option<String>) -> String {
+    let game = game.map(|g| std::path::absolute(&g).unwrap_or(g.into()).to_string_lossy().into_owned());
+    if let Some(folder) = exe.parent() {
+        let _ = std::env::set_current_dir(folder);
+    }
+    if !std::path::Path::new("games").exists() && std::fs::create_dir("games").is_ok() {
+        for name in crate::library::names().iter().filter(|n| n.starts_with("games/")) {
+            let _ = std::fs::write(name, crate::library::file(name).unwrap_or_default());
+        }
+    }
+    let custom = settings.read("custom.txt").trim().to_string();
+    app.custom = if custom.is_empty() { "Custom".into() } else { custom };
+    if app.custom == "Custom" {
+        let _ = std::fs::create_dir_all("Custom");
+    }
+    game.unwrap_or_else(|| "games/tag.rw".into())
+}
+
+// Enter in the command line and in the chat's box.
+fn typed(m: &MSG) -> bool {
+    if m.message != WM_KEYDOWN || m.wParam != VK_RETURN as usize {
+        return false;
+    }
+    let Some((command, ask, value, shared)) = with(|u| (u.command, u.ask, u.value, u.shared.clone())) else { return false };
+    if m.hwnd == command {
+        let text = text_of(command);
+        if !text.trim().is_empty() {
+            shared.send(Input::Command(text));
+            set_text(command, "");
+        }
+        return true;
+    }
+    if m.hwnd == value {
+        apply();
+        return true;
+    }
+    if m.hwnd == ask && unsafe { GetKeyState(VK_SHIFT as i32) } >= 0 {
+        send();
+        return true;
+    }
+    false
+}
+
+fn physical(code: usize) -> Option<&'static str> {
+    let code = code as u16;
+    let name = match code {
+        VK_LEFT => "left", VK_RIGHT => "right", VK_UP => "up", VK_DOWN => "down", VK_SPACE => "space", VK_SHIFT => "shift", VK_CONTROL => "ctrl",
+        VK_RETURN => "enter",
+        _ => {
+            let c = (code as u8 as char).to_ascii_lowercase().to_string();
+            return if code < 128 { play::KEYS.iter().find(|k| **k == c).copied() } else { None };
+        }
+    };
+    play::KEYS.iter().find(|k| **k == name).copied()
+}
+
+// ---- the test window ----
+
+fn arrange_main() {
+    let Some((main, view, buttons, status, log, command, dpi, bare)) =
+        with(|u| (u.main, u.view, u.buttons.clone(), u.status, u.log, u.command, u.dpi, u.shipping))
+    else {
+        return;
+    };
+    unsafe {
+        let mut r: RECT = zeroed();
+        GetClientRect(main, &mut r);
+        let s = |n: i32| n * dpi / 96;
+        for w in buttons.iter().chain([&status, &log, &command]) {
+            ShowWindow(*w, if bare { SW_HIDE } else { SW_SHOWNA });
+        }
+        if bare {
+            place(view, 0, 0, r.right, r.bottom);
+        } else {
+            let (mut x, gap) = (s(8), s(6));
+            for (b, width) in buttons.iter().zip([84, 66, 60, 78, 104, 66, 70, 56, 112]) {
+                place(*b, x, s(8), s(width), s(28));
+                x += s(width) + gap;
+            }
+            let (top, side) = (s(44), s(380).min(r.right / 2));
+            place(view, 0, top, r.right - side, r.bottom - top);
+            let x = r.right - side + gap;
+            let width = side - gap * 2;
+            place(status, x, top, width, s(150));
+            place(log, x, top + s(154), width, r.bottom - top - s(154) - s(40));
+            place(command, x, r.bottom - s(34), width, s(26));
+        }
+        GetClientRect(view, &mut r);
+        with(|u| *lock(&u.shared.size) = (r.right.max(0) as usize, r.bottom.max(0) as usize));
+        InvalidateRect(view, null(), 0);
+    }
+}
+
+fn ship(on: bool) {
+    let Some((main, view, shared, packed, old)) = with(|u| (u.main, u.view, u.shared.clone(), u.packed, u.old_place)) else { return };
+    if packed {
+        return;
+    }
+    unsafe {
+        if on {
+            let mut r: RECT = zeroed();
+            GetWindowRect(main, &mut r);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST), &mut info);
+            with(|u| (u.old_place, u.shipping) = (r, true));
+            SetWindowLongPtrW(main, GWL_STYLE, (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as isize);
+            let m = info.rcMonitor;
+            SetWindowPos(main, null_mut(), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED | SWP_NOZORDER);
+        } else {
+            with(|u| u.shipping = false);
+            SetWindowLongPtrW(main, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as isize);
+            SetWindowPos(main, null_mut(), old.left, old.top, old.right - old.left, old.bottom - old.top, SWP_FRAMECHANGED | SWP_NOZORDER);
+        }
+        // Shipping is the game as a player gets it: from the start, without tools, and a fault doesn't stop it.
+        shared.send(Input::Debug(!on));
+        shared.send(Input::Restart);
+        arrange_main();
+        SetFocus(view);
+    }
+}
+
+fn refresh_status() {
+    let Some((shared, chat, status, log, told, run, main, packed, send_button)) = with(|u| {
+        (u.shared.clone(), u.chat.clone(), u.status, u.log, u.told, u.buttons[1], u.main, u.packed, u.talk_buttons[0])
+    }) else {
+        return;
+    };
+    let s = lock(&shared.status).clone();
+    if packed {
+        return;
+    }
+    let state = if s.over { "끝남" } else if s.ai { "AI가 작업 중이라 잠시 멈춤" } else if s.running { "실행 중" } else { "멈춤" };
+    let text = format!(
+        "{state}   틱 {}   {}프레임/초   그리기 {}ms   물체 {}개\n\n값  {}\n\n키  {}\n(그림을 한 번 누르면 키가 게임으로 갑니다)",
+        s.tick, s.fps, s.draw_ms, s.entities, s.globals, s.keys
+    );
+    set_text(status, &lines(&text));
+    set_text(run, if s.running && !s.over { "정지" } else { "실행" });
+    set_text(main, &if s.game.is_empty() { "RattleStudio".to_string() } else { format!("RattleStudio - {} (디버그)", s.game) });
+    let news = std::mem::take(&mut *lock(&shared.log));
+    append(log, &news);
+    if let Some(chat) = chat {
+        let news = std::mem::take(&mut *lock(&chat.log));
+        append(told, &news);
+        unsafe { EnableWindow(send_button, !chat.busy.load(Ordering::Relaxed) as i32) };
+    }
+}
+
+unsafe extern "system" fn main_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_SIZE => arrange_main(),
+            FRAME => {
+                if let Some(view) = with(|u| u.view) {
+                    InvalidateRect(view, null(), 0);
+                }
+            }
+            WM_TIMER => refresh_status(),
+            WM_COMMAND if a >> 16 == 0 && b != 0 => press(a & 0xffff),
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(w, m, a, b),
+        }
+        0
+    }
+}
+
+fn press(id: usize) {
+    let Some((shared, main, view, data, talk, settings, ask)) = with(|u| (u.shared.clone(), u.main, u.view, u.data, u.talk, u.settings, u.ask)) else { return };
+    unsafe {
+        match id {
+            OPEN => {
+                if let Some(path) = choose(main, false, "게임 (*.rw)\0*.rw\0\0", "") {
+                    shared.send(Input::Open(path));
+                }
+            }
+            RUN => {
+                let s = lock(&shared.status).clone();
+                shared.send(if s.over { Input::Restart } else { Input::Run(!s.running) });
+            }
+            STEP => shared.send(Input::Step),
+            RESTART => shared.send(Input::Restart),
+            SHIP => return ship(true),
+            DATA => {
+                fill(true);
+                return front(data);
+            }
+            CHAT => {
+                front(talk);
+                SetFocus(ask);
+                return;
+            }
+            SETTINGS => return front(settings),
+            EXPORT => export(main, &shared),
+            _ => return,
+        }
+        SetFocus(view);
+    }
+}
+
+fn front(w: HWND) {
+    unsafe {
+        ShowWindow(w, SW_SHOWNORMAL);
+        SetForegroundWindow(w);
+    }
+}
+
+// Asks for a file. The dialog may change the working folder, so it is put back.
+fn choose(owner: HWND, save: bool, filter: &str, name: &str) -> Option<String> {
+    unsafe {
+        let folder = std::env::current_dir().ok();
+        let mut buffer = vec![0u16; 1024];
+        for (i, c) in name.encode_utf16().enumerate() {
+            buffer[i] = c;
+        }
+        let (filter, extension) = (wide(filter), wide(if save { "exe" } else { "rw" }));
+        let start = wide(&folder.as_ref().map(|f| f.join(if save { "" } else { "games" }).to_string_lossy().into_owned()).unwrap_or_default());
+        let mut o: OPENFILENAMEW = zeroed();
+        o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        o.hwndOwner = owner;
+        o.lpstrFilter = filter.as_ptr();
+        o.lpstrFile = buffer.as_mut_ptr();
+        o.nMaxFile = buffer.len() as u32;
+        o.lpstrInitialDir = start.as_ptr();
+        o.lpstrDefExt = extension.as_ptr();
+        o.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
+        let ok = if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) };
+        if let Some(f) = folder {
+            let _ = std::env::set_current_dir(f);
+        }
+        if ok != 0 { Some(narrow(&buffer)) } else { None }
+    }
+}
+
+fn export(main: HWND, shared: &Shared) {
+    let (game, custom) = {
+        let server = lock(&shared.server);
+        (server.games[0].app.game.clone(), server.games[0].app.custom.clone())
+    };
+    if game.is_empty() {
+        return message(main, "먼저 게임을 열어 주세요.");
+    }
+    let made = pack::collect(&game, &custom).and_then(|p| {
+        let exe = std::fs::read(std::env::current_exe()?)?;
+        Ok((p.name.clone(), pack::pack(&exe, &p)))
+    });
+    match made {
+        Ok((name, bytes)) => {
+            if let Some(path) = choose(main, true, "프로그램 (*.exe)\0*.exe\0\0", &format!("{name}.exe")) {
+                match std::fs::write(&path, bytes) {
+                    Ok(()) => message(main, &format!("{path}\n\n이 파일 하나만 있으면 게임이 실행됩니다.")),
+                    Err(e) => message(main, &format!("쓰지 못했습니다: {e}")),
+                }
+            }
+        }
+        Err(e) => message(main, &format!("만들지 못했습니다: {e}")),
+    }
+}
+
+unsafe extern "system" fn view_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_PAINT => {
+                let mut p: PAINTSTRUCT = zeroed();
+                let dc = BeginPaint(w, &mut p);
+                let mut r: RECT = zeroed();
+                GetClientRect(w, &mut r);
+                if let Some(shared) = with(|u| u.shared.clone()) {
+                    let f = lock(&shared.frame);
+                    if f.bgr.is_empty() {
+                        FillRect(dc, &r, GetStockObject(BLACK_BRUSH) as HBRUSH);
+                    } else {
+                        let mut info: BITMAPINFO = zeroed();
+                        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                        info.bmiHeader.biWidth = f.width as i32;
+                        info.bmiHeader.biHeight = -(f.height as i32);
+                        info.bmiHeader.biPlanes = 1;
+                        info.bmiHeader.biBitCount = 24;
+                        SetStretchBltMode(dc, HALFTONE);
+                        let (from, bits) = ((f.width as i32, f.height as i32), f.bgr.as_ptr() as *const c_void);
+                        StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, from.0, from.1, bits, &info, DIB_RGB_COLORS, SRCCOPY);
+                    }
+                }
+                EndPaint(w, &p);
+            }
+            WM_ERASEBKGND => return 1,
+            WM_LBUTTONDOWN => {
+                SetFocus(w);
+            }
+            WM_KEYDOWN | WM_KEYUP => {
+                if a == VK_ESCAPE as usize && m == WM_KEYDOWN {
+                    let (packed, shipping, main) = with(|u| (u.packed, u.shipping, u.main)).unwrap_or((false, false, null_mut()));
+                    if packed {
+                        PostMessageW(main, WM_CLOSE, 0, 0);
+                    } else if shipping {
+                        ship(false);
+                    }
+                } else if let Some(key) = physical(a) {
+                    with(|u| u.shared.send(Input::Key(key, m == WM_KEYDOWN)));
+                }
+            }
+            // Keys let go elsewhere would stay down for ever.
+            WM_KILLFOCUS => {
+                with(|u| play::KEYS.iter().for_each(|k| u.shared.send(Input::Key(k, false))));
+            }
+            _ => return DefWindowProcW(w, m, a, b),
+        }
+        0
+    }
+}
+
+// ---- the data window ----
+
+// Reads the values of the game's file again. `always` also if the file is the same as before.
+fn fill(always: bool) {
+    let Some((shared, list, old, before)) = with(|u| (u.shared.clone(), u.list, u.fields.clone(), u.path.clone())) else { return };
+    let path = lock(&shared.status).game.clone();
+    let bytes = std::fs::read(&path).unwrap_or_default();
+    let fields = data::fields(&bytes);
+    if fields == old && path == before && !always {
+        return;
+    }
+    unsafe {
+        let chosen = SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0);
+        with(|u| (u.fields, u.path) = (fields.clone(), path.clone()));
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+        SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+        for (i, f) in fields.iter().enumerate() {
+            // Things without a name are told apart by where they stand.
+            let line = bytes[..f.start].iter().filter(|b| **b == b'\n').count() + 1;
+            let owner = if f.owner.starts_with('#') { format!("{} ({line}줄)", f.owner) } else { f.owner.clone() };
+            for (k, text) in [f.kind, &owner, &f.name, &f.value].iter().enumerate() {
+                let mut text = wide(text);
+                let mut item: LVITEMW = zeroed();
+                item.mask = LVIF_TEXT;
+                item.iItem = i as i32;
+                item.iSubItem = k as i32;
+                item.pszText = text.as_mut_ptr();
+                SendMessageW(list, if k == 0 { LVM_INSERTITEMW } else { LVM_SETITEMW }, 0, &item as *const _ as LPARAM);
+            }
+        }
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        if path == before && chosen >= 0 && (chosen as usize) < fields.len() {
+            let mut item: LVITEMW = zeroed();
+            item.state = LVIS_SELECTED | LVIS_FOCUSED;
+            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            let last = fields.len() as isize - 1;
+            SendMessageW(list, LVM_ENSUREVISIBLE, last as usize, 0);
+            SendMessageW(list, LVM_ENSUREVISIBLE, top as usize, 0);
+            SendMessageW(list, LVM_SETITEMSTATE, chosen as usize, &item as *const _ as LPARAM);
+        }
+        InvalidateRect(list, null(), 1);
+    }
+}
+
+fn chosen() -> Option<Field> {
+    let list = with(|u| u.list)?;
+    let i = unsafe { SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
+    with(|u| u.fields.get(usize::try_from(i).ok()?).cloned()).flatten()
+}
+
+fn apply() {
+    let Some((shared, value, meaning, path)) = with(|u| (u.shared.clone(), u.value, u.meaning, u.path.clone())) else { return };
+    let Some(field) = chosen() else { return set_text(meaning, "먼저 바꿀 줄을 고르세요.") };
+    let custom = lock(&shared.server).games[0].app.custom.clone();
+    let before = std::fs::read(&path).unwrap_or_default();
+    match data::save(&path, &custom, &field, &text_of(value)) {
+        Ok(()) => {
+            with(|u| u.history.push((path, before)));
+            fill(true);
+            shared.send(Input::Restart);
+            set_text(meaning, "저장했습니다. 게임을 다시 시작해 바로 적용했습니다.");
+        }
+        Err(why) => {
+            set_text(meaning, &why);
+            fill(false);
+        }
+    }
+}
+
+fn undo() {
+    let Some((shared, meaning, last)) = with(|u| (u.shared.clone(), u.meaning, u.history.pop())) else { return };
+    match last {
+        Some((path, bytes)) if std::fs::write(&path, &bytes).is_ok() => {
+            fill(true);
+            shared.send(Input::Restart);
+            set_text(meaning, "마지막으로 저장한 것을 되돌렸습니다.");
+        }
+        _ => set_text(meaning, "되돌릴 것이 없습니다."),
+    }
+}
+
+unsafe extern "system" fn data_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_SIZE => {
+                if let Some((list, meaning, value, apply, undo, dpi)) = with(|u| (u.list, u.meaning, u.value, u.apply, u.undo, u.dpi)) {
+                    let (wide, high) = ((b & 0xffff) as i32, (b >> 16 & 0xffff) as i32);
+                    let s = |n: i32| n * dpi / 96;
+                    place(list, s(8), s(8), wide - s(16), high - s(128));
+                    place(meaning, s(8), high - s(112), wide - s(16), s(66));
+                    place(value, s(8), high - s(38), wide - s(196), s(28));
+                    place(apply, wide - s(180), high - s(38), s(80), s(28));
+                    place(undo, wide - s(94), high - s(38), s(86), s(28));
+                }
+            }
+            WM_NOTIFY => {
+                let n = &*(b as *const NMLISTVIEW);
+                if n.hdr.idFrom == LIST && n.hdr.code == LVN_ITEMCHANGED && n.uNewState & LVIS_SELECTED != 0 {
+                    if let Some(f) = chosen() {
+                        if let Some((value, meaning)) = with(|u| (u.value, u.meaning)) {
+                            set_text(value, &f.value);
+                            let about = data::meaning(&f.name);
+                            set_text(meaning, &format!("{} {} {}   {about}", f.kind, f.owner, f.name));
+                        }
+                    }
+                }
+            }
+            WM_COMMAND if a & 0xffff == APPLY => apply(),
+            WM_COMMAND if a & 0xffff == UNDO => undo(),
+            // The AI may have changed the file.
+            WM_ACTIVATE if a & 0xffff != 0 => fill(false),
+            WM_CLOSE => {
+                ShowWindow(w, SW_HIDE);
+            }
+            _ => return DefWindowProcW(w, m, a, b),
+        }
+        0
+    }
+}
+
+// ---- the chat ----
+
+fn send() {
+    let Some((Some(chat), ask)) = with(|u| (u.chat.clone(), u.ask)) else { return };
+    let text = text_of(ask).replace("\r\n", "\n");
+    if !text.trim().is_empty() && !chat.busy.load(Ordering::Relaxed) {
+        set_text(ask, "");
+        chat.ask(text.trim().to_string());
+    }
+}
+
+unsafe extern "system" fn chat_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_SIZE => {
+                if let Some((told, ask, buttons, dpi)) = with(|u| (u.told, u.ask, u.talk_buttons.clone(), u.dpi)) {
+                    let (wide, high) = ((b & 0xffff) as i32, (b >> 16 & 0xffff) as i32);
+                    let s = |n: i32| n * dpi / 96;
+                    place(told, s(8), s(8), wide - s(16), high - s(120));
+                    place(ask, s(8), high - s(104), wide - s(112), s(96));
+                    for (i, button) in buttons.iter().enumerate() {
+                        place(*button, wide - s(96), high - s(104) + i as i32 * s(33), s(88), s(29));
+                    }
+                }
+            }
+            WM_COMMAND if b != 0 && a >> 16 == 0 => {
+                let Some(Some(chat)) = with(|u| u.chat.clone()) else { return 0 };
+                match a & 0xffff {
+                    SEND => send(),
+                    STOP => chat.stop(),
+                    FRESH => {
+                        chat.stop();
+                        chat.forget();
+                        chat.say("\n──── 새 대화 ────\n");
+                    }
+                    _ => {}
+                }
+            }
+            WM_CLOSE => {
+                ShowWindow(w, SW_HIDE);
+            }
+            _ => return DefWindowProcW(w, m, a, b),
+        }
+        0
+    }
+}
+
+// ---- settings ----
+
+unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_SIZE => {
+                if let Some((instructions, custom, claude, rest, dpi)) =
+                    with(|u| (u.instructions, u.custom, u.claude, u.settings_rest.clone(), u.dpi))
+                {
+                    let (wide, high) = ((b & 0xffff) as i32, (b >> 16 & 0xffff) as i32);
+                    let s = |n: i32| n * dpi / 96;
+                    let full = wide - s(16);
+                    place(rest[0], s(8), s(8), full, s(20));
+                    place(instructions, s(8), s(30), full, high - s(206));
+                    place(rest[1], s(8), high - s(166), full, s(20));
+                    place(custom, s(8), high - s(144), full - s(78), s(26));
+                    place(rest[2], wide - s(78), high - s(145), s(70), s(28));
+                    place(rest[3], s(8), high - s(106), full, s(20));
+                    place(claude, s(8), high - s(84), full, s(26));
+                    place(rest[4], wide - s(98), high - s(44), s(90), s(32));
+                }
+            }
+            WM_COMMAND if a & 0xffff == BROWSE => {
+                let mut info: BROWSEINFOW = zeroed();
+                let title = wide("Custom으로 쓸 폴더를 고르세요");
+                info.hwndOwner = w;
+                info.lpszTitle = title.as_ptr();
+                info.ulFlags = BIF_NEWDIALOGSTYLE;
+                let found = SHBrowseForFolderW(&info);
+                let mut path = [0u16; 1024];
+                if !found.is_null() && SHGetPathFromIDListW(found, path.as_mut_ptr()) != 0 {
+                    if let Some(custom) = with(|u| u.custom) {
+                        set_text(custom, &narrow(&path));
+                    }
+                }
+            }
+            WM_COMMAND if a & 0xffff == SAVE => {
+                let Some((Some(chat), shared, instructions, custom, claude)) =
+                    with(|u| (u.chat.clone(), u.shared.clone(), u.instructions, u.custom, u.claude))
+                else {
+                    return 0;
+                };
+                let folder = text_of(custom).trim().to_string();
+                if !folder.is_empty() && !std::path::Path::new(&folder).is_dir() {
+                    message(w, "Custom 폴더가 없습니다. 있는 폴더를 골라 주세요.");
+                    return 0;
+                }
+                let done = chat.settings.write("instructions.md", &text_of(instructions).replace("\r\n", "\n")).is_ok()
+                    && chat.settings.write("custom.txt", &folder).is_ok()
+                    && chat.settings.write("claude-path.txt", text_of(claude).trim()).is_ok();
+                let wanted = if folder.is_empty() { "Custom".to_string() } else { folder };
+                let changed = std::mem::replace(&mut lock(&shared.server).games[0].app.custom, wanted.clone()) != wanted;
+                lock(&shared.server).custom = wanted;
+                if changed {
+                    shared.send(Input::Restart);
+                }
+                message(w, if done { "저장했습니다. 개인 지침은 다음 말부터 적용됩니다." } else { "저장하지 못했습니다." });
+            }
+            WM_CLOSE => {
+                ShowWindow(w, SW_HIDE);
+            }
+            _ => return DefWindowProcW(w, m, a, b),
+        }
+        0
+    }
+}
+
+// ---- sound ----
+
+// Hands the ticks' samples to Windows. Each buffer is used again once it has been played.
+fn sound(shared: &Shared) {
+    const BUFFERS: usize = 32;
+    unsafe {
+        let mut format: WAVEFORMATEX = zeroed();
+        format.wFormatTag = WAVE_FORMAT_PCM as u16;
+        format.nChannels = 2;
+        format.nSamplesPerSec = 22050;
+        format.wBitsPerSample = 16;
+        format.nBlockAlign = 4;
+        format.nAvgBytesPerSec = 22050 * 4;
+        let mut device: HWAVEOUT = null_mut();
+        if waveOutOpen(&mut device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != 0 {
+            shared.say("소리 장치를 열지 못해 소리 없이 실행합니다.");
+            return;
+        }
+        let mut data: Vec<Vec<i16>> = vec![Vec::new(); BUFFERS];
+        let mut heads: Vec<WAVEHDR> = (0..BUFFERS).map(|_| zeroed()).collect();
+        let size = size_of::<WAVEHDR>() as u32;
+        let mut next = 0;
+        while !shared.quit.load(Ordering::Relaxed) {
+            let free = heads[next].dwFlags & WHDR_PREPARED == 0 || heads[next].dwFlags & WHDR_DONE != 0;
+            // Ticks come in bursts, one burst for each picture.
+            let chunk: Vec<i16> = if free { lock(&shared.audio).drain(..).flatten().collect() } else { Vec::new() };
+            if chunk.is_empty() {
+                std::thread::sleep(Duration::from_millis(3));
+                continue;
+            }
+            if heads[next].dwFlags & WHDR_PREPARED != 0 {
+                waveOutUnprepareHeader(device, &mut heads[next], size);
+            }
+            // A tenth of a second of silence first if nothing is playing, so that a late tick doesn't leave a gap.
+            let idle = heads.iter().all(|h| h.dwFlags & WHDR_PREPARED == 0 || h.dwFlags & WHDR_DONE != 0);
+            data[next] = if idle { [vec![0; 4410], chunk].concat() } else { chunk };
+            heads[next] = zeroed();
+            heads[next].lpData = data[next].as_mut_ptr() as *mut u8;
+            heads[next].dwBufferLength = data[next].len() as u32 * 2;
+            waveOutPrepareHeader(device, &mut heads[next], size);
+            waveOutWrite(device, &mut heads[next], size);
+            next = (next + 1) % BUFFERS;
+        }
+        waveOutReset(device);
+        waveOutClose(device);
+    }
+}

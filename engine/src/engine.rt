@@ -32,7 +32,7 @@ pub struct Engine {
     saves: Vec<Save>,
     pub bank: Bank,
     seen: Vec<Entity>, // what the last `diff` saw
-    eye: Option<(i64, [i64; 3])>, // set by `follow`: an entity and the camera's offset from it
+    pub eye: Option<(i64, [i64; 3])>, // set by `follow`: an entity and the camera's offset from it
 }
 
 // `file` asks the host to write a file. The core itself does no IO.
@@ -1414,7 +1414,7 @@ fn calls(text: &[u8], funcs: &Vec<Func>) -> bool {
 }
 
 // Puts the camera where `follow` wants it. Returns the settings to put back.
-fn aim(w: &mut World, eye: &Option<(i64, [i64; 3])>) -> Vec<i64> {
+pub fn aim(w: &mut World, eye: &Option<(i64, [i64; 3])>) -> Vec<i64> {
     let old = w.settings.clone();
     if let Some((id, off)) = eye {
         let i = w.index(*id);

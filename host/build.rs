@@ -45,6 +45,19 @@ fn inline(folder: &str, root: &str) -> String {
     out
 }
 
+// Asks Windows for its present controls and sharp text. Without a resource compiler, the windows only look older.
+fn look(dir: &str) {
+    println!("cargo:rerun-if-changed=src/studio/studio.rc");
+    println!("cargo:rerun-if-changed=src/studio/studio.manifest");
+    let out = Path::new(dir).join("studio.o");
+    let made = ["x86_64-w64-mingw32-windres", "windres"].iter().any(|tool| {
+        std::process::Command::new(tool).args(["src/studio/studio.rc", "-O", "coff", "-o"]).arg(&out).status().is_ok_and(|s| s.success())
+    });
+    if made && env::var("CARGO_CFG_TARGET_ENV").unwrap() == "gnu" {
+        println!("cargo:rustc-link-arg-bin=rattle-studio={}", out.display());
+    }
+}
+
 fn main() {
     let dir = env::var("OUT_DIR").unwrap();
     let engine = String::from("extern crate alloc;\n") + &inline("../engine/src", "lib.rt");
@@ -52,4 +65,11 @@ fn main() {
     // The package's library is this crate's `engine`.
     let app = inline("../app/src", "main.rt").replace("use engine::", "use rattle_engine::");
     fs::write(Path::new(&dir).join("app.rs"), app).unwrap();
+    // The same modules without `main`, for the studio.
+    let modules: String = ["session", "files", "mcp"].iter().map(|m| format!("mod {m} {{\n{}}}\n", read(&format!("../app/src/{m}.rt")))).collect();
+    let modules = (modules + &format!("mod library {{\n{}}}\n", library())).replace("use engine::", "use rattle_engine::");
+    fs::write(Path::new(&dir).join("modules.rs"), modules).unwrap();
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
+        look(&dir);
+    }
 }

@@ -93,6 +93,10 @@ impl App {
                 return 1;
             }
         };
+        self.load_text(&bytes, path, out)
+    }
+
+    pub fn load_text(&mut self, bytes: &[u8], path: &str, out: &mut Vec<u8>) -> i64 {
         let mut failed = 0;
         let mut line = 1;
         let mut start = 0;
@@ -141,6 +145,7 @@ impl App {
 
     // A game, and what Custom has for it alone.
     pub fn load_game(&mut self, path: &str, out: &mut Vec<u8>) -> i64 {
+        self.game = String::from(path);
         let mut failed = self.load(path, out);
         if self.custom.len() > 0 {
             for tweak in scripts(&format!("{}/{}", self.custom, stem(path))) {

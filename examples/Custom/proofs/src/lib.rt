@@ -1,0 +1,14 @@
+// Your own proofs, on top of the engine's: tools/prove.sh --custom examples/Custom
+// A clause in braces is a claim about every possible input. The build fails if one can't be proved.
+#![dialect(Rust)]
+
+use engine::fixed::clamp;
+
+// Health after a hit never leaves its range, however large the hit.
+#[total]
+pub fn health(now: i64, hit: i64, most: i64) -> i64
+    requires { pos 0 ≤ℤ most }
+    ensures { pos 0 ≤ℤ result × result ≤ℤ most }
+{
+    clamp(now.saturating_sub(hit), 0, most)
+}

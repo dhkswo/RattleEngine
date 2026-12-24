@@ -64,9 +64,17 @@ All modules are in Rattle's Rust dialect (`#![dialect(Rust)]`), limited to the p
 - `tools/rattle-build.sh`: Rattle's bootstrap toolchain, which is AnTT, the reference front end and the verified small backend. It checks no contracts or borrows, an overflow there has no defined result, and it optimizes little. The first run takes about half an hour on 4 cores.
 - `host/`: rustc, with overflow checks on. It runs the tests and gives fast binaries on any OS.
 
-`BUILD.bazel` files are for the full Rattle compiler. In this dialect, overflow and bad indices panic, so memory safety needs no contract. **Nothing has been proved yet**: the prover comes with the full compiler, which takes hours to bootstrap and hasn't been built for this project. The first candidates for contracts are `fixed.rt` (bounds of each result), `World::index` and `merge_sort`.
+`BUILD.bazel` files are for the full Rattle compiler, which has the prover. `tools/prove.sh` runs it. What it proves about `engine/`:
 
-Keep out of the shared part: contracts in these files, `HashMap`, closures that capture `&mut`, trait objects, floats, and crates.
+- **Every function: no undefined behavior, for any input.** The engine has no `unsafe`, so this is close to what Rust's own rules give, but here it is a theorem. It does not say that a function never panics, ends, or computes the right thing.
+- **`clamp`, `limit`, `min`, `max`, `mul`, `div`, `floor`, `exp2`, `sin`, `cos`, `dot` and `cross` in `fixed.rt` are `#[total]`**: for any input they return, with no overflow, no division by zero and no panic. `abs` is too, except for the least `i64`.
+- **`clamp`, `limit`, `abs`, `min`, `max`, `mul` and `div` also have `ensures`**, such as the range of the result.
+
+**Not proved**: the rest of the engine's logic (physics, rules, pictures), that `sin` is a sine, and all of `app/` and `host/`. The proof covers the sources as Rattle compiles them. The Windows program is made by rustc from the same text with the contract lines taken out, so there the proof is about the algorithm and not the executable.
+
+To add a contract, put it above the body in `engine/src`, each clause on a line of its own that starts with its keyword, since `host/build.rs` drops such lines. The default tactic (`engine/proofs/Lib.antt`) answers most; it loses track of long chains of products, so give one step a function with a contract, as `rise` and `fall` do. If a claim passes, check that it says enough: `tools/prove.sh --refuses` puts bugs in and wants each refused. A user's own claims go in `Custom/proofs` (`examples/Custom/proofs`).
+
+Keep out of the shared part: `HashMap`, closures that capture `&mut`, trait objects, floats, and crates.
 
 ## Limits
 

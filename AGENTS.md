@@ -108,6 +108,8 @@ rule band on start { music(theme, 0.5); }                                      /
 
 A folder `Custom` beside you, or `--custom FOLDER`, holds what you want in every game. `open FILE.rw` starts anew with `Custom/*.rw`, the file, then `Custom/NAME_OF_THE_FILE/*.rw`, which can replace the game's rules by name. `examples/Custom` shows both. `source` prints the engine's code and documents.
 
+Claims that hold for every input, proved by Rattle, go in `Custom/proofs` (`examples/Custom/proofs`, then `tools/prove.sh --custom FOLDER`). They are about Rattle code on top of the engine's functions, not about `.rw` rules. Proving needs x86-64 Linux or WSL2 and Rattle's compiler, which takes hours to build. Playing needs neither. What the engine has proved about itself is in `docs/DESIGN.md`.
+
 ## Several players
 
 Give each hero `player=1`, `player=2`; `key()` and `on press` then hear only that player. `press right 30 by 2` tries it alone. `host 7777 2` on one machine and `join ADDRESS:7777` on the other share the game: both `press` and `step` as usual, and a tick runs once everyone's moves are in. `follow @red 0 5 8` is a camera of your own. `games/tag.rw` is an example, `help network` has the rest.

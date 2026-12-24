@@ -4,7 +4,9 @@ use std::{env, fs, path::Path};
 fn read(path: &str) -> String {
     println!("cargo:rerun-if-changed={path}");
     let text = fs::read_to_string(path).expect(path);
-    text.lines().filter(|l| !l.starts_with("#![dialect(")).map(|l| format!("{l}\n")).collect()
+    // rustc has no contracts. Each is on lines of its own that start with one of these.
+    const PROOFS: [&str; 8] = ["#![dialect(", "#[total]", "#[never_panics]", "requires", "ensures", "total_if", "panics_only_if", "ghost {"];
+    text.lines().filter(|l| !PROOFS.iter().any(|p| l.trim_start().starts_with(p))).map(|l| format!("{l}\n")).collect()
 }
 
 // The files that `source` shows, as a module in place of app/src/library.rt.

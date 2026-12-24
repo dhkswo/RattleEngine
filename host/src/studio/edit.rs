@@ -288,6 +288,7 @@ pub enum Edit {
     Focus,
     GameCamera,
     Add(String), // box, ball, floor, or a prefab's name
+    Use(String), // an asset, as `KIND NAME`, by what is selected
     Copy,
     Remove,
     Undo,
@@ -323,6 +324,7 @@ pub struct Scene {
     pub title: String,
     pub props: Vec<PropRow>,
     pub prefabs: Vec<String>,
+    pub assets: Vec<Row>,
     pub playing: bool,
     pub undo: bool,
     pub redo: bool,
@@ -630,6 +632,37 @@ impl Editor {
                 };
                 return self.insert(&line, next);
             }
+            Edit::Use(key) => {
+                let (kind, name) = key.split_once(' ').unwrap_or_default();
+                let values: &[(&str, &str)] = match kind {
+                    "texture" => &[("tex", name), ("color", "0xffffff")],
+                    "model" => &[("shape", "model"), ("model", name)],
+                    "anim" => &[("anim", name)],
+                    _ => &[],
+                };
+                if self.id() == 0 || values.is_empty() {
+                    self.note = "먼저 물체를 고르세요. 텍스처, 모델, 애니메이션을 입힐 수 있습니다.".into();
+                    return false;
+                }
+                if self.playing {
+                    for (n, v) in values {
+                        self.set(app, n, v);
+                    }
+                    return false;
+                }
+                self.read(app);
+                let Some((a, mut b)) = self.span() else {
+                    self.note = "이 물체는 게임 파일에 없습니다. Custom 폴더나 규칙이 만든 것입니다.".into();
+                    return false;
+                };
+                let mut new = self.text.clone();
+                for (n, v) in values {
+                    let next = put(&new, (a, b), n, v);
+                    b = b + next.len() - new.len();
+                    new = next;
+                }
+                return self.write(new);
+            }
             Edit::Copy => {
                 self.read(app);
                 let (Some(span), Some(i)) = (self.span(), self.index(&app.engine.world)) else {
@@ -854,7 +887,7 @@ impl Editor {
         let title = rows.iter().find(|r| r.key == self.selected && !r.key.is_empty()).map(|r| r.label.clone()).unwrap_or_default();
         let props = self.props(app);
         Scene {
-            rows, title, props, prefabs, selected: self.selected.clone(), playing: self.playing, undo: self.done > 0, redo: self.done < self.changes.len(),
+            rows, title, props, prefabs, assets: crate::assets::rows(app), selected: self.selected.clone(), playing: self.playing, undo: self.done > 0, redo: self.done < self.changes.len(),
             tool: self.tool, snap: self.snap, free: self.view.is_some() && !self.playing, note: self.note.clone(),
         }
     }
@@ -1010,6 +1043,15 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         // The rule needs @b.
         b.go(Edit::Select("e2".into()));
         assert!(!b.go(Edit::Remove) || b.app.run(b"check").ok);
+        // Things put on an asset, in one step each.
+        std::fs::write(&b.path, "model m { body size=1,1,1; }\ntexture t 16 { color = 0xff0000; }\nspawn a shape=box // one\n").unwrap();
+        b.open();
+        b.ed.scene(&mut b.app);
+        b.go(Edit::Select("e1".into()));
+        assert!(b.go(Edit::Use("model m".into())) && b.go(Edit::Use("texture t".into())) && !b.go(Edit::Use("sound s".into())));
+        assert!(b.text().ends_with("spawn a shape=model model=m tex=t color=0xffffff // one\n"), "{}", b.text());
+        std::fs::write(&b.path, TEXT.to_owned() + "spawn box1 body=static pos=0,1.5,0\nspawn ball1\n").unwrap();
+        b.open();
         // Someone else's change moves the ids. The next edit doesn't hit another thing.
         b.go(Edit::Select("e4".into()));
         b.ed.scene(&mut b.app);

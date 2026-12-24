@@ -7,6 +7,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
+mod assets;
 mod chat;
 mod data;
 mod edit;

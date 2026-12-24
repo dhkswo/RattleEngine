@@ -1,5 +1,6 @@
 // The editor's docks around the picture: tools, the list of things, the inspector, and the dark look they share.
 use super::*;
+use crate::assets::{self, Preview};
 use crate::edit::{Edit, PropRow, Row, Scene, Tool};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT};
@@ -16,7 +17,47 @@ const TEXT: u32 = 0xdfe3ea;
 const FAINT: u32 = 0x8a919e;
 const LIVE: u32 = 0xe08a2c; // while the game runs
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Low {
+    Log,
+    Files,
+    Assets,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    Things,
+    Props,
+    Files,
+    Assets,
+}
+
+// What a dock's edge is being pulled.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Edge {
+    Left,
+    Right,
+    Low,
+}
+
 pub struct Docks {
+    pub sizes: [i32; 4], // left, right, low, and right while it shows the chat; in units of 1/96 inch
+    pub pulled: Option<Edge>,
+    pub low: Low,
+    pub chat: bool, // at the right, instead of the inspector
+    pub low_buttons: Vec<HWND>,
+    pub filter: HWND,
+    pub trouble: bool, // only lines that tell of something wrong
+    pub log: String,
+    pub files_list: HWND,
+    pub files: Vec<Row>,
+    pub file: String, // the chosen one
+    pub assets_list: HWND,
+    pub assets: Vec<Row>,
+    pub asset: String,
+    pub picture: HWND,
+    pub about: HWND,
+    pub preview: Preview,
     pub scene: Scene,
     pub rows: Vec<Row>, // of the list, without what is folded
     pub props: Vec<PropRow>, // of the inspector; a heading has only a group
@@ -100,6 +141,12 @@ fn is_on(u: &Ui, id: usize) -> bool {
         TURN => s.tool == Tool::Turn,
         SIZE => s.tool == Tool::Size,
         SNAP => s.snap,
+        TAB_LOG => u.docks.low == Low::Log,
+        TAB_FILES => u.docks.low == Low::Files,
+        TAB_ASSETS => u.docks.low == Low::Assets,
+        TAB_PROPS => !u.docks.chat,
+        CHAT => u.docks.chat,
+        TROUBLE => u.docks.trouble,
         GAME_VIEW => !s.free,
         _ => false,
     }
@@ -116,7 +163,7 @@ pub fn edge(dc: HDC, r: &RECT) {
 
 // ---- making them ----
 
-pub fn make_docks(make: &Maker, main: HWND, dpi: i32) -> Docks {
+pub fn make_docks(make: &Maker, main: HWND, dpi: i32, saved: &str) -> Docks {
     unsafe {
         let s = |n: i32| n * dpi / 96;
         let list_of = |id: usize, columns: &[i32]| {
@@ -146,7 +193,21 @@ pub fn make_docks(make: &Maker, main: HWND, dpi: i32) -> Docks {
         let meaning = make.control(main, "STATIC", "", 0, 0);
         let editor = make.control(main, "EDIT", "", WS_BORDER | WS_CLIPSIBLINGS | ES_AUTOHSCROLL as u32, VALUE);
         ShowWindow(editor, SW_HIDE);
+        let names = [
+            ("기록", TAB_LOG), ("파일", TAB_FILES), ("에셋", TAB_ASSETS), ("속성", TAB_PROPS), ("AI 대화", CHAT), ("문제만", TROUBLE), ("지우기", CLEAR),
+            ("열기", OPEN_FILE), ("새 게임", NEW), ("메모장으로", NOTEPAD), ("듣기", LISTEN), ("고른 물체에 입히기", USE),
+        ];
+        let low_buttons = names.iter().map(|(t, id)| make.button(main, t, *id)).collect();
+        let filter = make.one_line(main);
+        SendMessageW(filter, EM_SETCUEBANNER, 1, wide("기록에서 찾기").as_ptr() as LPARAM);
+        let (files_list, assets_list) = (list_of(FILES, &[300]), list_of(ASSETS, &[300]));
+        let picture = make.control(main, "RattlePicture", "", 0, 0);
+        let about = make.many_lines(main, true);
+        let numbers: Vec<i32> = saved.split_whitespace().filter_map(|n| n.parse().ok()).collect();
         Docks {
+            sizes: numbers.try_into().unwrap_or([230, 310, 200, 400]), pulled: None, low: Low::Log, chat: false, low_buttons, filter, trouble: false,
+            log: String::new(), files_list, files: Vec::new(), file: String::new(), assets_list, assets: Vec::new(), asset: String::new(), picture, about,
+            preview: Preview::default(),
             // Not as any game is, so that the first look at one sets every button.
             scene: Scene { undo: true, redo: true, ..Scene::default() }, rows: Vec::new(), props: Vec::new(), folded: Vec::new(), search, list, title, props_list, meaning, editor,
             editing: String::new(), was: String::new(), brushes: [CreateSolidBrush(rgb(BACK)), CreateSolidBrush(rgb(PANEL))],
@@ -224,6 +285,7 @@ pub fn refresh_docks(shared: &Shared) {
             SendMessageW(props_list, LVM_SETITEMCOUNT, n, (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize);
             InvalidateRect(props_list, null(), 0);
         }
+        refresh_low(shared);
         set_text(title, if scene.title.is_empty() { "목록이나 화면에서 고르세요" } else { &scene.title });
         if (old.tool, old.snap, old.free, old.playing, old.undo, old.redo) != (scene.tool, scene.snap, scene.free, scene.playing, scene.undo, scene.redo) {
             let Some((buttons, view)) = with(|u| (u.buttons.clone(), u.view)) else { return };
@@ -249,21 +311,99 @@ pub fn refresh_docks(shared: &Shared) {
     }
 }
 
+// The docks below: the log takes news by itself, files are looked for again, and a picture comes when it is made.
+fn refresh_low(shared: &Shared) {
+    let Some((low, files, files_list, old, assets_list, had, about, picture, key)) = with(|u| {
+        let d = &u.docks;
+        (d.low, d.files.clone(), d.files_list, d.assets.clone(), d.assets_list, d.preview.key.clone(), d.about, d.picture, d.asset.clone())
+    }) else {
+        return;
+    };
+    unsafe {
+        let show = |list: HWND, n: usize| {
+            SendMessageW(list, LVM_SETITEMCOUNT, n, LVSICF_NOSCROLL as isize);
+            InvalidateRect(list, null(), 0);
+        };
+        if low == Low::Files {
+            let new = assets::files(&with(|u| text_of(u.custom)).filter(|c| !c.trim().is_empty()).unwrap_or("Custom".into()));
+            if new != files {
+                let n = new.len();
+                with(|u| u.docks.files = new);
+                show(files_list, n);
+            }
+        }
+        let new = with(|u| u.docks.scene.assets.clone()).unwrap_or_default();
+        if new != old {
+            let n = new.len();
+            with(|u| u.docks.assets = new);
+            show(assets_list, n);
+        }
+        let made = lock(&shared.preview).clone();
+        if made.key == key && made.key != had {
+            set_text(about, &lines(&made.text));
+            with(|u| u.docks.preview = made);
+            InvalidateRect(picture, null(), 1);
+            arrange_main();
+        }
+    }
+}
+
+// New lines of the log.
+pub fn add_log(news: &str) {
+    if news.is_empty() {
+        return;
+    }
+    let Some((log, filter, trouble)) = with(|u| {
+        let all = &mut u.docks.log;
+        all.push_str(news);
+        if all.len() > 400_000 {
+            let cut = (200_000..).find(|i| all.is_char_boundary(*i)).unwrap_or(0);
+            all.drain(..cut);
+        }
+        (u.log, u.docks.filter, u.docks.trouble)
+    }) else {
+        return;
+    };
+    let search = text_of(filter);
+    let some: String = news.lines().filter(|l| assets::passes(l, &search, trouble)).map(|l| format!("{l}\n")).collect();
+    append(log, &some);
+}
+
+pub fn filter_log() {
+    let Some((all, log)) = with(|u| (std::mem::take(&mut u.docks.log), u.log)) else { return };
+    set_text(log, "");
+    add_log(&all);
+}
+
+pub fn picture_window_paint(dc: HDC, r: &RECT) {
+    fill_rect(dc, r, PANEL);
+    with(|u| {
+        let f = &u.docks.preview.frame;
+        if f.width > 0 {
+            let k = (r.right as f64 / f.width as f64).min(r.bottom as f64 / f.height as f64);
+            let (w, h) = ((f.width as f64 * k) as i32, (f.height as f64 * k) as i32);
+            stretch(dc, f, RECT { left: (r.right - w) / 2, top: (r.bottom - h) / 2, right: w, bottom: h });
+        }
+    });
+}
+
 // ---- lists ----
 
 pub fn notified(b: LPARAM) -> LRESULT {
     unsafe {
         let head = &*(b as *const NMHDR);
-        let Some((list, props_list, shared)) = with(|u| (u.docks.list, u.docks.props_list, u.shared.clone())) else { return 0 };
-        let is_list = head.hwndFrom == list;
-        if !is_list && head.hwndFrom != props_list {
-            return 0;
-        }
+        let found = with(|u| {
+            let d = &u.docks;
+            let all = [(d.list, Which::Things), (d.props_list, Which::Props), (d.files_list, Which::Files), (d.assets_list, Which::Assets)];
+            (all.iter().find(|l| l.0 == head.hwndFrom).map(|l| l.1), u.shared.clone())
+        });
+        let Some((Some(which), shared)) = found else { return 0 };
+        let is_list = which != Which::Props;
         match head.code {
             LVN_GETDISPINFOW => {
                 let d = &mut *(b as *mut NMLVDISPINFOW);
                 if d.item.mask & LVIF_TEXT != 0 && d.item.cchTextMax > 0 {
-                    let text = with(|u| cell(u, is_list, d.item.iItem as usize, d.item.iSubItem)).unwrap_or_default();
+                    let text = with(|u| cell(u, which, d.item.iItem as usize, d.item.iSubItem)).unwrap_or_default();
                     let text: Vec<u16> = text.encode_utf16().take(d.item.cchTextMax as usize - 1).chain([0]).collect();
                     std::ptr::copy_nonoverlapping(text.as_ptr(), d.item.pszText, text.len());
                 }
@@ -274,14 +414,14 @@ pub fn notified(b: LPARAM) -> LRESULT {
                     CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
                     CDDS_ITEMPREPAINT => {
                         d.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_FOCUS | CDIS_HOT);
-                        let (text, back) = with(|u| paint_of(u, is_list, d.nmcd.dwItemSpec)).unwrap_or((TEXT, PANEL));
+                        let (text, back) = with(|u| paint_of(u, which, d.nmcd.dwItemSpec)).unwrap_or((TEXT, PANEL));
                         d.clrText = rgb(text);
                         d.clrTextBk = rgb(back);
                         return if is_list { CDRF_NEWFONT } else { CDRF_NOTIFYSUBITEMDRAW } as LRESULT;
                     }
                     _ => {
                         // The value is as bright as its name only if the file says it.
-                        let (text, back) = with(|u| paint_of(u, is_list, d.nmcd.dwItemSpec)).unwrap_or((TEXT, PANEL));
+                        let (text, back) = with(|u| paint_of(u, which, d.nmcd.dwItemSpec)).unwrap_or((TEXT, PANEL));
                         d.clrText = rgb(text);
                         d.clrTextBk = rgb(back);
                         return CDRF_NEWFONT as LRESULT;
@@ -292,7 +432,7 @@ pub fn notified(b: LPARAM) -> LRESULT {
                 let d = &*(b as *const NMLISTVIEW);
                 if d.iItem >= 0 && d.uNewState & LVIS_SELECTED != 0 && d.uOldState & LVIS_SELECTED == 0 {
                     if is_list {
-                        select(&shared, d.iItem as usize);
+                        select(&shared, which, d.iItem as usize);
                     } else if let Some((meaning, name)) = with(|u| (u.docks.meaning, u.docks.props.get(d.iItem as usize).map(|p| p.name.clone()))) {
                         set_text(meaning, data::meaning(&name.unwrap_or_default()));
                     }
@@ -310,9 +450,15 @@ pub fn notified(b: LPARAM) -> LRESULT {
                     }
                     return 0;
                 }
-                let row = with(|u| u.docks.rows.get(d.iItem as usize).cloned()).flatten();
+                let row = with(|u| rows_of(u, which).get(d.iItem as usize).cloned()).flatten();
                 let Some(row) = row else { return 0 };
-                select(&shared, d.iItem as usize);
+                select(&shared, which, d.iItem as usize);
+                if which != Which::Things {
+                    if head.code == NM_DBLCLK && !row.key.is_empty() {
+                        press(if which == Which::Files { OPEN_FILE } else if row.key.starts_with("sound") || row.key.starts_with("tune") { LISTEN } else { USE });
+                    }
+                    return 0;
+                }
                 if head.code == NM_RCLICK && row.key.starts_with('e') {
                     match menu(head.hwndFrom, &[("화면 가운데로 (F)", true), ("복제 (Ctrl+D)", true), ("지우기 (Delete)", true)]) {
                         Some(0) => shared.send(Input::Edit(Edit::Focus)),
@@ -341,19 +487,44 @@ pub fn notified(b: LPARAM) -> LRESULT {
     }
 }
 
-fn select(shared: &Shared, at: usize) {
-    if let Some(Some(row)) = with(|u| u.docks.rows.get(at).cloned())
-        && !row.key.is_empty()
-    {
-        close_editor(true);
-        shared.send(Input::Edit(Edit::Select(row.key)));
+fn rows_of(u: &Ui, which: Which) -> &[Row] {
+    match which {
+        Which::Files => &u.docks.files,
+        Which::Assets => &u.docks.assets,
+        _ => &u.docks.rows,
     }
 }
 
-fn cell(u: &Ui, is_list: bool, at: usize, column: i32) -> String {
-    if is_list {
-        let Some(r) = u.docks.rows.get(at) else { return String::new() };
-        let mark = if !r.key.is_empty() { "" } else if u.docks.folded.contains(&fold_name(r)) { "▶ " } else { "▼ " };
+fn select(shared: &Shared, which: Which, at: usize) {
+    if let Some(Some(row)) = with(|u| rows_of(u, which).get(at).cloned())
+        && !row.key.is_empty()
+    {
+        close_editor(true);
+        match which {
+            Which::Things | Which::Props => shared.send(Input::Edit(Edit::Select(row.key))),
+            Which::Files => {
+                let list = with(|u| {
+                    u.docks.file = row.key;
+                    u.docks.files_list
+                });
+                unsafe { InvalidateRect(list.unwrap_or(null_mut()), null(), 0) };
+            }
+            Which::Assets => {
+                let list = with(|u| {
+                    u.docks.asset = row.key.clone();
+                    u.docks.assets_list
+                });
+                unsafe { InvalidateRect(list.unwrap_or(null_mut()), null(), 0) };
+                shared.send(Input::Look(row.key));
+            }
+        }
+    }
+}
+
+fn cell(u: &Ui, which: Which, at: usize, column: i32) -> String {
+    if which != Which::Props {
+        let Some(r) = rows_of(u, which).get(at) else { return String::new() };
+        let mark = if !r.key.is_empty() || which != Which::Things { "" } else if u.docks.folded.contains(&fold_name(r)) { "▶ " } else { "▼ " };
         return format!("{}{mark}{}", "     ".repeat(r.depth as usize), r.label);
     }
     let Some(p) = u.docks.props.get(at) else { return String::new() };
@@ -365,11 +536,16 @@ fn cell(u: &Ui, is_list: bool, at: usize, column: i32) -> String {
     }
 }
 
-fn paint_of(u: &Ui, is_list: bool, at: usize) -> (u32, u32) {
-    if is_list {
-        return match u.docks.rows.get(at) {
+fn paint_of(u: &Ui, which: Which, at: usize) -> (u32, u32) {
+    if which != Which::Props {
+        let chosen = match which {
+            Which::Files => &u.docks.file,
+            Which::Assets => &u.docks.asset,
+            _ => &u.docks.scene.selected,
+        };
+        return match rows_of(u, which).get(at) {
             Some(r) if r.key.is_empty() => (FAINT, PANEL),
-            Some(r) if r.key == u.docks.scene.selected => (0xffffff, PICKED),
+            Some(r) if r.key == *chosen => (0xffffff, PICKED),
             _ => (TEXT, PANEL),
         };
     }
@@ -468,14 +644,15 @@ pub fn mouse(w: HWND, m: u32, a: WPARAM, b: LPARAM) {
         let mut r: RECT = zeroed();
         GetClientRect(w, &mut r);
         let (px, py) = (x / r.right.max(1) as f64, y / r.bottom.max(1) as f64);
-        let Some((shared, old)) = with(|u| (u.shared.clone(), std::mem::replace(&mut u.mouse, (px, py)))) else { return };
+        let Some((shared, old, playing)) = with(|u| (u.shared.clone(), std::mem::replace(&mut u.mouse, (px, py)), u.docks.scene.playing)) else { return };
         let edit = |e| shared.send(Input::Edit(e));
         match m {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                 close_editor(true);
                 SetFocus(w);
                 SetCapture(w);
-                if m == WM_LBUTTONDOWN {
+                // While the game runs, a click only gives it the keys.
+                if m == WM_LBUTTONDOWN && !playing {
                     edit(Edit::Down(px, py));
                 }
             }
@@ -517,7 +694,7 @@ pub fn shortcut(key: usize, text: bool) -> bool {
         VK_F5 => press(PLAY),
         VK_F6 => press(RUN),
         VK_F7 => press(STEP),
-        _ if text || playing => return false,
+        _ if text || playing || !with(|u| [u.view, u.docks.list, u.docks.props_list]).is_some_and(|w| w.contains(&unsafe { GetFocus() })) => return false,
         VK_Z if ctrl => press(UNDO),
         VK_Y if ctrl => press(REDO),
         VK_D if ctrl => shared.send(Input::Edit(Edit::Copy)),
@@ -547,6 +724,77 @@ pub fn pressed(shared: &Shared, main: HWND, id: usize) -> bool {
         GAME_VIEW => edit(Edit::GameCamera),
         UNDO => edit(Edit::Undo),
         REDO => edit(Edit::Redo),
+        TAB_LOG | TAB_FILES | TAB_ASSETS => {
+            let first = with(|u| {
+                u.docks.low = match id {
+                    TAB_LOG => Low::Log,
+                    TAB_FILES => Low::Files,
+                    _ => Low::Assets,
+                };
+                // Something to see at once.
+                u.docks.assets.iter().position(|r| !r.key.is_empty()).filter(|_| id == TAB_ASSETS && u.docks.asset.is_empty())
+            });
+            if let Some(Some(at)) = first {
+                select(shared, Which::Assets, at);
+            }
+            refresh_low(shared);
+            arrange_main();
+        }
+        TAB_PROPS | CHAT => {
+            let ask = with(|u| {
+                u.docks.chat = id == CHAT;
+                u.ask
+            });
+            arrange_main();
+            if id == CHAT {
+                unsafe { SetFocus(ask.unwrap_or(null_mut())) };
+                return true;
+            }
+        }
+        TROUBLE => {
+            with(|u| u.docks.trouble = !u.docks.trouble);
+            filter_log();
+            repaint_buttons();
+        }
+        CLEAR => {
+            with(|u| u.docks.log.clear());
+            filter_log();
+        }
+        OPEN_FILE | NOTEPAD => {
+            let path = with(|u| u.docks.file.clone()).unwrap_or_default();
+            if path.is_empty() {
+                return true;
+            }
+            // Only a game can be opened as one. What is in Custom belongs to every game.
+            if id == OPEN_FILE && path.starts_with("games") && path.ends_with(".rw") {
+                shared.send(Input::Open(path));
+            } else {
+                unsafe { ShellExecuteW(main, wide("open").as_ptr(), wide("notepad.exe").as_ptr(), wide(&format!("\"{path}\"")).as_ptr(), null(), SW_SHOWNORMAL) };
+            }
+        }
+        NEW => {
+            let path = (1..).map(|n| format!("games\\my{n}.rw")).find(|p| !std::path::Path::new(p).exists()).unwrap_or_default();
+            match std::fs::write(&path, assets::NEW_GAME) {
+                Ok(()) => {
+                    with(|u| u.docks.file = path.clone());
+                    shared.send(Input::Open(path));
+                }
+                Err(e) => message(main, &format!("게임을 만들지 못했습니다: {e}")),
+            }
+        }
+        LISTEN => {
+            // The samples have to stay where they are while they play, so the last ones are let go only when others begin.
+            unsafe { PlaySoundW(null(), null_mut(), 0) };
+            thread_local!(static WAV: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) });
+            let wav = with(|u| u.docks.preview.wav.clone()).unwrap_or_default();
+            if !wav.is_empty() {
+                WAV.with(|w| {
+                    *w.borrow_mut() = wav;
+                    unsafe { PlaySoundW(w.borrow().as_ptr() as *const u16, null_mut(), SND_MEMORY | SND_ASYNC) };
+                });
+            }
+        }
+        USE => edit(Edit::Use(with(|u| u.docks.asset.clone()).unwrap_or_default())),
         THINGS => {
             let kinds = [("상자", "box"), ("공", "ball"), ("바닥", "floor")];
             let mut names: Vec<(&str, bool)> = kinds.iter().map(|k| (k.0, true)).collect();
@@ -565,4 +813,164 @@ pub fn pressed(shared: &Shared, main: HWND, id: usize) -> bool {
     }
     unsafe { SetFocus(view) };
     true
+}
+
+fn repaint_buttons() {
+    for b in with(|u| [&u.buttons[..], &u.docks.low_buttons[..]].concat()).unwrap_or_default() {
+        unsafe { InvalidateRect(b, null(), 0) };
+    }
+}
+
+// ---- laying them out ----
+
+pub fn arrange_docks(r: &RECT) {
+    let Some((view, log, command, status, talk, dpi, buttons)) =
+        with(|u| (u.view, u.log, u.command, u.status, u.talk, u.dpi, u.docks.low_buttons.clone()))
+    else {
+        return;
+    };
+    let Some((sizes, low, chat, d, wav)) = with(|u| {
+        let d = &u.docks;
+        let all = [d.search, d.list, d.title, d.props_list, d.meaning, d.filter, d.files_list, d.assets_list, d.picture, d.about];
+        (d.sizes, d.low, d.chat, all, !d.preview.wav.is_empty())
+    }) else {
+        return;
+    };
+    let [search, list, title, props_list, meaning, filter, files_list, assets_list, picture, about] = d;
+    let s = |n: i32| n * dpi / 96;
+    let show = |w: HWND, on: bool| unsafe { ShowWindow(w, if on { SW_SHOWNA } else { SW_HIDE }) };
+    let (top, gap) = (s(42), s(5));
+    let left = s(sizes[0]).clamp(s(120), r.right / 3);
+    let right = s(sizes[if chat { 3 } else { 1 }]).clamp(s(if chat { 330 } else { 200 }), r.right / 2);
+    let below = s(sizes[2]).clamp(s(90), (r.bottom - top) * 3 / 4);
+    let high = r.bottom - top - gap;
+    place(search, gap, top, left - gap, s(24));
+    place(list, gap, top + s(28), left - gap, high - s(28));
+
+    let (x, y) = (left + gap, r.bottom - below);
+    let width = r.right - left - right - gap * 2;
+    place(view, x, top, width, y - top);
+    for (i, b) in buttons.iter().take(3).enumerate() {
+        place(*b, x + i as i32 * s(56), y + gap, s(53), s(24));
+    }
+    place(status, x + s(176), y + gap + s(3), width - s(180), s(20));
+    let y = y + gap + s(28);
+    let inside = r.bottom - gap - y;
+    for (w, on) in [(log, Low::Log), (command, Low::Log), (filter, Low::Log), (buttons[5], Low::Log), (buttons[6], Low::Log), (files_list, Low::Files),
+        (buttons[7], Low::Files), (buttons[8], Low::Files), (buttons[9], Low::Files), (assets_list, Low::Assets), (picture, Low::Assets), (about, Low::Assets)]
+    {
+        show(w, on == low);
+    }
+    show(buttons[10], low == Low::Assets && wav);
+    show(buttons[11], low == Low::Assets && !wav);
+    match low {
+        Low::Log => {
+            let find = (width - s(200)).clamp(s(60), s(150));
+            place(log, x, y, width, inside - s(28));
+            place(command, x, r.bottom - gap - s(24), width - find - s(120), s(24));
+            place(filter, x + width - find - s(116), r.bottom - gap - s(24), find, s(24));
+            place(buttons[5], x + width - s(112), r.bottom - gap - s(24), s(54), s(24));
+            place(buttons[6], x + width - s(54), r.bottom - gap - s(24), s(54), s(24));
+        }
+        Low::Files => {
+            place(files_list, x, y, width - s(96), inside);
+            for (i, b) in buttons[7..10].iter().enumerate() {
+                place(*b, x + width - s(90), y + i as i32 * s(30), s(90), s(26));
+            }
+        }
+        Low::Assets => {
+            let side = s(180).min(width / 4);
+            let rest = width - side - gap * 2;
+            place(assets_list, x, y, side, inside);
+            place(picture, x + side + gap, y, rest / 2, inside - s(30));
+            place(buttons[if wav { 10 } else { 11 }], x + side + gap, r.bottom - gap - s(26), s(130), s(26));
+            place(about, x + side + gap * 2 + rest / 2, y, rest - rest / 2, inside);
+        }
+    }
+
+    let x = r.right - right;
+    place(buttons[3], x, top, s(60), s(24));
+    place(buttons[4], x + s(63), top, s(72), s(24));
+    for w in [title, props_list, meaning] {
+        show(w, !chat);
+    }
+    show(talk, chat);
+    for w in [&buttons[..5], &[status, search]].concat() {
+        show(w, true);
+    }
+    if chat {
+        place(talk, x, top + s(28), right - gap, high - s(28));
+    } else {
+        place(title, x + s(6), top + s(32), right - s(10), s(20));
+        place(props_list, x, top + s(56), right - gap, high - s(56) - s(44));
+        place(meaning, x + s(6), r.bottom - s(42), right - s(10), s(38));
+    }
+    let name = s(110).min(right / 2);
+    for (list, column, width) in [
+        (list, 0, left - gap - s(20)), (props_list, 0, name), (props_list, 1, right - gap - name - s(20)), (files_list, 0, width - s(120)),
+        (assets_list, 0, s(180).min(width / 4) - s(20)),
+    ] {
+        unsafe { SendMessageW(list, LVM_SETCOLUMNWIDTH, column, width as isize) };
+    }
+    repaint_buttons();
+}
+
+// The mouse on the gaps between the docks. True if the message was about one.
+pub fn pull(w: HWND, m: u32, b: LPARAM) -> bool {
+    unsafe {
+        let mut at = POINT { x: b as i16 as i32, y: (b >> 16) as i16 as i32 };
+        if m == WM_SETCURSOR {
+            GetCursorPos(&mut at);
+            ScreenToClient(w, &mut at);
+        }
+        let mut r: RECT = zeroed();
+        GetClientRect(w, &mut r);
+        let mut v: RECT = zeroed();
+        let Some((view, dpi, pulled, chat, shipping)) = with(|u| (u.view, u.dpi, u.docks.pulled, u.docks.chat, u.shipping)) else { return false };
+        GetClientRect(view, &mut v);
+        MapWindowPoints(view, w, &mut v as *mut _ as *mut POINT, 2);
+        let near = |a: i32, b: i32| (a - b).abs() <= 6 * dpi / 96;
+        let edge = pulled.or(if shipping || at.y < v.top {
+            None
+        } else if near(at.x, v.left) {
+            Some(Edge::Left)
+        } else if near(at.x, v.right) {
+            Some(Edge::Right)
+        } else if near(at.y, v.bottom) {
+            Some(Edge::Low)
+        } else {
+            None
+        });
+        let Some(edge) = edge else { return false };
+        match m {
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(null_mut(), if edge == Edge::Low { IDC_SIZENS } else { IDC_SIZEWE }));
+            }
+            WM_LBUTTONDOWN => {
+                with(|u| u.docks.pulled = Some(edge));
+                SetCapture(w);
+            }
+            WM_MOUSEMOVE if pulled.is_some() => {
+                let plain = |n: i32| (n * 96 / dpi).max(60);
+                with(|u| match edge {
+                    Edge::Left => u.docks.sizes[0] = plain(at.x),
+                    Edge::Right => u.docks.sizes[if chat { 3 } else { 1 }] = plain(r.right - at.x),
+                    Edge::Low => u.docks.sizes[2] = plain(r.bottom - at.y),
+                });
+                arrange_main();
+            }
+            WM_LBUTTONUP if pulled.is_some() => {
+                ReleaseCapture();
+                let saved = with(|u| {
+                    u.docks.pulled = None;
+                    (u.chat.clone(), u.docks.sizes.map(|n| n.to_string()).join(" "))
+                });
+                if let Some((Some(chat), sizes)) = saved {
+                    let _ = chat.settings.write("layout.txt", &sizes);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
 }

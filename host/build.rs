@@ -40,6 +40,8 @@ fn inline(folder: &str, root: &str) -> String {
         let start = if line.starts_with("pub ") { "pub mod " } else { "mod " };
         match line.strip_prefix(start).and_then(|l| l.strip_suffix(';')) {
             Some("library") => out += &format!("mod library {{\n{}}}\n", library()),
+            // The studio uses more of it than the engine alone.
+            Some("team") => out += &format!("#[allow(dead_code)]\nmod team {{\n{}}}\n", read(&format!("{folder}/team.rt"))),
             Some(name) => out += &format!("{start}{name} {{\n{}}}\n", read(&format!("{folder}/{name}.rt"))),
             None => out += &format!("{line}\n"),
         }
@@ -68,7 +70,7 @@ fn main() {
     let app = inline("../app/src", "main.rt").replace("use engine::", "use rattle_engine::");
     fs::write(Path::new(&dir).join("app.rs"), app).unwrap();
     // The same modules without `main`, for the studio.
-    let modules: String = ["system", "session", "files", "mcp"].iter().map(|m| format!("mod {m} {{\n{}}}\n", read(&format!("../app/src/{m}.rt")))).collect();
+    let modules: String = ["system", "session", "files", "team", "mcp"].iter().map(|m| format!("#[allow(dead_code)]\nmod {m} {{\n{}}}\n", read(&format!("../app/src/{m}.rt")))).collect();
     let modules = (modules + &format!("mod library {{\n{}}}\n", library())).replace("use engine::", "use rattle_engine::");
     fs::write(Path::new(&dir).join("modules.rs"), modules).unwrap();
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {

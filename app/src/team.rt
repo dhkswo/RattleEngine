@@ -1,0 +1,508 @@
+// Several AIs at one server: who is here, what each does, tasks and messages between them, and who has seen which file.
+// Pure state. The server calls it (mcp.rt), and a hub with several connections shows and delivers it (host/src/studio).
+
+use engine::json::Json;
+use engine::text::{eq, parse_number, Out};
+
+pub const PERSON: usize = 0; // member 0 is the user of this computer
+pub const EVERYONE: usize = 1000000;
+pub const NOBODY: usize = 1000001;
+pub const MOST_MEMBERS: usize = 32;
+const MOST_NOTES: usize = 400;
+const MOST_TASKS: usize = 200;
+const MOST_TEXT: usize = 4000;
+const MOST_NAME: usize = 40;
+
+pub const OPEN: u8 = 0;
+pub const TAKEN: u8 = 1;
+pub const DONE: u8 = 2;
+
+pub struct Member {
+    pub name: Vec<u8>,
+    pub role: Vec<u8>,
+    pub doing: Vec<u8>,
+    pub here: bool,
+    pub guest: bool, // came from outside, and names itself
+    pub seen: i64,   // the last note that it was shown
+}
+
+pub struct Note {
+    pub id: i64,
+    pub from: usize,
+    pub to: usize,
+    pub text: Vec<u8>,
+}
+
+pub struct Task {
+    pub id: i64,
+    pub text: Vec<u8>,
+    pub by: usize,
+    pub to: usize, // or NOBODY
+    pub state: u8,
+    pub result: Vec<u8>,
+}
+
+// A file that was written here. Whoever isn't in `seen` doesn't know what is in it now.
+pub struct File {
+    pub path: Vec<u8>,
+    pub by: usize,
+    pub seen: Vec<usize>,
+}
+
+pub struct Team {
+    pub members: Vec<Member>,
+    pub notes: Vec<Note>,
+    pub tasks: Vec<Task>,
+    pub files: Vec<File>,
+    pub changes: i64, // goes up with everything that a board would show
+    next: i64,
+}
+
+// Text from an AI, cut to size without half a letter at its end.
+fn cut(t: &[u8], most: usize) -> Vec<u8> {
+    let mut end = t.len();
+    if end > most {
+        end = most;
+        while end > 0 && t[end] & 192 == 128 {
+            end -= 1;
+        }
+    }
+    t[..end].to_vec()
+}
+
+// A name on one line, without what frames it in a message.
+fn plain(t: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        if c >= 32 && c != 34 && c != 91 && c != 93 && c != 127 && (c != 32 || out.len() > 0) {
+            out.push(c);
+        }
+        i += 1;
+    }
+    let mut out = cut(&out, MOST_NAME);
+    while out.len() > 0 && out[out.len() - 1] == 32 {
+        out.pop();
+    }
+    out
+}
+
+// Later lines are set in, so that a text can't pass for a line of ours.
+fn inset(out: &mut Out, t: &[u8]) {
+    let mut i = 0;
+    while i < t.len() {
+        out.c(t[i]);
+        if t[i] == 10 {
+            out.s(b"    ");
+        }
+        i += 1;
+    }
+}
+
+fn key(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < path.len() {
+        out.push(if path[i] == 92 { 47 } else { path[i].to_ascii_lowercase() });
+        i += 1;
+    }
+    out
+}
+
+fn has(list: &[usize], who: usize) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if list[i] == who {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+impl Team {
+    pub fn new() -> Team {
+        let mut t = Team { members: Vec::new(), notes: Vec::new(), tasks: Vec::new(), files: Vec::new(), changes: 0, next: 1 };
+        t.members.push(Member { name: b"the person".to_vec(), role: Vec::new(), doing: Vec::new(), here: true, guest: false, seen: 0 });
+        t
+    }
+
+    // None if the team is full. A guest who comes back under its old name is the same member.
+    pub fn join(&mut self, name: &[u8], role: &[u8], guest: bool) -> Option<usize> {
+        self.changes += 1;
+        let mut i = 1;
+        while i < self.members.len() {
+            if !self.members[i].here && (self.members.len() >= MOST_MEMBERS || eq(&self.members[i].name, name)) {
+                break;
+            }
+            i += 1;
+        }
+        if i >= MOST_MEMBERS {
+            return None;
+        }
+        let member = Member { name: Vec::new(), role: cut(role, MOST_TEXT), doing: Vec::new(), here: true, guest, seen: self.next - 1 };
+        if i < self.members.len() {
+            self.members[i] = member;
+        } else {
+            self.members.push(member);
+        }
+        self.rename(i, name);
+        Some(i)
+    }
+
+    pub fn leave(&mut self, who: usize) {
+        self.changes += 1;
+        self.members[who].here = false;
+        self.members[who].doing.clear();
+        // What it had goes back on the board.
+        let mut i = 0;
+        while i < self.tasks.len() {
+            if self.tasks[i].to == who && self.tasks[i].state != DONE {
+                self.tasks[i].to = NOBODY;
+                self.tasks[i].state = OPEN;
+            }
+            i += 1;
+        }
+    }
+
+    // Gives a name that no one else has.
+    pub fn rename(&mut self, who: usize, name: &[u8]) {
+        let mut base = plain(name);
+        if base.len() == 0 {
+            base = b"AI".to_vec();
+        }
+        let mut n = 1;
+        loop {
+            let mut out = Out::new();
+            out.s(&base);
+            if n > 1 {
+                out.c(32);
+                out.int(n);
+            }
+            let other = self.find(&out.b);
+            if other == NOBODY || other == who {
+                self.members[who].name = out.b;
+                break;
+            }
+            n += 1;
+        }
+        self.changes += 1;
+    }
+
+    // Names match whatever their case is.
+    pub fn find(&self, name: &[u8]) -> usize {
+        let name = key(&plain(name));
+        if eq(&name, b"person") || eq(&name, b"user") {
+            return PERSON;
+        }
+        let mut i = 0;
+        while i < self.members.len() {
+            if (self.members[i].here || i == PERSON) && eq(&key(&self.members[i].name), &name) {
+                return i;
+            }
+            i += 1;
+        }
+        NOBODY
+    }
+
+    pub fn say(&mut self, from: usize, to: usize, text: &[u8]) {
+        if self.notes.len() >= MOST_NOTES {
+            self.notes.remove(0);
+        }
+        self.notes.push(Note { id: self.next, from, to, text: cut(text, MOST_TEXT) });
+        self.next += 1;
+        self.changes += 1;
+    }
+
+    pub fn task(&mut self, by: usize, to: usize, text: &[u8]) -> Option<i64> {
+        if self.tasks.len() >= MOST_TASKS {
+            // The oldest that is done makes room.
+            let mut i = 0;
+            while i < self.tasks.len() && self.tasks[i].state != DONE {
+                i += 1;
+            }
+            if i == self.tasks.len() {
+                return None;
+            }
+            self.tasks.remove(i);
+        }
+        let id = match self.tasks.last() {
+            Some(t) => t.id + 1,
+            None => 1,
+        };
+        self.tasks.push(Task { id, text: cut(text, MOST_TEXT), by, to, state: OPEN, result: Vec::new() });
+        self.changes += 1;
+        let mut note = Out::new();
+        note.s(b"task ");
+        note.int(id);
+        note.s(if to == NOBODY { b" is for whoever takes it: " } else { b" is for you: " });
+        note.s(text);
+        self.say(by, if to == NOBODY { EVERYONE } else { to }, &note.b);
+        Some(id)
+    }
+
+    // Takes, ends or gives back a task. The reply says what is wrong, or nothing.
+    fn turn(&mut self, who: usize, id: i64, state: u8, result: &[u8]) -> Vec<u8> {
+        let mut i = 0;
+        while i < self.tasks.len() && self.tasks[i].id != id {
+            i += 1;
+        }
+        if i == self.tasks.len() {
+            return b"err no_task".to_vec();
+        }
+        let (to, by) = (self.tasks[i].to, self.tasks[i].by);
+        if self.tasks[i].state == DONE {
+            return b"err done_already".to_vec();
+        }
+        if to != who && to != NOBODY && by != who {
+            let mut out = Out::new();
+            out.s(b"err not_yours hint=\"it belongs to ");
+            out.s(&self.members[to].name);
+            out.s(b"; ask them with say\"");
+            return out.b;
+        }
+        if state == TAKEN {
+            self.tasks[i].to = who;
+        } else if state == OPEN {
+            self.tasks[i].to = NOBODY;
+        }
+        self.tasks[i].state = state;
+        self.tasks[i].result = cut(result, MOST_TEXT);
+        self.changes += 1;
+        let mut note = Out::new();
+        note.s(b"task ");
+        note.int(id);
+        note.s(match state {
+            TAKEN => b" is in my hands",
+            OPEN => b" is free again",
+            _ => b" is done",
+        });
+        if result.len() > 0 {
+            note.s(b": ");
+            note.s(result);
+        }
+        if by != who && state != TAKEN {
+            self.say(who, by, &note.b);
+        }
+        // Taken away or ended by the one who gave it.
+        if to != who && to != NOBODY {
+            self.say(who, to, &note.b);
+        }
+        Vec::new()
+    }
+
+    fn is_for(&self, n: &Note, who: usize) -> bool {
+        n.id > self.members[who].seen && n.from != who && (n.to == who || n.to == EVERYONE)
+    }
+
+    // Whether a message is waiting; `direct` leaves out those to everyone.
+    pub fn has_news(&self, who: usize, direct: bool) -> bool {
+        let mut i = 0;
+        while i < self.notes.len() {
+            if self.is_for(&self.notes[i], who) && (!direct || self.notes[i].to == who) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn has_mail_from(&self, who: usize, from: usize) -> bool {
+        let mut i = 0;
+        while i < self.notes.len() {
+            if self.is_for(&self.notes[i], who) && self.notes[i].from == from {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    // Hands over the messages that this member hasn't seen.
+    pub fn news(&mut self, who: usize) -> Vec<u8> {
+        let mut out = Out::new();
+        let mut i = 0;
+        while i < self.notes.len() {
+            let n = &self.notes[i];
+            if self.is_for(n, who) {
+                if n.from == PERSON {
+                    out.s(b"[from the person] ");
+                } else {
+                    out.s(b"[from teammate ");
+                    out.quoted(&self.members[n.from].name);
+                    out.s(if n.to == EVERYONE { b" to all] " } else { b"] " });
+                }
+                inset(&mut out, &n.text);
+                out.nl();
+            }
+            i += 1;
+        }
+        self.members[who].seen = self.next - 1;
+        out.b
+    }
+
+    // ---- files ----
+
+    fn file(&self, path: &[u8]) -> usize {
+        let path = key(path);
+        let mut i = 0;
+        while i < self.files.len() && !eq(&self.files[i].path, &path) {
+            i += 1;
+        }
+        i
+    }
+
+    pub fn has_read(&mut self, who: usize, path: &[u8]) {
+        let i = self.file(path);
+        if i < self.files.len() && !has(&self.files[i].seen, who) {
+            self.files[i].seen.push(who);
+        }
+    }
+
+    pub fn has_written(&mut self, who: usize, path: &[u8]) {
+        let i = self.file(path);
+        let mut seen = Vec::new();
+        seen.push(who);
+        if i < self.files.len() {
+            self.files[i].by = who;
+            self.files[i].seen = seen;
+        } else {
+            self.files.push(File { path: key(path), by: who, seen });
+        }
+        self.changes += 1;
+    }
+
+    // Who wrote this file since this member last saw it, or NOBODY.
+    pub fn is_ahead(&self, who: usize, path: &[u8]) -> usize {
+        let i = self.file(path);
+        if i < self.files.len() && !has(&self.files[i].seen, who) { self.files[i].by } else { NOBODY }
+    }
+
+    // ---- the tool ----
+
+    fn name(&self, out: &mut Out, who: usize) {
+        if who < self.members.len() {
+            out.quoted(&self.members[who].name);
+        } else {
+            out.s(b"nobody");
+        }
+    }
+
+    pub fn board(&self, who: usize) -> Vec<u8> {
+        let mut out = Out::new();
+        let mut i = 1;
+        while i < self.members.len() {
+            let m = &self.members[i];
+            if m.here {
+                out.s(b"member ");
+                out.quoted(&m.name);
+                if i == who {
+                    out.s(b" you");
+                }
+                if m.role.len() > 0 {
+                    out.s(b" role=");
+                    out.quoted(&m.role);
+                }
+                if m.doing.len() > 0 {
+                    out.s(b" doing=");
+                    out.quoted(&m.doing);
+                }
+                out.nl();
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.tasks.len() {
+            let t = &self.tasks[i];
+            out.s(b"task ");
+            out.int(t.id);
+            out.s(match t.state {
+                OPEN => b" open to=",
+                TAKEN => b" taken to=",
+                _ => b" done to=",
+            });
+            self.name(&mut out, t.to);
+            out.s(b" by=");
+            self.name(&mut out, t.by);
+            out.s(b" ");
+            out.quoted(&t.text);
+            if t.result.len() > 0 {
+                out.s(b" result=");
+                out.quoted(&t.result);
+            }
+            out.nl();
+            i += 1;
+        }
+        i = 0;
+        while i < self.files.len() {
+            out.s(b"file ");
+            out.s(&self.files[i].path);
+            out.s(b" written_by=");
+            self.name(&mut out, self.files[i].by);
+            out.nl();
+            i += 1;
+        }
+        out.b
+    }
+
+    // What the tool `team` does. The reply, and whether it failed.
+    pub fn act(&mut self, who: usize, arguments: &Json) -> (Vec<u8>, bool) {
+        let empty = Vec::new();
+        let mut to = NOBODY;
+        if let Some(name) = arguments.text(b"to") {
+            to = if eq(name, b"all") { EVERYONE } else { self.find(name) };
+            if to == NOBODY || to == who {
+                let mut out = Out::new();
+                out.s(b"err no_member got=");
+                out.quoted(name);
+                out.s(b" hint=\"one of the others below, or all\"\n");
+                out.s(&self.board(who));
+                return (out.b, true);
+            }
+        }
+        let result = arguments.text(b"result").unwrap_or(&empty);
+        let mut any = false;
+        if let Some(text) = arguments.text(b"doing") {
+            self.members[who].doing = cut(text, 200);
+            self.changes += 1;
+            any = true;
+        }
+        let steps: [(&[u8], u8); 3] = [(b"take", TAKEN), (b"done", DONE), (b"drop", OPEN)];
+        let mut i = 0;
+        while i < 3 {
+            if let Some(Json::Plain(n) | Json::Text(n)) = arguments.get(steps[i].0) {
+                let mut wrong = self.turn(who, parse_number(n, 0).0 >> 16, steps[i].1, result);
+                if wrong.len() > 0 {
+                    wrong.push(10);
+                    wrong.extend_from_slice(&self.board(who));
+                    return (wrong, true);
+                }
+                any = true;
+            }
+            i += 1;
+        }
+        let mut out = Out::new();
+        if let Some(text) = arguments.text(b"task") {
+            match self.task(who, if to == EVERYONE { NOBODY } else { to }, text) {
+                Some(id) => {
+                    out.s(b"task ");
+                    out.int(id);
+                    out.nl();
+                }
+                None => return (b"err too_many hint=\"end some tasks first\"\n".to_vec(), true),
+            }
+            any = true;
+        }
+        if let Some(text) = arguments.text(b"say") {
+            self.say(who, if to == NOBODY { EVERYONE } else { to }, text);
+            any = true;
+        }
+        if any {
+            out.s(b"ok\n");
+        } else {
+            out.s(&self.board(who));
+        }
+        (out.b, false)
+    }
+}

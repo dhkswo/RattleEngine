@@ -1,0 +1,7 @@
+-- What the engine proves of itself, apart from memory safety, which needs no answer here.
+-- Each contract is in src/, and the default tactic proves the goals that have no answer below.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

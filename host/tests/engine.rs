@@ -1,0 +1,255 @@
+// Built with overflow checks, so an operator that Rattle would have to prove is caught here if it ever fails.
+use rattle_engine::engine::Engine;
+use rattle_engine::lexer::depth;
+use rattle_engine::text::{Out, parse_number};
+
+fn feed(e: &mut Engine, script: &str) -> Vec<(bool, String)> {
+    let mut replies = Vec::new();
+    let mut held = String::new();
+    for line in script.lines() {
+        held += line;
+        if depth(held.as_bytes()) > 0 {
+            held.push('\n');
+            continue;
+        }
+        let r = e.run(held.as_bytes());
+        replies.push((r.ok, String::from_utf8(r.text).unwrap()));
+        held.clear();
+    }
+    assert!(held.is_empty(), "unclosed: {held}");
+    replies
+}
+
+fn good(e: &mut Engine, script: &str) -> String {
+    let all = feed(e, script);
+    for (ok, text) in &all {
+        assert!(ok, "{text}");
+    }
+    all.last().map(|r| r.1.clone()).unwrap_or_default()
+}
+
+fn game(name: &str) -> Engine {
+    let mut e = Engine::new();
+    good(&mut e, &std::fs::read_to_string(format!("../games/{name}.rw")).unwrap());
+    e
+}
+
+fn err(e: &mut Engine, command: &str, code: &str) {
+    let r = e.run(command.as_bytes());
+    let text = String::from_utf8(r.text).unwrap();
+    assert!(text.lines().last().unwrap().starts_with(&format!("err {code} ")), "{command}: {text}");
+}
+
+#[test]
+fn numbers_round_trip() {
+    for v in (0..200000i64).chain((1 << 40)..(1 << 40) + 70000) {
+        let mut out = Out::new();
+        out.num(v);
+        assert_eq!(parse_number(&out.b, 0), (v, out.b.len()));
+    }
+}
+
+#[test]
+fn math() {
+    let mut e = Engine::new();
+    for d in -720..=720 {
+        let r = good(&mut e, &format!("eval sin({d}), cos({d})"));
+        let v: Vec<f64> = r.split_whitespace().skip(1).map(|s| s.parse().unwrap()).collect();
+        assert!((v[0] - (d as f64).to_radians().sin()).abs() < 1e-4, "{d} {r}");
+        assert!((v[1] - (d as f64).to_radians().cos()).abs() < 1e-4, "{d} {r}");
+    }
+    for d in -179..=180 {
+        let r = good(&mut e, &format!("eval atan2(sin({d})*9, cos({d})*9)"));
+        let v: f64 = r[3..].trim().parse().unwrap();
+        assert!((v - d as f64).abs() < 0.02 || (v - d as f64).abs() > 359.9, "{d} {r}");
+    }
+    good(&mut e, "expect abs(sqrt(1000000) - 1000) < 0.001");
+    good(&mut e, "expect 1 + 2 * 3 == 7 && !(1 > 2) || 1 / 0");
+    good(&mut e, "expect rand(2, 5) >= 2 && rand(2, 5) < 5");
+}
+
+#[test]
+fn every_error_is_reported() {
+    let mut e = game("platformer");
+    let before = e.world.hash();
+    err(&mut e, "stp 3", "bad_command");
+    err(&mut e, "spawn x pos=1", "bad_syntax");
+    err(&mut e, "spawn x bounc=1", "bad_prop");
+    err(&mut e, "spawn x bounce=2", "bad_value");
+    err(&mut e, "spawn x body=1.5", "bad_value");
+    err(&mut e, "spawn x mass=0", "bad_value");
+    err(&mut e, "spawn x from nope", "bad_name");
+    err(&mut e, "spawn player", "name_taken");
+    err(&mut e, "spawn x id=5", "read_only");
+    err(&mut e, "spawn x parent=@nobody", "no_entity");
+    err(&mut e, "rule r on tick #nope { }", "bad_name");
+    err(&mut e, "rule r on tick { $nope = 1; }", "bad_name");
+    err(&mut e, "rule r on tick { let a = 1 let b = 2 }", "bad_syntax");
+    err(&mut e, "do @player.age = 3;", "read_only");
+    err(&mut e, "do @player.parent = @player;", "bad_value");
+    err(&mut e, "eval 1/0", "div_zero");
+    err(&mut e, "eval @nobody.pos.x", "no_entity");
+    err(&mut e, "do while 1 { }", "budget");
+    err(&mut e, "expect 1 == 2", "expect_failed");
+    err(&mut e, "load nope", "bad_name");
+    assert_eq!(e.world.hash(), before, "a failed command changed the world");
+}
+
+#[test]
+fn bodies_rest_stack_and_slide() {
+    let mut e = Engine::new();
+    good(&mut e, "spawn floor body=static pos=0,-0.5,0 size=20,1,20");
+    good(&mut e, "spawn a body=dynamic pos=0,3,0\nspawn b body=dynamic pos=0.2,4.5,0\nspawn c body=dynamic pos=0,6,0.1\nspawn s body=dynamic shape=sphere pos=5,4,0");
+    good(&mut e, "step 240");
+    good(&mut e, "expect abs(@a.pos.y - 0.5) < 0.02\nexpect abs(@b.pos.y - 1.5) < 0.03\nexpect abs(@c.pos.y - 2.5) < 0.04\nexpect abs(@s.pos.y - 0.5) < 0.02");
+    good(&mut e, "expect @a.ground == @floor && @b.ground == @a && @c.ground == @b");
+    good(&mut e, "do @a.vel.x = 0; @s.vel.x = 0;\nstep 60\nexpect abs(@s.pos.x - 5) < 0.01");
+}
+
+#[test]
+fn no_catching_on_seams() {
+    let mut e = Engine::new();
+    for x in -10..30 {
+        good(&mut e, &format!("spawn body=static friction=0 pos={x},-0.5,0"));
+    }
+    good(&mut e, "spawn a body=dynamic friction=0 pos=-5,0.5,0 vel.x=6\nspawn b body=dynamic shape=sphere friction=0 pos=-7,0.5,0 vel.x=6\nstep 180");
+    good(&mut e, "expect @a.vel.x > 5.9 && @a.pos.x > 12.5\nexpect @b.vel.x > 5.8 && abs(@b.pos.y - 0.5) < 0.02");
+}
+
+#[test]
+fn fast_things_do_not_tunnel() {
+    let mut e = Engine::new();
+    good(&mut e, "world gravity=0,0,0\nspawn wall body=static pos=10,0,0 size=0.3,9,9");
+    good(&mut e, "spawn a body=dynamic size=0.4,0.4,0.4 vel.x=90\nspawn b body=dynamic shape=sphere pos=0,2,0 size=0.4,0.4,0.4 vel.x=90 bounce=1\nstep 60");
+    good(&mut e, "expect @a.pos.x < 10\nexpect @b.pos.x < 10 && @b.vel.x < -89");
+}
+
+#[test]
+fn a_lift_carries() {
+    let mut e = Engine::new();
+    good(&mut e, "spawn lift body=kinematic size=4,0.5,4 vel=2,1,0 friction=1\nspawn box body=dynamic pos=0,0.8,0 friction=1\nstep 120");
+    good(&mut e, "expect abs(@box.pos.x - @lift.pos.x) < 0.3\nexpect abs(@box.pos.y - @lift.pos.y - 0.75) < 0.05");
+}
+
+#[test]
+fn events_and_order() {
+    let mut e = Engine::new();
+    good(&mut e, "tags p q\nvar n=0\nglobal g=0 left=0\nprefab gate #q body=static sensor=1");
+    good(&mut e, "rule a on hit #p #q { $g += 1; }\nrule b on leave #p #q { $left += 1; }\nrule c on signal later #p { self.n += 1; }\nrule d on start { after(5, later, 0); }");
+    good(&mut e, "world gravity=0,0,0\nspawn from gate pos=3,0,0\nspawn x #p body=dynamic vel.x=5\nstep 120");
+    good(&mut e, "expect $g == 1 && $left == 1 && @x.n == 1");
+    let r = good(&mut e, "press fire 3\nstep 1\nexpect key(fire)\nstep 5\nexpect !key(fire)\nevents 9");
+    assert!(r.contains("press fire") && r.contains("release fire"), "{r}");
+}
+
+#[test]
+fn faults_do_not_stop_the_game() {
+    let mut e = Engine::new();
+    good(&mut e, "global g=0\nrule bad on tick { $g = 1 / 0; }\nrule fine on tick { $g += 1; }");
+    let r = good(&mut e, "step 10");
+    assert_eq!(r.matches("fault").count(), 1, "{r}");
+    good(&mut e, "expect $g == 10");
+}
+
+#[test]
+fn dump_and_saves_restore_the_future() {
+    for name in ["courtyard", "platformer"] {
+        let mut e = game(name);
+        good(&mut e, "press right\nstep 47\npress jump 4\nstep 6\nsave s");
+        let text = String::from_utf8(e.run(b"dump").text).unwrap();
+        let (script, _) = text.rsplit_once("\nok").unwrap();
+        let mut f = Engine::new();
+        good(&mut f, script);
+        assert_eq!(e.world.hash(), f.world.hash(), "{name}");
+        let a = good(&mut e, "step 200");
+        assert_eq!(a, good(&mut f, "step 200"), "{name}");
+        assert_eq!(a, good(&mut e, "load s\nstep 200"), "{name}");
+    }
+}
+
+#[test]
+fn platformer_can_be_won() {
+    let mut e = game("platformer");
+    let r = good(&mut e, "press right\nstep until @player.pos.x > 0.3\npress jump 2\nstep 9\nstep until @player.pos.x > 5.3 && @player.ground != 0\npress jump 2\nstep 9\nstep until @player.pos.x > 11 && @player.ground != 0\npress jump 2\nstep 9\nstep until @player.pos.x > 16.8 && @player.ground != 0\npress jump 2\nstep 200");
+    assert!(r.contains("end") && r.contains("goal"), "{r}{}", String::from_utf8(e.run(b"state").text).unwrap());
+}
+
+#[test]
+fn views_agree() {
+    let mut e = Engine::new();
+    good(&mut e, "world cam=0,0,10 look=0,0,0\nspawn ball shape=sphere size=2,2,2 body=static\nspawn cube pos=0,0,-5 size=2,2,2 yaw=45 body=static");
+    let r = good(&mut e, "look 40 20");
+    assert!(r.contains("A @ball") && r.contains("near=9"), "{r}");
+    let r = good(&mut e, "ray 0 0 10 0 0 -1");
+    assert!(r.contains("hit=@ball dist=9 ") && r.contains("normal=0,0,1"), "{r}");
+    let shot = e.run(b"shot a.png 64 36");
+    assert_eq!(&shot.file[..4], &[137, 80, 78, 71]);
+}
+
+struct Dice(u64);
+impl Dice {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+}
+
+// Random edits of real commands. Nothing may panic, and errors may not change state.
+#[test]
+fn fuzz() {
+    let mut lines: Vec<String> = Vec::new();
+    for g in ["courtyard", "platformer"] {
+        let text = std::fs::read_to_string(format!("../games/{g}.rw")).unwrap();
+        let mut held = String::new();
+        for l in text.lines() {
+            held += l;
+            held.push('\n');
+            if depth(held.as_bytes()) <= 0 {
+                lines.push(std::mem::take(&mut held));
+            }
+        }
+    }
+    for l in ["step 20", "do @player.vel = 1000, -1000, 1000;", "do spawn(spark, 16000, -16000, 0);", "state", "diff", "look 20 9", "map xz 0 0 9 9 1", "press jump 2",
+        "shot a.png 16 9", "dump", "check", "help rule", "ray 0 9 0 0 -1 0", "eval 1073741824 * 1073741824 * -9, sqrt(1073741823), 1/0.00002", "world fov=5 ortho=4000", "raw tick 5", "get @player", "events 5", "rules"] {
+        lines.push(l.to_string());
+    }
+    let words: Vec<&str> = "0 1 -1 0.5 16000 -16000 1073741823 0.00001 99999999999 ( ) { } , ; = . * / % && @player @1 #hero $score self other box sphere mesh dynamic kinematic pos vel size mass bounce parent=@player ttl=1 shape=mesh rand( destroy( spawn( hero hat while if".split(' ').collect();
+    let mut dice = Dice(7);
+    let mut e = Engine::new();
+    let mut failed = 0;
+    for round in 0..60000 {
+        if round % 400 == 0 {
+            e = game(if round % 800 == 0 { "courtyard" } else { "platformer" });
+        }
+        let mut line = lines[dice.next(lines.len())].clone().into_bytes();
+        for _ in 0..dice.next(4) {
+            let at = dice.next(line.len() + 1);
+            match dice.next(4) {
+                0 if at < line.len() => {
+                    line.remove(at);
+                }
+                1 => {
+                    let w = words[dice.next(words.len())].as_bytes();
+                    line.splice(at..at, w.iter().copied());
+                }
+                2 if at < line.len() => line[at] = 32 + dice.next(95) as u8,
+                _ => {
+                    let end = (at + dice.next(9)).min(line.len());
+                    line.drain(at..end);
+                }
+            }
+        }
+        // A long run is legal but slow.
+        if line.starts_with(b"step") {
+            line = format!("step {}", dice.next(12)).into_bytes();
+        }
+        let before = e.world.hash();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.run(&line)));
+        let r = r.unwrap_or_else(|_| panic!("round {round}: {}", String::from_utf8_lossy(&line)));
+        if !r.ok {
+            failed += 1;
+            assert!(e.world.hash() == before, "{}", String::from_utf8_lossy(&line));
+        }
+    }
+    assert!(failed > 10000 && failed < 50000, "{failed}");
+}

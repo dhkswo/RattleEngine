@@ -1,0 +1,470 @@
+// Runs bytecode against the world. A mistake at run time is a Fail, never a crash or a silent 0.
+
+use alloc::vec::Vec;
+
+use crate::compile::{Code, Op, MAX_LOCALS};
+use crate::fixed::{self, ONE};
+use crate::nav;
+use crate::schema::*;
+use crate::text::{fail, Fail, Out};
+use crate::world::{check_value, Due, Trigger, World, MAX_ENTITIES};
+
+const BUDGET: i64 = 200000;
+
+// Ids of self and other; 0 = none.
+#[derive(Clone, Copy)]
+pub struct Ctx {
+    pub own: i64,
+    pub other: i64,
+}
+
+struct Machine {
+    stack: Vec<i64>,
+    locals: [i64; 32],
+    line: Out,
+}
+
+impl Machine {
+    fn pop(&mut self) -> i64 {
+        match self.stack.pop() {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    fn push(&mut self, v: i64) {
+        self.stack.push(fixed::limit(v));
+    }
+
+    fn flag(&mut self, v: bool) {
+        self.stack.push(if v { ONE } else { 0 });
+    }
+}
+
+fn no_entity(id: i64) -> Fail {
+    let mut got = Out::new();
+    got.c(64);
+    got.int(id);
+    fail(b"no_entity", 0, &got.b, b"test it with exists(e)")
+}
+
+fn need(w: &World, reference: i64) -> Result<usize, Fail> {
+    let i = w.index(reference >> 16);
+    if i < 0 { Err(no_entity(reference >> 16)) } else { Ok(i as usize) }
+}
+
+// Returns what is left on the stack, bottom first.
+pub fn run(w: &mut World, code: &Code, ctx: Ctx) -> Result<Vec<i64>, Fail> {
+    let mut m = Machine { stack: Vec::new(), locals: [0; 32], line: Out::new() };
+    let mut at = 0;
+    let mut left = BUDGET;
+    while at < code.ops.len() {
+        left -= 1;
+        if left < 0 {
+            return Err(fail(b"budget", 0, b"", b"200000 operations; is there an endless while?"));
+        }
+        let op = code.ops[at];
+        at += 1;
+        match op {
+            Op::Jump(to) => at = to,
+            Op::JumpZero(to) => {
+                if m.pop() == 0 {
+                    at = to;
+                }
+            }
+            Op::KeepZero(to) => {
+                let v = m.pop();
+                if v == 0 {
+                    m.stack.push(0);
+                    at = to;
+                }
+            }
+            Op::KeepOne(to) => {
+                let v = m.pop();
+                if v != 0 {
+                    m.stack.push(v);
+                    at = to;
+                }
+            }
+            Op::Return => return Ok(m.stack),
+            Op::Call(f) => left -= call(w, &mut m, f)?,
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => arithmetic(&mut m, op)?,
+            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => comparison(&mut m, op),
+            Op::LogText(_) | Op::LogValue | Op::LogEnd | Op::End(_) => speak(w, &mut m, code, op, ctx),
+            _ => simple(w, &mut m, code, op, ctx)?,
+        }
+    }
+    Ok(m.stack)
+}
+
+fn arithmetic(m: &mut Machine, op: Op) -> Result<(), Fail> {
+    let b = m.pop();
+    let a = m.pop();
+    let v = match op {
+        Op::Add => a + b,
+        Op::Sub => a - b,
+        Op::Mul => fixed::mul(a, b),
+        _ => {
+            if b == 0 {
+                return Err(fail(b"div_zero", 0, b"", b"test the divisor first"));
+            }
+            if let Op::Div = op { fixed::div(a, b) } else { a % b }
+        }
+    };
+    m.push(v);
+    Ok(())
+}
+
+fn comparison(m: &mut Machine, op: Op) {
+    let b = m.pop();
+    let a = m.pop();
+    let v = match op {
+        Op::Eq => a == b,
+        Op::Ne => a != b,
+        Op::Lt => a < b,
+        Op::Le => a <= b,
+        Op::Gt => a > b,
+        _ => a >= b,
+    };
+    m.flag(v);
+}
+
+fn speak(w: &mut World, m: &mut Machine, code: &Code, op: Op, ctx: Ctx) {
+    match op {
+        Op::LogText(i) => {
+            if m.line.b.len() > 0 {
+                m.line.c(32);
+            }
+            m.line.s(&code.texts[i]);
+        }
+        Op::LogValue => {
+            if m.line.b.len() > 0 {
+                m.line.c(32);
+            }
+            let v = m.pop();
+            m.line.num(v);
+        }
+        Op::LogEnd => {
+            let line = core::mem::replace(&mut m.line, Out::new());
+            w.event(E_LOG, ctx.own, 0, line.b);
+        }
+        Op::End(i) => {
+            if !w.over {
+                w.over = true;
+                let mut line = Out::new();
+                line.s(&code.texts[i]);
+                w.event(E_END, ctx.own, 0, line.b);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn simple(w: &mut World, m: &mut Machine, code: &Code, op: Op, ctx: Ctx) -> Result<(), Fail> {
+    match op {
+        Op::Num(v) => m.stack.push(v),
+        Op::Local(i) => {
+            let v = m.locals[i % MAX_LOCALS];
+            m.stack.push(v);
+        }
+        Op::SetLocal(i) => {
+            let v = m.pop();
+            m.locals[i % MAX_LOCALS] = v;
+        }
+        Op::Global(i) => m.stack.push(w.globals[i].value),
+        Op::SetGlobal(i) => w.globals[i].value = m.pop(),
+        Op::Setting(i) => m.stack.push(w.settings[i]),
+        Op::SetSetting(i) => {
+            let v = m.pop();
+            check_value(&SETTING[i], v, 0)?;
+            w.settings[i] = v;
+        }
+        Op::Own => m.stack.push(ctx.own * ONE),
+        Op::Other => m.stack.push(ctx.other * ONE),
+        Op::Name(i) => {
+            // exists(@name) has to work, so a missing name is an error only where it is used.
+            let id = w.named(&code.texts[i]);
+            m.stack.push(id * ONE);
+        }
+        Op::Dup => {
+            let v = m.pop();
+            m.stack.push(v);
+            m.stack.push(v);
+        }
+        Op::Pop => {
+            m.pop();
+        }
+        Op::Not => {
+            let v = m.pop();
+            m.flag(v == 0);
+        }
+        Op::Bool => {
+            let v = m.pop();
+            m.flag(v != 0);
+        }
+        Op::Neg => {
+            let v = m.pop();
+            m.stack.push(-v);
+        }
+        Op::NextTagged(tag) => {
+            let last = m.pop();
+            m.stack.push(w.next_tagged(tag, last >> 16) * ONE);
+        }
+        _ => member(w, m, op)?,
+    }
+    Ok(())
+}
+
+fn member(w: &mut World, m: &mut Machine, op: Op) -> Result<(), Fail> {
+    match op {
+        Op::Prop(i) => {
+            let r = m.pop();
+            let e = need(w, r)?;
+            m.stack.push(w.ents[e].p[i]);
+        }
+        Op::Var(i) => {
+            let r = m.pop();
+            let e = need(w, r)?;
+            m.stack.push(w.ents[e].v[i]);
+        }
+        Op::SetProp(i) => {
+            let v = m.pop();
+            let r = m.pop();
+            let e = need(w, r)?;
+            check_value(&PROP[i], v, w.meshes.len())?;
+            if i == PARENT && v != 0 {
+                check_parent(w, r >> 16, v >> 16)?;
+            }
+            w.ents[e].p[i] = v;
+        }
+        Op::SetVar(i) => {
+            let v = m.pop();
+            let r = m.pop();
+            let e = need(w, r)?;
+            w.ents[e].v[i] = v;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// Refuses cycles.
+pub fn check_parent(w: &World, child: i64, parent: i64) -> Result<(), Fail> {
+    let mut at = parent;
+    while at != 0 {
+        let i = w.index(at);
+        if i < 0 {
+            return Err(no_entity(at));
+        }
+        if at == child {
+            return Err(fail(b"bad_value", 0, b"parent", b"an entity cannot follow itself"));
+        }
+        at = w.ents[i as usize].p[PARENT] >> 16;
+    }
+    Ok(())
+}
+
+pub fn position(w: &World, i: usize) -> [i64; 3] {
+    let p = &w.ents[i].p;
+    [p[POS], p[POS + 1], p[POS + 2]]
+}
+
+// Returns the call's extra cost, so that long scans count against the budget.
+fn call(w: &mut World, m: &mut Machine, f: usize) -> Result<i64, Fail> {
+    if f <= F_RAND {
+        math(w, m, f);
+        return Ok(0);
+    }
+    if f >= F_SPAWN {
+        return act(w, m, f);
+    }
+    let b = if FUNC[f].args == 2 { m.pop() } else { 0 };
+    let a = m.pop();
+    match f {
+        F_DIST => {
+            let i = need(w, a)?;
+            let j = need(w, b)?;
+            m.push(fixed::length(fixed::sub(position(w, i), position(w, j))));
+        }
+        F_COUNT => {
+            let mut n = 0;
+            let mut i = 0;
+            while i < w.ents.len() {
+                if !w.ents[i].dead && (w.ents[i].tags >> (a >> 16)) & 1 == 1 {
+                    n += 1;
+                }
+                i += 1;
+            }
+            m.push(n * ONE);
+        }
+        F_FIRST => m.push(w.next_tagged((a >> 16) as usize, 0) * ONE),
+        F_NEAREST => {
+            let i = need(w, a)?;
+            m.push(nearest(w, i, b >> 16) * ONE);
+        }
+        F_HAS => {
+            need(w, a)?;
+            m.flag(w.has_tag(a >> 16, b >> 16));
+        }
+        F_EXISTS => m.flag(a > 0 && w.is_live(a >> 16)),
+        F_KEY => m.flag(w.keys[(a >> 16) as usize].down),
+        F_SEES => {
+            let i = need(w, a)?;
+            let j = need(w, b)?;
+            m.flag(nav::sees(w, i, j));
+        }
+        _ => {
+            need(w, a)?;
+            m.push(touching(w, a >> 16, b >> 16) * ONE);
+        }
+    }
+    Ok((w.ents.len() / 8) as i64)
+}
+
+fn nearest(w: &World, from: usize, tag: i64) -> i64 {
+    let here = position(w, from);
+    let mut best = 0;
+    let mut best_d = i64::MAX;
+    let mut i = 0;
+    while i < w.ents.len() {
+        if i != from && !w.ents[i].dead && (w.ents[i].tags >> tag) & 1 == 1 {
+            let d = fixed::length(fixed::sub(position(w, i), here));
+            if d < best_d {
+                best_d = d;
+                best = w.ents[i].id;
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn touching(w: &World, id: i64, tag: i64) -> i64 {
+    let mut i = 0;
+    while i < w.contacts.len() {
+        let pair = w.contacts[i];
+        let other = if pair[0] == id {
+            pair[1]
+        } else if pair[1] == id {
+            pair[0]
+        } else {
+            0
+        };
+        if other != 0 && w.is_live(other) && w.has_tag(other, tag) {
+            return other;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn math(w: &mut World, m: &mut Machine, f: usize) {
+    let c = if FUNC[f].args == 3 { m.pop() } else { 0 };
+    let b = if FUNC[f].args >= 2 { m.pop() } else { 0 };
+    let a = m.pop();
+    let v = match f {
+        F_MIN => fixed::min(a, b),
+        F_MAX => fixed::max(a, b),
+        F_ABS => fixed::abs(a),
+        F_FLOOR => fixed::floor(a),
+        F_SIGN => {
+            if a > 0 {
+                ONE
+            } else if a < 0 {
+                -ONE
+            } else {
+                0
+            }
+        }
+        F_CLAMP => fixed::clamp(a, b, c),
+        F_LERP => a + fixed::mul(b - a, c),
+        F_SQRT => fixed::sqrt(a),
+        F_SIN => fixed::sin(a),
+        F_COS => fixed::cos(a),
+        F_ATAN2 => fixed::atan2(a, b),
+        _ => w.rand(a, b),
+    };
+    m.push(v);
+}
+
+fn act(w: &mut World, m: &mut Machine, f: usize) -> Result<i64, Fail> {
+    let d = if FUNC[f].args == 4 { m.pop() } else { 0 };
+    let c = if FUNC[f].args >= 3 { m.pop() } else { 0 };
+    let b = if FUNC[f].args >= 2 { m.pop() } else { 0 };
+    let a = if FUNC[f].args >= 1 { m.pop() } else { 0 };
+    match f {
+        F_SPAWN => {
+            let id = spawn(w, a >> 16, [b, c, d])?;
+            m.push(id * ONE);
+            return Ok(20);
+        }
+        F_DESTROY => {
+            need(w, a)?;
+            w.destroy(a >> 16);
+            m.push(0);
+        }
+        F_EMIT => {
+            if b != 0 {
+                need(w, b)?;
+            }
+            w.queue.push(Trigger { kind: E_SIGNAL, a: b >> 16, b: 0, n: (a >> 16) as usize });
+            m.push(0);
+        }
+        F_AFTER => {
+            if c != 0 {
+                need(w, c)?;
+            }
+            if w.due.len() >= MAX_ENTITIES {
+                return Err(fail(b"budget", 0, b"after", b"at most 4096 pending signals"));
+            }
+            let tick = w.tick + fixed::max(a >> 16, 1);
+            w.due.push(Due { tick, signal: (b >> 16) as usize, target: c >> 16 });
+            m.push(0);
+        }
+        F_TAG | F_UNTAG => {
+            let i = need(w, a)?;
+            let bit = 1u64 << (b >> 16);
+            let tags = w.ents[i].tags;
+            w.ents[i].tags = if f == F_TAG { tags | bit } else { tags & !bit };
+            m.push(0);
+        }
+        F_CHASE => {
+            let i = need(w, a)?;
+            let j = need(w, b)?;
+            m.flag(nav::chase(w, i, j, c));
+            return Ok(500);
+        }
+        F_TICK => m.push(w.tick * ONE),
+        _ => {
+            let n = fixed::max(a >> 16, 1);
+            m.flag(w.tick % n == 0);
+        }
+    }
+    Ok(1)
+}
+
+fn spawn(w: &mut World, prefab: i64, at: [i64; 3]) -> Result<i64, Fail> {
+    if w.ents.len() >= MAX_ENTITIES {
+        return Err(fail(b"budget", 0, b"spawn", b"at most 4096 entities"));
+    }
+    let mut from = w.prefabs[prefab as usize].clone();
+    let mut k = 0;
+    while k < 3 {
+        check_value(&PROP[POS + k], at[k], 0)?;
+        from.p[POS + k] = at[k];
+        k += 1;
+    }
+    Ok(w.add(b"", prefab, from))
+}
+
+// `expect` prints both sides if the code ends in a comparison.
+pub fn is_comparison(code: &Code) -> bool {
+    let n = code.ops.len();
+    if n == 0 {
+        return false;
+    }
+    match code.ops[n - 1] {
+        Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => true,
+        _ => false,
+    }
+}

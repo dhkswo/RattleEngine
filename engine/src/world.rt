@@ -1,0 +1,455 @@
+// All game state. `World: Clone` is the save system. Entities stay sorted by id, so iteration order is spawn order.
+
+use alloc::vec::Vec;
+
+use crate::fixed::{self, ONE};
+use crate::schema::*;
+use crate::text::{copy, eq, fail, Fail, Nearest, Out};
+
+pub const MAX_ENTITIES: usize = 4096;
+pub const MAX_TAGS: usize = 62;
+
+#[derive(Clone)]
+pub struct Entity {
+    pub id: i64, // plain integer; its value in rules is id * ONE
+    pub name: Vec<u8>,
+    pub prefab: i64, // -1 = none
+    pub tags: u64,
+    pub p: Vec<i64>, // PROPS values, indexed by schema constants
+    pub v: Vec<i64>, // user vars, same order as World.vars
+    pub dead: bool,
+}
+
+#[derive(Clone)]
+pub struct Named {
+    pub name: Vec<u8>,
+    pub value: i64,
+}
+
+#[derive(Clone)]
+pub struct Prefab {
+    pub name: Vec<u8>,
+    pub tags: u64,
+    pub p: Vec<i64>,
+    pub v: Vec<i64>,
+}
+
+#[derive(Clone)]
+pub struct Mesh {
+    pub name: Vec<u8>,
+    pub v: Vec<[i64; 3]>,
+    pub f: Vec<[usize; 3]>,
+}
+
+#[derive(Clone)]
+pub struct Event {
+    pub tick: i64,
+    pub kind: u8,
+    pub a: i64,
+    pub b: i64,
+    pub text: Vec<u8>,
+    pub loud: bool, // `step` prints it: a rule ran, or it is a log, a fault or the end
+}
+
+// Something rules may react to. `n` is a key or signal index.
+#[derive(Clone, Copy)]
+pub struct Trigger {
+    pub kind: u8,
+    pub a: i64,
+    pub b: i64,
+    pub n: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Due {
+    pub tick: i64,
+    pub signal: usize,
+    pub target: i64,
+}
+
+#[derive(Clone)]
+pub struct Key {
+    pub name: Vec<u8>,
+    pub down: bool,
+    pub until: i64, // tick at which it is let go; 0 = never
+}
+
+#[derive(Clone)]
+pub struct World {
+    pub tick: i64,
+    pub started: bool,
+    pub over: bool,
+    pub rng: u64,
+    pub next_id: i64,
+    pub settings: Vec<i64>,
+    pub tags: Vec<Vec<u8>>,
+    pub vars: Vec<Named>,
+    pub globals: Vec<Named>,
+    pub meshes: Vec<Mesh>,
+    pub prefabs: Vec<Prefab>,
+    pub ents: Vec<Entity>,
+    pub keys: Vec<Key>,
+    pub signals: Vec<Vec<u8>>,
+    pub contacts: Vec<[i64; 2]>, // sorted pairs, a < b
+    pub due: Vec<Due>,
+    pub queue: Vec<Trigger>,
+    pub events: Vec<Event>,
+    pub event_count: i64,
+}
+
+pub fn defaults(table: &[Prop]) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < table.len() {
+        out.push(table[i].default);
+        i += 1;
+    }
+    out
+}
+
+
+impl World {
+    pub fn new() -> World {
+        World {
+            tick: 0,
+            started: false,
+            over: false,
+            rng: 1,
+            next_id: 1,
+            settings: defaults(&SETTING),
+            tags: Vec::new(),
+            vars: Vec::new(),
+            globals: Vec::new(),
+            meshes: Vec::new(),
+            prefabs: Vec::new(),
+            ents: Vec::new(),
+            keys: Vec::new(),
+            signals: Vec::new(),
+            contacts: Vec::new(),
+            due: Vec::new(),
+            queue: Vec::new(),
+            events: Vec::new(),
+            event_count: 0,
+        }
+    }
+
+    // Position in `ents`, or -1. Dead entities are found until the tick ends.
+    pub fn index(&self, id: i64) -> i64 {
+        let mut lo = 0;
+        let mut hi = self.ents.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.ents[mid].id < id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.ents.len() && self.ents[lo].id == id { lo as i64 } else { -1 }
+    }
+
+    pub fn is_live(&self, id: i64) -> bool {
+        let i = self.index(id);
+        i >= 0 && !self.ents[i as usize].dead
+    }
+
+    // Id of the live entity with this name, or 0.
+    pub fn named(&self, name: &[u8]) -> i64 {
+        let mut i = 0;
+        while i < self.ents.len() {
+            if !self.ents[i].dead && eq(&self.ents[i].name, name) {
+                return self.ents[i].id;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    // First live entity after `id` whose tags include `tag`, or 0.
+    pub fn next_tagged(&self, tag: usize, id: i64) -> i64 {
+        let mut i = 0;
+        if id > 0 {
+            while i < self.ents.len() && self.ents[i].id <= id {
+                i += 1;
+            }
+        }
+        while i < self.ents.len() {
+            if !self.ents[i].dead && (self.ents[i].tags >> tag) & 1 == 1 {
+                return self.ents[i].id;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    pub fn has_tag(&self, id: i64, tag: i64) -> bool {
+        let i = self.index(id);
+        tag < 0 || (i >= 0 && (self.ents[i as usize].tags >> tag) & 1 == 1)
+    }
+
+    pub fn find_tag(&self, name: &[u8]) -> i64 {
+        find_text(&self.tags, name)
+    }
+
+    pub fn declare_tag(&mut self, name: &[u8]) -> Result<usize, Fail> {
+        let at = self.find_tag(name);
+        if at >= 0 {
+            return Ok(at as usize);
+        }
+        if self.tags.len() == MAX_TAGS {
+            return Err(fail(b"bad_value", 0, name, b"at most 62 tags"));
+        }
+        self.tags.push(copy(name));
+        Ok(self.tags.len() - 1)
+    }
+
+    pub fn find_prefab(&self, name: &[u8]) -> i64 {
+        let mut i = 0;
+        while i < self.prefabs.len() {
+            if eq(&self.prefabs[i].name, name) {
+                return i as i64;
+            }
+            i += 1;
+        }
+        -1
+    }
+
+    pub fn find_mesh(&self, name: &[u8]) -> i64 {
+        let mut i = 0;
+        while i < self.meshes.len() {
+            if eq(&self.meshes[i].name, name) {
+                return i as i64;
+            }
+            i += 1;
+        }
+        -1
+    }
+
+    // Keys and signals come into being when they are first named.
+    pub fn key(&mut self, name: &[u8]) -> usize {
+        let mut i = 0;
+        while i < self.keys.len() {
+            if eq(&self.keys[i].name, name) {
+                return i;
+            }
+            i += 1;
+        }
+        self.keys.push(Key { name: copy(name), down: false, until: 0 });
+        i
+    }
+
+    pub fn signal(&mut self, name: &[u8]) -> usize {
+        let at = find_text(&self.signals, name);
+        if at >= 0 {
+            return at as usize;
+        }
+        self.signals.push(copy(name));
+        self.signals.len() - 1
+    }
+
+    pub fn blank(&self) -> Prefab {
+        let mut v = Vec::new();
+        let mut i = 0;
+        while i < self.vars.len() {
+            v.push(self.vars[i].value);
+            i += 1;
+        }
+        Prefab { name: Vec::new(), tags: 0, p: defaults(&PROP), v }
+    }
+
+    // `prefab` is -1 for none. The caller has checked the name and the count.
+    pub fn add(&mut self, name: &[u8], prefab: i64, from: Prefab) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut p = from.p;
+        p[ID] = id * ONE;
+        p[AGE] = 0;
+        p[GROUND] = 0;
+        self.ents.push(Entity { id, name: copy(name), prefab, tags: from.tags, p, v: from.v, dead: false });
+        self.queue.push(Trigger { kind: E_SPAWN, a: id, b: 0, n: 0 });
+        id
+    }
+
+    pub fn destroy(&mut self, id: i64) {
+        let i = self.index(id);
+        if i < 0 || self.ents[i as usize].dead {
+            return;
+        }
+        self.ents[i as usize].dead = true;
+        self.queue.push(Trigger { kind: E_DESTROY, a: id, b: 0, n: 0 });
+    }
+
+    // Drops dead entities, once their rules have run.
+    pub fn purge(&mut self) {
+        let mut any = false;
+        let mut i = 0;
+        while i < self.ents.len() {
+            any = any || self.ents[i].dead;
+            i += 1;
+        }
+        if !any {
+            return;
+        }
+        let old = core::mem::replace(&mut self.ents, Vec::new());
+        for e in old {
+            if !e.dead {
+                self.ents.push(e);
+            }
+        }
+    }
+
+    pub fn event(&mut self, kind: u8, a: i64, b: i64, text: Vec<u8>) {
+        self.events.push(Event { tick: self.tick, kind, a, b, text, loud: kind >= E_LOG });
+        self.event_count += 1;
+        if self.events.len() > 4096 {
+            let old = core::mem::replace(&mut self.events, Vec::new());
+            let mut i = 0;
+            for e in old {
+                if i >= 2048 {
+                    self.events.push(e);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    pub fn random(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn rand(&mut self, lo: i64, hi: i64) -> i64 {
+        let r = (self.random() >> 40) as i64;
+        let wide = fixed::max(fixed::min(hi - lo, 1 << 38), 0);
+        lo + ((wide * r) >> 24)
+    }
+
+    // Covers all that decides the future, except rules.
+    pub fn hash(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325;
+        h = mix(h, self.tick as u64);
+        h = mix(h, self.rng);
+        h = mix(h, self.next_id as u64);
+        h = mix_all(h, &self.settings);
+        let mut i = 0;
+        while i < self.globals.len() {
+            h = mix(h, self.globals[i].value as u64);
+            i += 1;
+        }
+        i = 0;
+        while i < self.ents.len() {
+            h = mix(h, self.ents[i].tags);
+            h = mix_all(h, &self.ents[i].p);
+            h = mix_all(h, &self.ents[i].v);
+            i += 1;
+        }
+        i = 0;
+        while i < self.contacts.len() {
+            h = mix(mix(h, self.contacts[i][0] as u64), self.contacts[i][1] as u64);
+            i += 1;
+        }
+        i = 0;
+        while i < self.due.len() {
+            h = mix(mix(h, self.due[i].tick as u64), self.due[i].target as u64);
+            i += 1;
+        }
+        i = 0;
+        while i < self.keys.len() {
+            if self.keys[i].down {
+                h = mix(mix(h, i as u64 + 1), self.keys[i].until as u64);
+            }
+            i += 1;
+        }
+        h
+    }
+
+    // `@name` or `@12`.
+    pub fn label(&self, out: &mut Out, id: i64) {
+        out.c(64);
+        let i = self.index(id);
+        if i >= 0 && self.ents[i as usize].name.len() > 0 {
+            out.s(&self.ents[i as usize].name);
+        } else {
+            out.int(id);
+        }
+    }
+
+    pub fn near_var(&self, name: &[u8]) -> Vec<u8> {
+        let mut near = Nearest::new();
+        near_prop(&mut near, &PROP, name);
+        let mut i = 0;
+        while i < self.vars.len() {
+            near.offer(name, &self.vars[i].name);
+            i += 1;
+        }
+        near.best
+    }
+}
+
+fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x100000001b3);
+    x ^ (x >> 29)
+}
+
+fn mix_all(from: u64, values: &[i64]) -> u64 {
+    let mut h = from;
+    let mut i = 0;
+    while i < values.len() {
+        h = mix(h, values[i] as u64);
+        i += 1;
+    }
+    h
+}
+
+pub fn find_text(list: &Vec<Vec<u8>>, name: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < list.len() {
+        if eq(&list[i], name) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+pub fn find_named(list: &Vec<Named>, name: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < list.len() {
+        if eq(&list[i].name, name) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+// Checks a value against its row. Whole kinds reject fractions.
+pub fn check_value(row: &Prop, value: i64, meshes: usize) -> Result<(), Fail> {
+    let whole = row.kind == NUM || value & (ONE - 1) == 0;
+    let above = if eq(row.name, b"mass") { value > 0 } else { value >= row.lo };
+    let known = row.kind != MESH || (value >> 16) < fixed::max(meshes as i64, 1);
+    if whole && above && value <= row.hi && known {
+        return Ok(());
+    }
+    let mut got = Out::new();
+    got.s(row.name);
+    got.c(61);
+    got.num(value);
+    let mut hint = Out::new();
+    if !known {
+        hint.s(b"define the mesh first");
+    } else {
+        if !whole {
+            hint.s(b"whole number ");
+        }
+        hint.num(row.lo);
+        hint.s(b"..");
+        hint.num(row.hi);
+        hint.s(b"; ");
+        hint.s(row.doc);
+    }
+    Err(fail(b"bad_value", 0, &got.b, &hint.b))
+}

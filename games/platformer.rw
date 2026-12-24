@@ -1,0 +1,40 @@
+// Side view in the xy plane: moving platform, coins, spikes, goal. The camera follows.
+world gravity.y=-30 cam=0,3,18 look=0,2,0 fov=45 sky=0x20283c ambient=0.45
+var hits=0
+global coins=0 deaths=0
+
+mesh spike v -0.5 -0.5 -0.5 0.5 -0.5 -0.5 0.5 -0.5 0.5 -0.5 -0.5 0.5 0 0.5 0 f 3 2 4 2 1 4 1 0 4 0 3 4
+prefab ground #solid body=static color=0x4a5a78 friction=1
+prefab lift #lift body=kinematic size=4,0.4,2 color=0xe0a040 friction=2
+prefab coin #coin body=static sensor=1 shape=sphere size=0.5,0.5,0.5 color=0xffd840 glow=1
+prefab spikes #spike body=static sensor=1 shape=mesh mesh=spike size=1,0.8,1 color=0xc04040
+prefab hero #hero body=dynamic size=0.8,1.2,0.8 color=0x50c8a0 friction=1
+prefab hat size=0.9,0.25,0.9 color=0xf0f0f0
+
+spawn from ground pos=0,-0.5,0 size=12,1,2
+spawn from ground pos=16,-0.5,0 size=6,1,2
+spawn from ground pos=20,1.5,0 size=2,0.5,2
+spawn elevator from lift pos=9.5,-0.2,0
+spawn from spikes pos=3,0.4,0
+spawn from coin pos=3,3,0
+spawn from coin pos=9,2,0
+spawn from coin pos=16,1,0
+spawn goal #goal body=static sensor=1 pos=20,2.75,0 size=0.6,2,0.6 color=0x60ff90 glow=1
+spawn player from hero pos=-4,0.6,0
+spawn from hat parent=@player off=0,0.7,0
+
+rule walk on tick #hero {
+  let want = (key(right) - key(left)) * 6;
+  let base = 0;
+  if self.ground != 0 { base = self.ground.vel.x; }
+  self.vel.x += clamp(want + base - self.vel.x, -1, 1);
+  self.vel.z = 0;
+}
+rule jump on press jump #hero when self.ground != 0 { self.vel.y = 13; }
+rule lift on tick #lift { self.vel.y = cos(tick() * 3) * 2; }
+rule camera on tick { world.cam.x = @player.pos.x; world.look.x = @player.pos.x; }
+rule coin on hit #hero #coin { $coins += 1; destroy(other); }
+rule die on hit #hero #spike { emit(respawn, self); }
+rule fall on tick #hero when self.pos.y < -6 { emit(respawn, self); }
+rule respawn on signal respawn #hero { $deaths += 1; self.pos = -4, 0.6, 0; self.vel = 0, 0, 0; }
+rule goal on hit #hero #goal { log("coins", $coins, "deaths", $deaths); end("goal"); }

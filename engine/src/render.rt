@@ -1,0 +1,262 @@
+// Ray caster. One ray per pixel gives color, and also which entity is seen, at what distance and where.
+
+use alloc::vec::Vec;
+
+use crate::fixed::{self, abs, div, max, min, mul, ONE, V3};
+use crate::physics::{hit_ball, hit_box};
+use crate::schema::*;
+use crate::world::World;
+
+pub struct Item {
+    pub id: i64,
+    shape: i64,
+    center: V3,
+    half: V3,
+    turned: bool,
+    yaw: [i64; 2], // sin, cos
+    pitch: [i64; 2],
+    round: i64, // bounding radius
+    color: V3,  // 0..255 each, plain integers
+    glow: bool,
+    mesh: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub item: usize, // index + 1; 0 = sky
+    pub t: i64,
+    pub n: V3,
+}
+
+pub struct Camera {
+    at: V3,
+    forward: V3,
+    right: V3,
+    up: V3,
+    high: i64, // half height of the view: at distance 1, or in units if ortho
+    wide: i64,
+    ortho: bool,
+}
+
+fn rgb(color: i64) -> V3 {
+    let c = color >> 16;
+    [(c >> 16) & 255, (c >> 8) & 255, c & 255]
+}
+
+pub fn items(w: &World) -> Vec<Item> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < w.ents.len() {
+        let p = &w.ents[i].p;
+        let shape = p[SHAPE_P] >> 16;
+        if p[VISIBLE] != 0 && shape != 0 && !w.ents[i].dead {
+            let mut half = [p[SIZE] / 2, p[SIZE + 1] / 2, p[SIZE + 2] / 2];
+            if shape == 2 {
+                half = [half[0], half[0], half[0]];
+            }
+            out.push(Item {
+                id: w.ents[i].id,
+                shape,
+                center: [p[POS], p[POS + 1], p[POS + 2]],
+                half,
+                turned: p[YAW] != 0 || p[PITCH] != 0,
+                yaw: [fixed::sin(p[YAW]), fixed::cos(p[YAW])],
+                pitch: [fixed::sin(p[PITCH]), fixed::cos(p[PITCH])],
+                round: if shape == 2 { half[0] } else { fixed::length(half) + 66 },
+                color: rgb(p[COLOR_P]),
+                glow: p[GLOW] != 0,
+                mesh: (p[MESH_P] >> 16) as usize,
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
+// `aspect` is width over height of the picture, in equal units.
+pub fn camera(w: &World, aspect: i64) -> Camera {
+    let s = &w.settings;
+    let at = [s[CAM], s[CAM + 1], s[CAM + 2]];
+    let mut forward = fixed::normal(fixed::sub([s[LOOK], s[LOOK + 1], s[LOOK + 2]], at));
+    if fixed::length(forward) == 0 {
+        forward = [0, 0, -ONE];
+    }
+    let sky = if abs(forward[0]) + abs(forward[2]) < 66 { [0, 0, -ONE] } else { [0, ONE, 0] };
+    let right = fixed::normal(fixed::cross(forward, sky));
+    let up = fixed::cross(right, forward);
+    let ortho = s[ORTHO] != 0;
+    let high = if ortho { s[ORTHO] / 2 } else { div(fixed::sin(s[FOV] / 2), fixed::cos(s[FOV] / 2)) };
+    Camera { at, forward, right, up, high, wide: mul(high, aspect), ortho }
+}
+
+// The ray through the middle of pixel (x, y).
+pub fn ray(c: &Camera, x: i64, y: i64, width: i64, height: i64) -> (V3, V3) {
+    let sx = mul(((2 * x + 1) * ONE) / width - ONE, c.wide);
+    let sy = mul(ONE - ((2 * y + 1) * ONE) / height, c.high);
+    let shifted = fixed::along(fixed::along(if c.ortho { c.at } else { c.forward }, c.right, sx), c.up, sy);
+    if c.ortho { (shifted, c.forward) } else { (c.at, fixed::normal(shifted)) }
+}
+
+// World to local axes: undoes yaw, then pitch.
+fn into_local(it: &Item, v: V3) -> V3 {
+    let (s, c) = (it.yaw[0], it.yaw[1]);
+    let x = mul(v[0], c) - mul(v[2], s);
+    let z = mul(v[0], s) + mul(v[2], c);
+    let (sp, cp) = (it.pitch[0], it.pitch[1]);
+    [x, mul(v[1], cp) + mul(z, sp), mul(z, cp) - mul(v[1], sp)]
+}
+
+fn into_world(it: &Item, v: V3) -> V3 {
+    let (sp, cp) = (it.pitch[0], it.pitch[1]);
+    let y = mul(v[1], cp) - mul(v[2], sp);
+    let z = mul(v[1], sp) + mul(v[2], cp);
+    let (s, c) = (it.yaw[0], it.yaw[1]);
+    [mul(v[0], c) + mul(z, s), y, mul(z, c) - mul(v[0], s)]
+}
+
+// Whether the ray passes the bounding sphere in front of `reach`.
+fn near(it: &Item, from: V3, d: V3, reach: i64) -> bool {
+    let b = -fixed::dot(from, d);
+    if b < -it.round || b - it.round > reach {
+        return false;
+    }
+    let q = fixed::along(from, d, b);
+    let r = it.round;
+    if abs(q[0]) > r || abs(q[1]) > r || abs(q[2]) > r {
+        return false;
+    }
+    fixed::dot(q, q) <= mul(r, r) + 2
+}
+
+fn meet(w: &World, it: &Item, from: V3, d: V3) -> Option<(i64, V3)> {
+    if it.shape == 2 {
+        return hit_ball(from, d, it.half[0]);
+    }
+    if !it.turned && it.shape == 1 {
+        return hit_box(from, d, it.half);
+    }
+    let (lo, ld) = (into_local(it, from), into_local(it, d));
+    let hit = if it.shape == 1 { hit_box(lo, ld, it.half) } else { hit_mesh(w, it, lo, ld) };
+    match hit {
+        Some((t, n)) => Some((t, into_world(it, n))),
+        None => None,
+    }
+}
+
+// Integer Moller-Trumbore. The origin first moves to the bounding sphere, so that products fit an i64.
+fn hit_mesh(w: &World, it: &Item, o: V3, d: V3) -> Option<(i64, V3)> {
+    if it.mesh >= w.meshes.len() || it.round > 512 * ONE {
+        return hit_box(o, d, it.half);
+    }
+    let skip = max(-fixed::dot(o, d) - it.round, 0);
+    let start = fixed::along(o, d, skip);
+    let mesh = &w.meshes[it.mesh];
+    let size = [it.half[0] * 2, it.half[1] * 2, it.half[2] * 2];
+    let mut best = i64::MAX;
+    let mut normal = [0, 0, 0];
+    let mut i = 0;
+    while i < mesh.f.len() {
+        let f = mesh.f[i];
+        let (a, b, c) = (scale(mesh.v[f[0]], size), scale(mesh.v[f[1]], size), scale(mesh.v[f[2]], size));
+        let (e1, e2) = (fixed::sub(b, a), fixed::sub(c, a));
+        let n = fixed::cross(e1, e2);
+        let facing = -fixed::dot(n, d);
+        if facing > 0 {
+            let s = fixed::sub(start, a);
+            let q = fixed::cross(s, d);
+            let u = -fixed::dot(e2, q);
+            let v = fixed::dot(e1, q);
+            if u >= -1 && v >= -1 && u + v <= facing + 1 {
+                let t = div(fixed::dot(n, s), facing);
+                if t >= 0 && t < best {
+                    best = t;
+                    normal = n;
+                }
+            }
+        }
+        i += 1;
+    }
+    if best == i64::MAX { None } else { Some((best + skip, fixed::normal(normal))) }
+}
+
+fn scale(v: V3, by: V3) -> V3 {
+    [mul(v[0], by[0]), mul(v[1], by[1]), mul(v[2], by[2])]
+}
+
+pub fn trace(w: &World, all: &Vec<Item>, o: V3, d: V3) -> Hit {
+    let mut best = Hit { item: 0, t: 40000 * ONE, n: [0, 0, 0] };
+    let mut i = 0;
+    while i < all.len() {
+        let from = fixed::sub(o, all[i].center);
+        if near(&all[i], from, d, best.t) {
+            if let Some((t, n)) = meet(w, &all[i], from, d) {
+                if t < best.t {
+                    best = Hit { item: i + 1, t, n };
+                }
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn shaded(w: &World, all: &Vec<Item>, at: V3, sun: V3) -> bool {
+    let mut i = 0;
+    while i < all.len() {
+        if !all[i].glow {
+            let from = fixed::sub(at, all[i].center);
+            if near(&all[i], from, sun, 1000 * ONE) {
+                if let Some(_) = meet(w, &all[i], from, sun) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn color(w: &World, all: &Vec<Item>, o: V3, d: V3, sun: V3) -> V3 {
+    let hit = trace(w, all, o, d);
+    if hit.item == 0 {
+        return rgb(w.settings[SKY]);
+    }
+    let it = &all[hit.item - 1];
+    if it.glow {
+        return it.color;
+    }
+    let ambient = w.settings[AMBIENT];
+    let mut light = ambient;
+    let facing = fixed::dot(hit.n, sun);
+    if facing > 0 {
+        let at = fixed::along(fixed::along(o, d, hit.t), hit.n, 655);
+        if w.settings[SHADOWS] == 0 || !shaded(w, all, at, sun) {
+            light += mul(ONE - ambient, facing);
+        }
+    }
+    let l = min(light, ONE);
+    [(it.color[0] * l) >> 16, (it.color[1] * l) >> 16, (it.color[2] * l) >> 16]
+}
+
+// Rows of RGB, top first.
+pub fn picture(w: &World, width: i64, height: i64) -> Vec<u8> {
+    let all = items(w);
+    let c = camera(w, width * ONE / height);
+    let s = &w.settings;
+    let sun = fixed::normal([s[SUN], s[SUN + 1], s[SUN + 2]]);
+    let mut out = Vec::with_capacity((width * height * 3) as usize);
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let (o, d) = ray(&c, x, y, width, height);
+            let v = color(w, &all, o, d, sun);
+            out.push(v[0] as u8);
+            out.push(v[1] as u8);
+            out.push(v[2] as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}

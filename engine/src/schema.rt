@@ -1,0 +1,366 @@
+// The single source of truth. Parser, validator, dump, diff and `help` all read these tables.
+// To add a property: add a row and its index constant; nothing else needs to know its name.
+
+use alloc::vec::Vec;
+
+use crate::fixed::ONE;
+use crate::text::{eq, Nearest};
+
+pub const NUM: u8 = 0; // fixed point
+pub const INT: u8 = 1; // whole number
+pub const BOOL: u8 = 2; // 0 or 1
+pub const BODY: u8 = 3; // none static dynamic kinematic
+pub const SHAPE: u8 = 4; // none box sphere mesh
+pub const COLOR: u8 = 5; // 0xRRGGBB
+pub const REF: u8 = 6; // entity id, 0 = nothing
+pub const MESH: u8 = 7; // mesh name
+
+pub struct Prop {
+    pub name: &'static [u8],
+    pub kind: u8,
+    pub default: i64,
+    pub lo: i64,
+    pub hi: i64,
+    pub fixed: bool, // read-only for commands and rules
+    pub doc: &'static [u8],
+}
+
+const fn p(name: &'static [u8], kind: u8, default: i64, lo: i64, hi: i64, doc: &'static [u8]) -> Prop {
+    Prop { name, kind, default, lo: lo * ONE, hi: hi * ONE, fixed: false, doc }
+}
+
+const fn ro(name: &'static [u8], kind: u8, doc: &'static [u8]) -> Prop {
+    Prop { name, kind, default: 0, lo: 0, hi: 1073741823 * ONE, fixed: true, doc }
+}
+
+pub const POS: usize = 0;
+pub const VEL: usize = 3;
+pub const YAW: usize = 6;
+pub const PITCH: usize = 7;
+pub const SIZE: usize = 8;
+pub const SHAPE_P: usize = 11;
+pub const BODY_P: usize = 12;
+pub const MASS: usize = 13;
+pub const BOUNCE: usize = 14;
+pub const FRICTION: usize = 15;
+pub const GRAV: usize = 16;
+pub const DRAG: usize = 17;
+pub const SENSOR: usize = 18;
+pub const LAYER: usize = 19;
+pub const MASK: usize = 20;
+pub const COLOR_P: usize = 21;
+pub const GLOW: usize = 22;
+pub const VISIBLE: usize = 23;
+pub const TTL: usize = 24;
+pub const PARENT: usize = 25;
+pub const OFF: usize = 26;
+pub const MESH_P: usize = 29;
+pub const GROUND: usize = 30;
+pub const ID: usize = 31;
+pub const AGE: usize = 32;
+pub const PROPS: usize = 33;
+
+pub static PROP: [Prop; 33] = [
+    p(b"pos.x", NUM, 0, -16000, 16000, b"center, world units"),
+    p(b"pos.y", NUM, 0, -16000, 16000, b"center, y is up"),
+    p(b"pos.z", NUM, 0, -16000, 16000, b"center, +z is toward the default camera"),
+    p(b"vel.x", NUM, 0, -1000, 1000, b"units per second"),
+    p(b"vel.y", NUM, 0, -1000, 1000, b"units per second"),
+    p(b"vel.z", NUM, 0, -1000, 1000, b"units per second"),
+    p(b"yaw", NUM, 0, -36000, 36000, b"degrees about y; drawn, but colliders stay axis-aligned"),
+    p(b"pitch", NUM, 0, -36000, 36000, b"degrees about x, applied before yaw; drawn only"),
+    p(b"size.x", NUM, ONE, 0, 4000, b"full extent; a sphere's diameter"),
+    p(b"size.y", NUM, ONE, 0, 4000, b"full extent"),
+    p(b"size.z", NUM, ONE, 0, 4000, b"full extent"),
+    p(b"shape", SHAPE, ONE, 0, 3, b"none|box|sphere|mesh"),
+    p(b"body", BODY, 0, 0, 3, b"none=no collision, static, dynamic=forces and collisions, kinematic=moves by vel only"),
+    p(b"mass", NUM, ONE, 0, 100000, b"dynamic only; above 0"),
+    p(b"bounce", NUM, 0, 0, 1, b"0 stops, 1 reflects fully; the larger of the pair is used"),
+    p(b"friction", NUM, 32768, 0, 4, b"the average of the pair is used"),
+    p(b"grav", NUM, ONE, -100, 100, b"multiplies world.gravity"),
+    p(b"drag", NUM, 0, 0, 60, b"fraction of velocity lost per second"),
+    p(b"sensor", BOOL, 0, 0, 1, b"1 = reports hit/leave but does not push"),
+    p(b"layer", INT, ONE, 0, 65535, b"bit set this is in"),
+    p(b"mask", INT, 65535 * ONE, 0, 65535, b"bit set this collides with; both sides must agree"),
+    p(b"color", COLOR, 12632256 * ONE, 0, 16777215, b"0xRRGGBB"),
+    p(b"glow", BOOL, 0, 0, 1, b"1 = unlit, casts no shadow"),
+    p(b"visible", BOOL, ONE, 0, 1, b"0 = not drawn"),
+    p(b"ttl", INT, 0, 0, 1000000, b"ticks until it is destroyed; 0 = never"),
+    p(b"parent", REF, 0, 0, 1073741823, b"follows this entity at off; destroyed with it"),
+    p(b"off.x", NUM, 0, -16000, 16000, b"offset from parent, turned by the parent's yaw"),
+    p(b"off.y", NUM, 0, -16000, 16000, b"offset from parent"),
+    p(b"off.z", NUM, 0, -16000, 16000, b"offset from parent"),
+    p(b"mesh", MESH, 0, 0, 4095, b"mesh name, drawn if shape=mesh; collides as its box"),
+    ro(b"ground", REF, b"entity it rests on, or 0"),
+    ro(b"id", REF, b"never reused"),
+    ro(b"age", INT, b"ticks since spawn"),
+];
+
+pub const GRAVITY: usize = 0;
+pub const CAM: usize = 3;
+pub const LOOK: usize = 6;
+pub const FOV: usize = 9;
+pub const ORTHO: usize = 10;
+pub const SUN: usize = 11;
+pub const AMBIENT: usize = 14;
+pub const SKY: usize = 15;
+pub const SHADOWS: usize = 16;
+pub const RATE: usize = 17;
+pub const SETTINGS: usize = 18;
+
+pub static SETTING: [Prop; 18] = [
+    p(b"gravity.x", NUM, 0, -1000, 1000, b"units per second squared"),
+    p(b"gravity.y", NUM, -20 * ONE, -1000, 1000, b"units per second squared"),
+    p(b"gravity.z", NUM, 0, -1000, 1000, b"units per second squared"),
+    p(b"cam.x", NUM, 0, -16000, 16000, b"camera position"),
+    p(b"cam.y", NUM, 6 * ONE, -16000, 16000, b"camera position"),
+    p(b"cam.z", NUM, 14 * ONE, -16000, 16000, b"camera position"),
+    p(b"look.x", NUM, 0, -16000, 16000, b"point the camera looks at"),
+    p(b"look.y", NUM, 0, -16000, 16000, b"point the camera looks at"),
+    p(b"look.z", NUM, 0, -16000, 16000, b"point the camera looks at"),
+    p(b"fov", NUM, 60 * ONE, 5, 150, b"vertical degrees"),
+    p(b"ortho", NUM, 0, 0, 4000, b"0 = perspective, else the view's height in units"),
+    p(b"sun.x", NUM, 26214, -100, 100, b"direction toward the light"),
+    p(b"sun.y", NUM, ONE, -100, 100, b"direction toward the light"),
+    p(b"sun.z", NUM, 39321, -100, 100, b"direction toward the light"),
+    p(b"ambient", NUM, 22937, 0, 1, b"light in shadow"),
+    p(b"sky", COLOR, 8900331 * ONE, 0, 16777215, b"background"),
+    p(b"shadows", BOOL, ONE, 0, 1, b"costs one more ray per pixel"),
+    p(b"rate", INT, 60 * ONE, 10, 240, b"ticks per second"),
+];
+
+pub static BODIES: [&[u8]; 4] = [b"none", b"static", b"dynamic", b"kinematic"];
+pub static SHAPES: [&[u8]; 4] = [b"none", b"box", b"sphere", b"mesh"];
+
+// A row that only documents: a command, function or event.
+pub struct Row {
+    pub name: &'static [u8],
+    pub args: u8,
+    pub form: &'static [u8],
+    pub doc: &'static [u8],
+}
+
+const fn r(name: &'static [u8], args: u8, form: &'static [u8], doc: &'static [u8]) -> Row {
+    Row { name, args, form, doc }
+}
+
+// Argument letters in `form`: n number, e entity, #t tag, k key, s signal, f prefab. compile.rt reads them.
+pub const F_MIN: usize = 0;
+pub const F_MAX: usize = 1;
+pub const F_ABS: usize = 2;
+pub const F_FLOOR: usize = 3;
+pub const F_SIGN: usize = 4;
+pub const F_CLAMP: usize = 5;
+pub const F_LERP: usize = 6;
+pub const F_SQRT: usize = 7;
+pub const F_SIN: usize = 8;
+pub const F_COS: usize = 9;
+pub const F_ATAN2: usize = 10;
+pub const F_RAND: usize = 11;
+pub const F_DIST: usize = 12;
+pub const F_COUNT: usize = 13;
+pub const F_FIRST: usize = 14;
+pub const F_NEAREST: usize = 15;
+pub const F_HAS: usize = 16;
+pub const F_EXISTS: usize = 17;
+pub const F_KEY: usize = 18;
+pub const F_SEES: usize = 19;
+pub const F_TOUCHING: usize = 20;
+pub const F_SPAWN: usize = 21;
+pub const F_DESTROY: usize = 22;
+pub const F_EMIT: usize = 23;
+pub const F_AFTER: usize = 24;
+pub const F_TAG: usize = 25;
+pub const F_UNTAG: usize = 26;
+pub const F_CHASE: usize = 27;
+pub const F_TICK: usize = 28;
+pub const F_EVERY: usize = 29;
+
+pub static FUNC: [Row; 30] = [
+    r(b"min", 2, b"nn", b"smaller"),
+    r(b"max", 2, b"nn", b"larger"),
+    r(b"abs", 1, b"n", b"magnitude"),
+    r(b"floor", 1, b"n", b"round down"),
+    r(b"sign", 1, b"n", b"-1, 0 or 1"),
+    r(b"clamp", 3, b"nnn", b"(v, lo, hi)"),
+    r(b"lerp", 3, b"nnn", b"(a, b, t)"),
+    r(b"sqrt", 1, b"n", b"0 for negatives"),
+    r(b"sin", 1, b"n", b"of degrees"),
+    r(b"cos", 1, b"n", b"of degrees"),
+    r(b"atan2", 2, b"nn", b"(y, x) in degrees; yaw that faces (dx, dz) is atan2(dx, dz)"),
+    r(b"rand", 2, b"nn", b"(lo, hi), hi excluded; from the world's seed"),
+    r(b"dist", 2, b"ee", b"between centers"),
+    r(b"count", 1, b"#", b"live entities with the tag"),
+    r(b"first", 1, b"#", b"oldest with the tag, or 0"),
+    r(b"nearest", 2, b"e#", b"closest other entity with the tag, or 0"),
+    r(b"has", 2, b"e#", b"1 if it has the tag"),
+    r(b"exists", 1, b"e", b"1 if alive; the only use of a dead ref that is not a fault"),
+    r(b"key", 1, b"k", b"1 while the key is down"),
+    r(b"sees", 2, b"ee", b"1 if no static or kinematic body is between the centers"),
+    r(b"touching", 2, b"e#", b"entity with the tag in contact with e, or 0"),
+    r(b"spawn", 4, b"fnnn", b"(prefab, x, y, z) returns the new entity"),
+    r(b"destroy", 1, b"e", b"removed at the end of the tick"),
+    r(b"emit", 2, b"se", b"(signal, target); target 0 = every entity that a rule selects"),
+    r(b"after", 3, b"nse", b"(ticks, signal, target) emits later"),
+    r(b"tag", 2, b"e#", b"adds the tag"),
+    r(b"untag", 2, b"e#", b"removes the tag"),
+    r(b"chase", 3, b"een", b"(e, target, speed) sets vel.x and vel.z along a path around statics; 0 if no path"),
+    r(b"tick", 0, b"", b"ticks since the start"),
+    r(b"every", 1, b"n", b"1 on each n-th tick"),
+];
+
+pub const E_START: u8 = 0;
+pub const E_TICK: u8 = 1;
+pub const E_SPAWN: u8 = 2;
+pub const E_DESTROY: u8 = 3;
+pub const E_HIT: u8 = 4;
+pub const E_LEAVE: u8 = 5;
+pub const E_PRESS: u8 = 6;
+pub const E_RELEASE: u8 = 7;
+pub const E_SIGNAL: u8 = 8;
+pub const E_LOG: u8 = 9;
+pub const E_FAULT: u8 = 10;
+pub const E_END: u8 = 11;
+
+// The first nine can start rules. args: 0 selects by one tag, 1 by two, 2 takes a name and then a tag.
+pub static EVENT: [Row; 12] = [
+    r(b"start", 0, b"on start [#t]", b"first tick"),
+    r(b"tick", 0, b"on tick [#t]", b"every tick, before physics; once per entity with the tag"),
+    r(b"spawn", 0, b"on spawn [#t]", b"self = new entity"),
+    r(b"destroy", 0, b"on destroy [#t]", b"self = dying entity, still readable"),
+    r(b"hit", 1, b"on hit [#a [#b]]", b"contact began; self has #a, other has #b"),
+    r(b"leave", 1, b"on leave [#a [#b]]", b"contact ended"),
+    r(b"press", 2, b"on press KEY [#t]", b"key went down"),
+    r(b"release", 2, b"on release KEY [#t]", b"key went up"),
+    r(b"signal", 2, b"on signal NAME [#t]", b"from emit or after"),
+    r(b"log", 9, b"", b"output of log()"),
+    r(b"fault", 9, b"", b"a rule stopped with an error; its earlier effects stay"),
+    r(b"end", 9, b"", b"end() ran; step refuses until load or `raw over 0`"),
+];
+
+pub static COMMAND: [Row; 31] = [
+    r(b"help", 0, b"help [commands|props|world|funcs|events|syntax|errors|NAME]", b"these tables"),
+    r(b"world", 0, b"world SETTING=EXPR...", b"changes settings; with no argument prints them"),
+    r(b"seed", 0, b"seed N", b"restarts rand()"),
+    r(b"tags", 0, b"tags NAME...", b"declares tags (prefab and spawn also declare)"),
+    r(b"var", 0, b"var NAME=DEFAULT...", b"adds a number to every entity, as e.NAME"),
+    r(b"global", 0, b"global NAME=VALUE...", b"creates $NAME"),
+    r(b"mesh", 0, b"mesh NAME v X Y Z ... f A B C ...", b"triangles, 0-based, counter-clockwise from outside, in -0.5..0.5"),
+    r(b"prefab", 0, b"prefab NAME [from PREFAB] [#tag...] [PROP=EXPR...]", b"template; redefining does not change living entities"),
+    r(b"spawn", 0, b"spawn [NAME] [from PREFAB] [#tag...] [PROP=EXPR...]", b"creates an entity"),
+    r(b"rule", 0, b"rule NAME on EVENT [when EXPR] { STATEMENTS }", b"adds or replaces; may span lines"),
+    r(b"unrule", 0, b"unrule NAME", b"removes a rule"),
+    r(b"rules", 0, b"rules [NAME]", b"prints rule sources"),
+    r(b"do", 0, b"do STATEMENTS", b"runs statements once, now"),
+    r(b"eval", 0, b"eval EXPR[, EXPR...]", b"prints values"),
+    r(b"expect", 0, b"expect EXPR", b"ok if it is not 0, else err expect_failed with both sides"),
+    r(b"press", 0, b"press KEY [TICKS]", b"holds a key, for ever or for so many ticks"),
+    r(b"release", 0, b"release KEY", b"lets a key go"),
+    r(b"step", 0, b"step [N] [until EXPR]", b"runs ticks; prints events"),
+    r(b"state", 0, b"state [@e|#tag]", b"entities with what differs from their prefab"),
+    r(b"get", 0, b"get @e", b"every property of one entity"),
+    r(b"diff", 0, b"diff", b"what changed since the last diff"),
+    r(b"events", 0, b"events [N]", b"the last N events"),
+    r(b"look", 0, b"look [W H]", b"camera view as text, one letter per entity, with a legend"),
+    r(b"map", 0, b"map xz|xy X Y W H CELL", b"text map around a point, straight down or from the front"),
+    r(b"shot", 0, b"shot FILE.png [W H]", b"camera view as an image"),
+    r(b"ray", 0, b"ray X Y Z DX DY DZ", b"first collider hit"),
+    r(b"check", 0, b"check", b"warns of dead signals, tags that nothing has, names not alive now, and self without a tag"),
+    r(b"save", 0, b"save NAME", b"keeps the whole state in memory"),
+    r(b"load", 0, b"load NAME", b"returns to a saved state"),
+    r(b"dump", 0, b"dump [FILE]", b"the whole state as commands that rebuild it"),
+    r(b"reset", 0, b"reset", b"empties everything but saves"),
+];
+
+pub static SYNTAX: &[&[u8]] = &[
+    b"INPUT one command per line; { } may span lines; // comments",
+    b"REPLY zero or more data lines, then exactly one line that starts with ok or err",
+    b"EXPR + - * / % == != < <= > >= && || ! ( ) numbers 1.5 0xff8800; true=1 false=0",
+    b"NAMES none static dynamic kinematic box sphere mesh, and any mesh name",
+    b"ENTITY @name @12 self other or a local; 0 is no entity",
+    b"READ @e.prop e.pos.x e.uservar $global world.setting",
+    b"VECTOR pos vel size off, and world.gravity cam look sun take 3 values: self.vel = 0, 5, 0",
+    b"STATEMENT PLACE = E;  PLACE += E;  (also -= *= /=)  let x = E;  FUNC(...);  { ... }",
+    b"STATEMENT if E { } else { }   while E { }   for e in #tag { }   return;",
+    b"STATEMENT log(\"text\", E, ...);  end(\"text\");",
+    b"ORDER in a tick: keys, on tick, due signals, physics, hit and leave, ttl, destroy. Rules run in the order they were added.",
+    b"NUMBERS are fixed point with 16 fraction bits. The same input always gives the same hash.",
+];
+
+pub static ERRORS: &[&[u8]] = &[
+    b"bad_command unknown first word",
+    b"bad_syntax the parser wanted what hint says",
+    b"bad_prop no such property or var",
+    b"bad_name unknown prefab, rule, global, tag, mesh, setting, function, event or save",
+    b"bad_value out of range or of the wrong kind",
+    b"read_only ground, id and age cannot be set",
+    b"no_entity the reference is 0 or dead",
+    b"name_taken a live entity has the name, or a var hides a property",
+    b"div_zero division or remainder by 0",
+    b"budget more than 200000 operations in one rule run, or 4096 entities, or 10000 events in one tick",
+    b"expect_failed the expression was 0",
+    b"ended end() ran; load a save, reset or raw over 0",
+];
+
+// Index of `name`, or -1.
+pub fn find(table: &[Prop], name: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < table.len() {
+        if eq(table[i].name, name) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+// Index of `name.x`, or -1.
+pub fn find_vector(table: &[Prop], name: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < table.len() {
+        let full = table[i].name;
+        let n = full.len();
+        if n == name.len() + 2 && full[n - 2] == 46 && full[n - 1] == 120 {
+            let mut same = true;
+            let mut j = 0;
+            while j < name.len() {
+                same = same && full[j] == name[j];
+                j += 1;
+            }
+            if same {
+                return i as i64;
+            }
+        }
+        i += 1;
+    }
+    -1
+}
+
+pub fn find_row(table: &[Row], name: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < table.len() {
+        if eq(table[i].name, name) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+pub fn near_row(table: &[Row], name: &[u8]) -> Vec<u8> {
+    let mut near = Nearest::new();
+    let mut i = 0;
+    while i < table.len() {
+        near.offer(name, table[i].name);
+        i += 1;
+    }
+    near.best
+}
+
+pub fn near_prop(near: &mut Nearest, table: &[Prop], name: &[u8]) {
+    let mut i = 0;
+    while i < table.len() {
+        near.offer(name, table[i].name);
+        i += 1;
+    }
+}

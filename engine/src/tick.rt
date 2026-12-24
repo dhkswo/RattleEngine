@@ -1,0 +1,239 @@
+// One tick, and the queue that carries triggers to rules. Between commands the queue is always empty.
+
+use alloc::vec::Vec;
+
+use crate::compile::Rule;
+use crate::fixed::ONE;
+use crate::physics;
+use crate::schema::*;
+use crate::text::{copy, eq, Out};
+use crate::vm::{run, Ctx};
+use crate::world::{Trigger, World};
+
+const MOST_TRIGGERS: usize = 10000;
+
+pub fn tick(w: &mut World, rules: &Vec<Rule>) {
+    w.tick += 1;
+    if !w.started {
+        w.started = true;
+        w.queue.push(Trigger { kind: E_START, a: 0, b: 0, n: 0 });
+    }
+    let mut i = 0;
+    while i < w.keys.len() {
+        if w.keys[i].down && w.keys[i].until != 0 && w.tick >= w.keys[i].until {
+            release(w, i);
+        }
+        i += 1;
+    }
+    drain(w, rules);
+    w.queue.push(Trigger { kind: E_TICK, a: 0, b: 0, n: 0 });
+    drain(w, rules);
+    due(w);
+    drain(w, rules);
+    let now = physics::step(w);
+    physics::follow(w);
+    contacts(w, now);
+    drain(w, rules);
+    age(w);
+    settle(w, rules);
+}
+
+// Ends a command or a tick: runs what is queued, places children, drops the dead.
+pub fn settle(w: &mut World, rules: &Vec<Rule>) {
+    drain(w, rules);
+    physics::follow(w);
+    drain(w, rules);
+    w.purge();
+}
+
+pub fn press(w: &mut World, key: usize, until: i64) {
+    w.keys[key].until = until;
+    if !w.keys[key].down {
+        w.keys[key].down = true;
+        w.queue.push(Trigger { kind: E_PRESS, a: 0, b: 0, n: key });
+    }
+}
+
+pub fn release(w: &mut World, key: usize) {
+    if w.keys[key].down {
+        w.keys[key].down = false;
+        w.queue.push(Trigger { kind: E_RELEASE, a: 0, b: 0, n: key });
+    }
+}
+
+fn due(w: &mut World) {
+    let all = core::mem::replace(&mut w.due, Vec::new());
+    for d in all {
+        if d.tick > w.tick {
+            w.due.push(d);
+        } else if d.target == 0 || w.is_live(d.target) {
+            w.queue.push(Trigger { kind: E_SIGNAL, a: d.target, b: 0, n: d.signal });
+        }
+    }
+}
+
+fn age(w: &mut World) {
+    let mut i = 0;
+    while i < w.ents.len() {
+        w.ents[i].p[AGE] += ONE;
+        let ttl = w.ents[i].p[TTL];
+        if ttl == ONE {
+            let id = w.ents[i].id;
+            w.destroy(id);
+        }
+        if ttl > 0 {
+            w.ents[i].p[TTL] = ttl - ONE;
+        }
+        i += 1;
+    }
+}
+
+fn less(a: [i64; 2], b: [i64; 2]) -> bool {
+    a[0] < b[0] || (a[0] == b[0] && a[1] < b[1])
+}
+
+// Compares two sorted lists of pairs.
+fn contacts(w: &mut World, now: Vec<[i64; 2]>) {
+    let old = core::mem::replace(&mut w.contacts, Vec::new());
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < now.len() {
+        if j == now.len() || (i < old.len() && less(old[i], now[j])) {
+            w.queue.push(Trigger { kind: E_LEAVE, a: old[i][0], b: old[i][1], n: 0 });
+            i += 1;
+        } else if i == old.len() || less(now[j], old[i]) {
+            w.queue.push(Trigger { kind: E_HIT, a: now[j][0], b: now[j][1], n: 0 });
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    w.contacts = now;
+}
+
+fn drain(w: &mut World, rules: &Vec<Rule>) {
+    let mut at = 0;
+    while at < w.queue.len() {
+        let t = w.queue[at];
+        at += 1;
+        if at > MOST_TRIGGERS {
+            w.event(E_FAULT, 0, 0, copy(b"budget more than 10000 events in one tick; the rest are dropped"));
+            break;
+        }
+        fire(w, rules, t);
+    }
+    w.queue.clear();
+}
+
+fn fire(w: &mut World, rules: &Vec<Rule>, t: Trigger) {
+    let pair = t.kind == E_HIT || t.kind == E_LEAVE;
+    if pair && (!w.is_live(t.a) || !w.is_live(t.b)) {
+        return;
+    }
+    let shown = t.kind != E_TICK && t.kind != E_START;
+    if shown {
+        let text = if t.kind == E_SIGNAL {
+            w.signals[t.n].clone()
+        } else if t.kind == E_PRESS || t.kind == E_RELEASE {
+            w.keys[t.n].name.clone()
+        } else {
+            Vec::new()
+        };
+        w.event(t.kind, t.a, t.b, text);
+    }
+    let number = w.event_count;
+    let mut ran = false;
+    let mut i = 0;
+    while i < rules.len() {
+        if rules[i].kind == t.kind && rules[i].n == t.n {
+            ran = select(w, &rules[i], t) || ran;
+        }
+        i += 1;
+    }
+    if shown && ran {
+        // Rules may have added events, and old ones may have been dropped.
+        let back = (w.event_count - number) as usize + 1;
+        if back <= w.events.len() {
+            let at = w.events.len() - back;
+            w.events[at].loud = true;
+        }
+    }
+}
+
+// Chooses self and other. Returns whether the rule ran at all.
+fn select(w: &mut World, r: &Rule, t: Trigger) -> bool {
+    if t.kind == E_HIT || t.kind == E_LEAVE {
+        return select_pair(w, r, t);
+    }
+    if t.kind == E_SPAWN || t.kind == E_DESTROY || t.a != 0 {
+        let wrong = t.kind != E_DESTROY && !w.is_live(t.a);
+        if wrong || !w.has_tag(t.a, r.a) {
+            return false;
+        }
+        invoke(w, r, t.a, 0);
+        return true;
+    }
+    if r.a < 0 {
+        invoke(w, r, 0, 0);
+        return true;
+    }
+    // Entities that this rule spawns wait for the next trigger.
+    let last = w.next_id;
+    let mut ran = false;
+    let mut id = w.next_tagged(r.a as usize, 0);
+    while id != 0 && id < last {
+        invoke(w, r, id, 0);
+        ran = true;
+        id = w.next_tagged(r.a as usize, id);
+    }
+    ran
+}
+
+fn select_pair(w: &mut World, r: &Rule, t: Trigger) -> bool {
+    let mut ran = false;
+    if w.has_tag(t.a, r.a) && w.has_tag(t.b, r.b) {
+        invoke(w, r, t.a, t.b);
+        ran = true;
+        if r.a < 0 && r.b < 0 {
+            return true;
+        }
+    }
+    if w.is_live(t.a) && w.is_live(t.b) && w.has_tag(t.b, r.a) && w.has_tag(t.a, r.b) {
+        invoke(w, r, t.b, t.a);
+        ran = true;
+    }
+    ran
+}
+
+fn invoke(w: &mut World, r: &Rule, own: i64, other: i64) {
+    if let Err(f) = run(w, &r.code, Ctx { own, other }) {
+        let mut out = Out::new();
+        out.s(b"rule=");
+        out.s(&r.name);
+        out.c(32);
+        out.s(&f.code);
+        out.c(32);
+        out.s(&f.got);
+        out.s(b" (");
+        out.s(&f.hint);
+        out.c(41);
+        fault(w, own, out.b);
+    }
+}
+
+// A rule that fails on every tick is printed once, not each time.
+fn fault(w: &mut World, own: i64, text: Vec<u8>) {
+    let mut repeated = false;
+    let mut i = w.events.len();
+    let mut n = 0;
+    while i > 0 && n < 16 {
+        i -= 1;
+        n += 1;
+        repeated = repeated || (w.events[i].kind == E_FAULT && eq(&w.events[i].text, &text));
+    }
+    w.event(E_FAULT, own, 0, text);
+    if repeated {
+        let last = w.events.len() - 1;
+        w.events[last].loud = false;
+    }
+}

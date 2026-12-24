@@ -1,0 +1,102 @@
+// PNG with stored (uncompressed) blocks.
+
+use alloc::vec::Vec;
+
+fn crc_table() -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut n = 0u32;
+    while n < 256 {
+        let mut c = n;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 == 1 { 0xedb88320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        out.push(c);
+        n += 1;
+    }
+    out
+}
+
+fn word(out: &mut Vec<u8>, v: u32) {
+    out.push((v >> 24) as u8);
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+fn chunk(out: &mut Vec<u8>, table: &Vec<u32>, kind: &[u8], body: &Vec<u8>) {
+    word(out, body.len() as u32);
+    let mut c = 0xffffffffu32;
+    let mut i = 0;
+    while i < 4 {
+        out.push(kind[i]);
+        c = table[((c ^ kind[i] as u32) & 255) as usize] ^ (c >> 8);
+        i += 1;
+    }
+    i = 0;
+    while i < body.len() {
+        out.push(body[i]);
+        c = table[((c ^ body[i] as u32) & 255) as usize] ^ (c >> 8);
+        i += 1;
+    }
+    word(out, c ^ 0xffffffff);
+}
+
+// A zlib stream of the rows, each with a filter byte of 0.
+fn stream(rgb: &Vec<u8>, width: usize, height: usize) -> Vec<u8> {
+    let row = width * 3 + 1;
+    let total = row * height;
+    let mut out = Vec::with_capacity(total + total / 60000 * 5 + 20);
+    out.push(0x78);
+    out.push(0x01);
+    let (mut a, mut b) = (1u32, 0u32);
+    let mut i = 0;
+    let mut from = 0;
+    while i < total {
+        if i % 60000 == 0 {
+            let left = total - i;
+            let n = if left > 60000 { 60000 } else { left };
+            out.push(if n == left { 1 } else { 0 });
+            out.push((n & 255) as u8);
+            out.push((n >> 8) as u8);
+            out.push(((n ^ 65535) & 255) as u8);
+            out.push(((n ^ 65535) >> 8) as u8);
+        }
+        let v = if i % row == 0 {
+            0
+        } else {
+            from += 1;
+            rgb[from - 1]
+        };
+        out.push(v);
+        a = (a + v as u32) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    word(&mut out, (b << 16) | a);
+    out
+}
+
+pub fn encode(rgb: &Vec<u8>, width: usize, height: usize) -> Vec<u8> {
+    let table = crc_table();
+    let mut out = Vec::new();
+    let mark = [137u8, 80, 78, 71, 13, 10, 26, 10];
+    let mut i = 0;
+    while i < 8 {
+        out.push(mark[i]);
+        i += 1;
+    }
+    let mut head = Vec::new();
+    word(&mut head, width as u32);
+    word(&mut head, height as u32);
+    head.push(8);
+    head.push(2);
+    head.push(0);
+    head.push(0);
+    head.push(0);
+    chunk(&mut out, &table, b"IHDR", &head);
+    chunk(&mut out, &table, b"IDAT", &stream(rgb, width, height));
+    chunk(&mut out, &table, b"IEND", &Vec::new());
+    out
+}

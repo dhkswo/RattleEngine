@@ -1,0 +1,960 @@
+// Source text to bytecode, in one pass. Names resolve here, so a rule that compiles has no misspelled
+// property, tag, prefab or function. Only entity names and dead references are left for run time.
+
+use alloc::vec::Vec;
+
+use crate::fixed::ONE;
+use crate::lexer::*;
+use crate::schema::*;
+use crate::text::{copy, eq, fail, part, Fail, Nearest};
+use crate::world::{find_named, World};
+
+// Stack machine. "pops a, b" means that b is on top.
+#[derive(Clone, Copy)]
+pub enum Op {
+    Num(i64),
+    Local(usize),
+    SetLocal(usize),
+    Global(usize),
+    SetGlobal(usize),
+    Setting(usize),
+    SetSetting(usize),
+    Prop(usize),    // pops entity
+    SetProp(usize), // pops entity, value
+    Var(usize),
+    SetVar(usize),
+    Name(usize), // index in Code.texts; pushes the live entity's reference, or 0
+    Own,         // self
+    Other,
+    Dup,
+    Pop,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Not,
+    Neg,
+    Bool,
+    Jump(usize),
+    JumpZero(usize),     // pops
+    KeepZero(usize),     // jumps with 0 left on the stack, else pops: &&
+    KeepOne(usize),      // jumps with 1 left, else pops: ||
+    NextTagged(usize),   // pops the last entity, pushes the next or 0
+    Call(usize),         // schema::FUNC index
+    LogText(usize),
+    LogValue, // pops
+    LogEnd,
+    End(usize),
+    Return,
+}
+
+#[derive(Clone)]
+pub struct Code {
+    pub ops: Vec<Op>,
+    pub texts: Vec<Vec<u8>>,
+}
+
+#[derive(Clone)]
+pub struct Rule {
+    pub name: Vec<u8>,
+    pub source: Vec<u8>,
+    pub kind: u8,
+    pub n: usize, // key or signal
+    pub a: i64,   // tag of self, or -1
+    pub b: i64,   // tag of other, or -1
+    pub code: Code,
+    pub emits: Vec<usize>, // signals, for `check`
+}
+
+pub struct Parser<'a> {
+    pub text: &'a [u8],
+    pub tokens: Vec<Token>,
+    pub i: usize,
+    pub code: Code,
+    locals: Vec<Vec<u8>>,
+    pub emitted: Vec<usize>, // signals that this code emits, for `check`
+}
+
+// Where an assignment goes. For Prop and Var the entity is already on the stack.
+#[derive(Clone, Copy)]
+enum Place {
+    Local(usize),
+    Global(usize),
+    Setting(usize),
+    Prop(usize),
+    Var(usize),
+    Props(usize), // vector that starts here
+    Settings(usize),
+}
+
+pub const MAX_LOCALS: usize = 32;
+const MAX_DEPTH: usize = 40;
+
+fn sign(a: u8) -> i64 {
+    a as i64
+}
+
+fn two(a: u8, b: u8) -> i64 {
+    a as i64 + 256 * b as i64
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(text: &'a [u8]) -> Result<Parser<'a>, Fail> {
+        let tokens = lex(text)?;
+        let code = Code { ops: Vec::new(), texts: Vec::new() };
+        Ok(Parser { text, tokens, i: 0, code, locals: Vec::new(), emitted: Vec::new() })
+    }
+
+    pub fn now(&self) -> Token {
+        self.tokens[self.i]
+    }
+
+    pub fn next(&mut self) -> Token {
+        let t = self.tokens[self.i];
+        if t.kind != T_END {
+            self.i += 1;
+        }
+        t
+    }
+
+    pub fn word(&self, t: Token) -> Vec<u8> {
+        part(self.text, t.a, t.b)
+    }
+
+    pub fn at_end(&self) -> bool {
+        self.now().kind == T_END
+    }
+
+    pub fn error(&self, code: &[u8], hint: &[u8]) -> Fail {
+        let t = self.now();
+        fail(code, t.a, &self.word(t), hint)
+    }
+
+    pub fn error_at(&self, code: &[u8], t: Token, hint: &[u8]) -> Fail {
+        fail(code, t.a, &self.word(t), hint)
+    }
+
+    pub fn is(&self, s: i64) -> bool {
+        self.now().kind == T_SIGN && self.now().n == s
+    }
+
+    pub fn take(&mut self, s: i64) -> bool {
+        let yes = self.is(s);
+        if yes {
+            self.i += 1;
+        }
+        yes
+    }
+
+    pub fn want(&mut self, s: u8) -> Result<(), Fail> {
+        if self.take(sign(s)) {
+            return Ok(());
+        }
+        Err(self.error(b"bad_syntax", &[s]))
+    }
+
+    pub fn is_word(&self, name: &[u8]) -> bool {
+        let t = self.now();
+        t.kind == T_NAME && eq(&self.word(t), name)
+    }
+
+    pub fn take_word(&mut self, name: &[u8]) -> bool {
+        let yes = self.is_word(name);
+        if yes {
+            self.i += 1;
+        }
+        yes
+    }
+
+    pub fn name(&mut self, hint: &[u8]) -> Result<Vec<u8>, Fail> {
+        let t = self.now();
+        if t.kind != T_NAME {
+            return Err(self.error(b"bad_syntax", hint));
+        }
+        self.i += 1;
+        Ok(self.word(t))
+    }
+
+    pub fn finish(&self) -> Result<(), Fail> {
+        if self.at_end() { Ok(()) } else { Err(self.error(b"bad_syntax", b"end of command")) }
+    }
+
+    fn op(&mut self, op: Op) {
+        self.code.ops.push(op);
+    }
+
+    // Emits a jump whose target `land` fills in.
+    fn hole(&mut self, op: Op) -> usize {
+        self.code.ops.push(op);
+        self.code.ops.len() - 1
+    }
+
+    fn land(&mut self, at: usize) {
+        let here = self.code.ops.len();
+        let op = match self.code.ops[at] {
+            Op::JumpZero(_) => Op::JumpZero(here),
+            Op::KeepZero(_) => Op::KeepZero(here),
+            Op::KeepOne(_) => Op::KeepOne(here),
+            _ => Op::Jump(here),
+        };
+        self.code.ops[at] = op;
+    }
+
+    fn text_index(&mut self, t: Token) -> usize {
+        let w = self.word(t);
+        self.code.texts.push(w);
+        self.code.texts.len() - 1
+    }
+
+    fn find_local(&self, name: &[u8]) -> i64 {
+        let mut i = self.locals.len();
+        while i > 0 {
+            i -= 1;
+            if eq(&self.locals[i], name) {
+                return i as i64;
+            }
+        }
+        -1
+    }
+
+    fn new_local(&mut self, name: Vec<u8>) -> Result<usize, Fail> {
+        if self.locals.len() == MAX_LOCALS {
+            return Err(self.error(b"bad_syntax", b"at most 32 locals"));
+        }
+        self.locals.push(name);
+        Ok(self.locals.len() - 1)
+    }
+
+    // Declared tag after `#`.
+    pub fn tag(&mut self, w: &World) -> Result<usize, Fail> {
+        let t = self.now();
+        if t.kind != T_TAG {
+            return Err(self.error(b"bad_syntax", b"#tag"));
+        }
+        let name = self.word(t);
+        let at = w.find_tag(&name);
+        if at < 0 {
+            let mut near = Nearest::new();
+            let mut i = 0;
+            while i < w.tags.len() {
+                near.offer(&name, &w.tags[i]);
+                i += 1;
+            }
+            if near.best.len() == 0 {
+                near.best = copy(b"declare it first: tags NAME");
+            }
+            return Err(self.error(b"bad_name", &near.best));
+        }
+        self.i += 1;
+        Ok(at as usize)
+    }
+
+    // ---- expressions, loosest first ----
+
+    pub fn expr(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        if deep > MAX_DEPTH {
+            return Err(self.error(b"bad_syntax", b"less nesting"));
+        }
+        self.both(w, deep)?;
+        while self.take(two(124, 124)) {
+            self.op(Op::Bool);
+            let end = self.hole(Op::KeepOne(0));
+            self.both(w, deep)?;
+            self.op(Op::Bool);
+            self.land(end);
+        }
+        Ok(())
+    }
+
+    fn both(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        self.compare(w, deep)?;
+        while self.take(two(38, 38)) {
+            self.op(Op::Bool);
+            let end = self.hole(Op::KeepZero(0));
+            self.compare(w, deep)?;
+            self.op(Op::Bool);
+            self.land(end);
+        }
+        Ok(())
+    }
+
+    fn compare(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        self.sum(w, deep)?;
+        let op = if self.is(two(61, 61)) {
+            Op::Eq
+        } else if self.is(two(33, 61)) {
+            Op::Ne
+        } else if self.is(sign(60)) {
+            Op::Lt
+        } else if self.is(two(60, 61)) {
+            Op::Le
+        } else if self.is(sign(62)) {
+            Op::Gt
+        } else if self.is(two(62, 61)) {
+            Op::Ge
+        } else {
+            return Ok(());
+        };
+        self.i += 1;
+        self.sum(w, deep)?;
+        self.op(op);
+        Ok(())
+    }
+
+    fn sum(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        self.product(w, deep)?;
+        loop {
+            if self.take(sign(43)) {
+                self.product(w, deep)?;
+                self.op(Op::Add);
+            } else if self.take(sign(45)) {
+                self.product(w, deep)?;
+                self.op(Op::Sub);
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn product(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        self.unary(w, deep)?;
+        loop {
+            if self.take(sign(42)) {
+                self.unary(w, deep)?;
+                self.op(Op::Mul);
+            } else if self.take(sign(47)) {
+                self.unary(w, deep)?;
+                self.op(Op::Div);
+            } else if self.take(sign(37)) {
+                self.unary(w, deep)?;
+                self.op(Op::Rem);
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn unary(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        if deep > MAX_DEPTH {
+            return Err(self.error(b"bad_syntax", b"less nesting"));
+        }
+        if self.take(sign(45)) {
+            self.unary(w, deep + 1)?;
+            self.op(Op::Neg);
+            return Ok(());
+        }
+        if self.take(sign(33)) {
+            self.unary(w, deep + 1)?;
+            self.op(Op::Not);
+            return Ok(());
+        }
+        self.primary(w, deep)?;
+        while self.take(sign(46)) {
+            let place = self.member(w)?;
+            match place {
+                Place::Prop(i) => self.op(Op::Prop(i)),
+                Place::Var(i) => self.op(Op::Var(i)),
+                _ => return Err(self.error(b"bad_syntax", b".x, .y or .z")),
+            }
+        }
+        Ok(())
+    }
+
+    fn primary(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        let t = self.now();
+        if t.kind == T_NUM {
+            self.i += 1;
+            self.op(Op::Num(t.n));
+            return Ok(());
+        }
+        if t.kind == T_AT {
+            self.i += 1;
+            return self.entity_name(t);
+        }
+        if t.kind == T_GLOBAL {
+            let i = self.global(w)?;
+            self.op(Op::Global(i));
+            return Ok(());
+        }
+        if self.take(sign(40)) {
+            self.expr(w, deep + 1)?;
+            return self.want(41);
+        }
+        if t.kind != T_NAME {
+            return Err(self.error(b"bad_syntax", b"a value"));
+        }
+        self.i += 1;
+        let name = self.word(t);
+        if self.is(sign(40)) {
+            return self.call(w, t, deep);
+        }
+        self.plain(w, t, &name)
+    }
+
+    fn entity_name(&mut self, t: Token) -> Result<(), Fail> {
+        let name = self.word(t);
+        let mut id = 0i64;
+        let mut i = 0;
+        while i < name.len() {
+            if name[i] < 48 || name[i] > 57 || i > 8 {
+                let at = self.text_index(t);
+                self.op(Op::Name(at));
+                return Ok(());
+            }
+            id = id * 10 + (name[i] - 48) as i64;
+            i += 1;
+        }
+        self.op(Op::Num(id * ONE));
+        Ok(())
+    }
+
+    fn global(&mut self, w: &World) -> Result<usize, Fail> {
+        let t = self.now();
+        let name = self.word(t);
+        let i = find_named(&w.globals, &name);
+        if i < 0 {
+            let mut near = Nearest::new();
+            let mut j = 0;
+            while j < w.globals.len() {
+                near.offer(&name, &w.globals[j].name);
+                j += 1;
+            }
+            if near.best.len() == 0 {
+                near.best = copy(b"declare it first: global NAME=VALUE");
+            }
+            return Err(self.error(b"bad_name", &near.best));
+        }
+        self.i += 1;
+        Ok(i as usize)
+    }
+
+    // A bare word: self, other, a local, world.setting or a constant.
+    fn plain(&mut self, w: &World, t: Token, name: &[u8]) -> Result<(), Fail> {
+        let local = self.find_local(name);
+        if local >= 0 {
+            self.op(Op::Local(local as usize));
+        } else if eq(name, b"self") {
+            self.op(Op::Own);
+        } else if eq(name, b"other") {
+            self.op(Op::Other);
+        } else if eq(name, b"world") {
+            self.want(46)?;
+            match self.setting()? {
+                Place::Setting(i) => self.op(Op::Setting(i)),
+                _ => return Err(self.error(b"bad_syntax", b".x, .y or .z")),
+            }
+        } else {
+            let value = constant(w, name);
+            if value < 0 {
+                let mut near = Nearest::new();
+                let mut j = 0;
+                while j < self.locals.len() {
+                    near.offer(name, &self.locals[j]);
+                    j += 1;
+                }
+                if near.best.len() == 0 {
+                    near.best = copy(b"self, other, a let, @entity, $global or world.setting");
+                }
+                return Err(self.error_at(b"bad_name", t, &near.best));
+            }
+            self.op(Op::Num(value * ONE));
+        }
+        Ok(())
+    }
+
+    // For commands: (table, index, vector). Table 0 = PROP, 1 = vars, 2 = SETTING.
+    pub fn slot(&mut self, w: &World, settings: bool) -> Result<(u8, usize, bool), Fail> {
+        let place = if settings { self.setting()? } else { self.member(w)? };
+        Ok(match place {
+            Place::Prop(i) => (0, i, false),
+            Place::Props(i) => (0, i, true),
+            Place::Var(i) => (1, i, false),
+            Place::Settings(i) => (2, i, true),
+            Place::Setting(i) => (2, i, false),
+            Place::Local(i) | Place::Global(i) => (1, i, false),
+        })
+    }
+
+    // Compiles one expression into fresh code.
+    pub fn single(&mut self, w: &mut World) -> Result<Code, Fail> {
+        self.code = Code { ops: Vec::new(), texts: Vec::new() };
+        self.expr(w, 0)?;
+        Ok(core::mem::replace(&mut self.code, Code { ops: Vec::new(), texts: Vec::new() }))
+    }
+
+    // After `world.`
+    fn setting(&mut self) -> Result<Place, Fail> {
+        let t = self.now();
+        let name = self.name(b"a setting")?;
+        let whole = find(&SETTING, &name);
+        if whole >= 0 {
+            return Ok(Place::Setting(whole as usize));
+        }
+        let base = find_vector(&SETTING, &name);
+        if base < 0 {
+            let mut near = Nearest::new();
+            near_prop(&mut near, &SETTING, &name);
+            return Err(self.error_at(b"bad_name", t, &near.best));
+        }
+        let axis = self.axis();
+        if axis < 0 { Ok(Place::Settings(base as usize)) } else { Ok(Place::Setting((base + axis) as usize)) }
+    }
+
+    // `.x` `.y` `.z` as 0 1 2, or -1 with nothing taken.
+    fn axis(&mut self) -> i64 {
+        if !self.is(sign(46)) {
+            return -1;
+        }
+        let t = self.tokens[self.i + 1];
+        if t.kind == T_NAME && t.b == t.a + 1 && self.text[t.a] >= 120 && self.text[t.a] <= 122 {
+            self.i += 2;
+            return (self.text[t.a] - 120) as i64;
+        }
+        -1
+    }
+
+    // After `entity.`
+    fn member(&mut self, w: &World) -> Result<Place, Fail> {
+        let t = self.now();
+        let name = self.name(b"a property")?;
+        let whole = find(&PROP, &name);
+        if whole >= 0 {
+            return Ok(Place::Prop(whole as usize));
+        }
+        let base = find_vector(&PROP, &name);
+        if base >= 0 {
+            let axis = self.axis();
+            return Ok(if axis < 0 { Place::Props(base as usize) } else { Place::Prop((base + axis) as usize) });
+        }
+        let var = find_named(&w.vars, &name);
+        if var >= 0 {
+            return Ok(Place::Var(var as usize));
+        }
+        Err(self.error_at(b"bad_prop", t, &w.near_var(&name)))
+    }
+
+    // Arguments follow the letters of the function's form. Letters that aren't expressions become numbers.
+    fn call(&mut self, w: &mut World, t: Token, deep: usize) -> Result<(), Fail> {
+        let name = self.word(t);
+        let f = find_row(&FUNC, &name);
+        if f < 0 {
+            return Err(self.error_at(b"bad_name", t, &near_row(&FUNC, &name)));
+        }
+        let row = &FUNC[f as usize];
+        self.want(40)?;
+        let mut i = 0;
+        while i < row.form.len() {
+            if i > 0 && !self.take(sign(44)) {
+                return Err(self.error(b"bad_syntax", row.doc));
+            }
+            self.argument(w, row.form[i], deep)?;
+            i += 1;
+        }
+        if !self.take(sign(41)) {
+            return Err(self.error(b"bad_syntax", row.doc));
+        }
+        self.op(Op::Call(f as usize));
+        Ok(())
+    }
+
+    fn argument(&mut self, w: &mut World, letter: u8, deep: usize) -> Result<(), Fail> {
+        let n = if letter == 35 {
+            self.tag(w)?
+        } else if letter == 107 {
+            let name = self.name(b"a key's name")?;
+            w.key(&name)
+        } else if letter == 115 {
+            let name = self.name(b"a signal's name")?;
+            let s = w.signal(&name);
+            self.emitted.push(s);
+            s
+        } else if letter == 102 {
+            self.prefab(w)?
+        } else {
+            return self.expr(w, deep + 1);
+        };
+        self.op(Op::Num(n as i64 * ONE));
+        Ok(())
+    }
+
+    pub fn prefab(&mut self, w: &World) -> Result<usize, Fail> {
+        let t = self.now();
+        let name = self.name(b"a prefab's name")?;
+        let at = w.find_prefab(&name);
+        if at < 0 {
+            let mut near = Nearest::new();
+            let mut i = 0;
+            while i < w.prefabs.len() {
+                near.offer(&name, &w.prefabs[i].name);
+                i += 1;
+            }
+            return Err(self.error_at(b"bad_name", t, &near.best));
+        }
+        Ok(at as usize)
+    }
+
+    // ---- statements ----
+
+    pub fn block(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        if deep > MAX_DEPTH {
+            return Err(self.error(b"bad_syntax", b"less nesting"));
+        }
+        self.want(123)?;
+        let outer = self.locals.len();
+        while !self.take(sign(125)) {
+            if self.at_end() {
+                return Err(self.error(b"bad_syntax", b"}"));
+            }
+            self.statement(w, deep)?;
+        }
+        self.locals.truncate(outer);
+        Ok(())
+    }
+
+    pub fn statement(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        if self.is(sign(123)) {
+            return self.block(w, deep + 1);
+        }
+        if self.take_word(b"if") {
+            return self.branch(w, deep);
+        }
+        if self.take_word(b"while") {
+            let top = self.code.ops.len();
+            self.expr(w, 0)?;
+            let out = self.hole(Op::JumpZero(0));
+            self.block(w, deep + 1)?;
+            self.op(Op::Jump(top));
+            self.land(out);
+            return Ok(());
+        }
+        if self.take_word(b"for") {
+            return self.each(w, deep);
+        }
+        self.simple(w)?;
+        if self.at_end() || self.is(sign(125)) {
+            return Ok(());
+        }
+        self.want(59)
+    }
+
+    fn branch(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        self.expr(w, 0)?;
+        let no = self.hole(Op::JumpZero(0));
+        self.block(w, deep + 1)?;
+        if !self.take_word(b"else") {
+            self.land(no);
+            return Ok(());
+        }
+        let end = self.hole(Op::Jump(0));
+        self.land(no);
+        if self.take_word(b"if") {
+            if deep > MAX_DEPTH {
+                return Err(self.error(b"bad_syntax", b"less nesting"));
+            }
+            self.branch(w, deep + 1)?;
+        } else {
+            self.block(w, deep + 1)?;
+        }
+        self.land(end);
+        Ok(())
+    }
+
+    fn each(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        let name = self.name(b"a new name")?;
+        if !self.take_word(b"in") {
+            return Err(self.error(b"bad_syntax", b"in"));
+        }
+        let tag = self.tag(w)?;
+        let outer = self.locals.len();
+        let slot = self.new_local(name)?;
+        self.op(Op::Num(0));
+        self.op(Op::SetLocal(slot));
+        let top = self.code.ops.len();
+        self.op(Op::Local(slot));
+        self.op(Op::NextTagged(tag));
+        self.op(Op::Dup);
+        self.op(Op::SetLocal(slot));
+        let out = self.hole(Op::JumpZero(0));
+        self.block(w, deep + 1)?;
+        self.op(Op::Jump(top));
+        self.land(out);
+        self.locals.truncate(outer);
+        Ok(())
+    }
+
+    fn simple(&mut self, w: &mut World) -> Result<(), Fail> {
+        if self.take_word(b"let") {
+            let name = self.name(b"a new name")?;
+            self.want(61)?;
+            self.expr(w, 0)?;
+            let slot = self.new_local(name)?;
+            self.op(Op::SetLocal(slot));
+            return Ok(());
+        }
+        if self.take_word(b"return") {
+            self.op(Op::Return);
+            return Ok(());
+        }
+        if self.take_word(b"log") {
+            return self.log(w);
+        }
+        if self.take_word(b"end") {
+            self.want(40)?;
+            let t = self.now();
+            if t.kind != T_TEXT {
+                return Err(self.error(b"bad_syntax", b"\"text\""));
+            }
+            self.i += 1;
+            let at = self.text_index(t);
+            self.op(Op::End(at));
+            return self.want(41);
+        }
+        let t = self.now();
+        if t.kind == T_NAME && self.tokens[self.i + 1].kind == T_SIGN && self.tokens[self.i + 1].n == 40 {
+            self.i += 1;
+            self.call(w, t, 0)?;
+            if !self.is(sign(46)) {
+                self.op(Op::Pop);
+                return Ok(());
+            }
+            return self.assign_member(w);
+        }
+        self.assign(w)
+    }
+
+    fn log(&mut self, w: &mut World) -> Result<(), Fail> {
+        self.want(40)?;
+        loop {
+            let t = self.now();
+            if t.kind == T_TEXT {
+                self.i += 1;
+                let at = self.text_index(t);
+                self.op(Op::LogText(at));
+            } else {
+                self.expr(w, 0)?;
+                self.op(Op::LogValue);
+            }
+            if !self.take(sign(44)) {
+                break;
+            }
+        }
+        self.op(Op::LogEnd);
+        self.want(41)
+    }
+
+    fn assign(&mut self, w: &mut World) -> Result<(), Fail> {
+        let t = self.now();
+        if t.kind == T_GLOBAL {
+            let i = self.global(w)?;
+            return self.store(w, Place::Global(i));
+        }
+        if t.kind == T_AT {
+            self.i += 1;
+            self.entity_name(t)?;
+            return self.assign_member(w);
+        }
+        if t.kind != T_NAME {
+            return Err(self.error(b"bad_syntax", b"a statement"));
+        }
+        let name = self.word(t);
+        self.i += 1;
+        if eq(&name, b"world") {
+            self.want(46)?;
+            let place = self.setting()?;
+            return self.store(w, place);
+        }
+        let local = self.find_local(&name);
+        if local >= 0 && !self.is(sign(46)) {
+            return self.store(w, Place::Local(local as usize));
+        }
+        self.plain(w, t, &name)?;
+        self.assign_member(w)
+    }
+
+    // The entity is on the stack. Walks `.a.b` and assigns to the last part.
+    fn assign_member(&mut self, w: &mut World) -> Result<(), Fail> {
+        self.want(46)?;
+        loop {
+            let t = self.now();
+            let place = self.member(w)?;
+            if !self.is(sign(46)) {
+                if let Place::Prop(i) = place {
+                    if PROP[i].fixed {
+                        return Err(self.error_at(b"read_only", t, PROP[i].doc));
+                    }
+                }
+                return self.store(w, place);
+            }
+            self.i += 1;
+            match place {
+                Place::Prop(i) => self.op(Op::Prop(i)),
+                Place::Var(i) => self.op(Op::Var(i)),
+                _ => return Err(self.error(b"bad_syntax", b".x, .y or .z")),
+            }
+        }
+    }
+
+    fn load(&mut self, place: Place) {
+        match place {
+            Place::Local(i) => self.op(Op::Local(i)),
+            Place::Global(i) => self.op(Op::Global(i)),
+            Place::Setting(i) => self.op(Op::Setting(i)),
+            Place::Prop(i) => {
+                self.op(Op::Dup);
+                self.op(Op::Prop(i));
+            }
+            Place::Var(i) => {
+                self.op(Op::Dup);
+                self.op(Op::Var(i));
+            }
+            _ => {}
+        }
+    }
+
+    fn save(&mut self, place: Place) {
+        match place {
+            Place::Local(i) => self.op(Op::SetLocal(i)),
+            Place::Global(i) => self.op(Op::SetGlobal(i)),
+            Place::Setting(i) => self.op(Op::SetSetting(i)),
+            Place::Prop(i) => self.op(Op::SetProp(i)),
+            Place::Var(i) => self.op(Op::SetVar(i)),
+            _ => {}
+        }
+    }
+
+    fn store(&mut self, w: &mut World, place: Place) -> Result<(), Fail> {
+        let t = self.now();
+        let change = if t.kind != T_SIGN {
+            0
+        } else if t.n == two(43, 61) {
+            43
+        } else if t.n == two(45, 61) {
+            45
+        } else if t.n == two(42, 61) {
+            42
+        } else if t.n == two(47, 61) {
+            47
+        } else if t.n == sign(61) {
+            61
+        } else {
+            0
+        };
+        if change == 0 {
+            return Err(self.error(b"bad_syntax", b"= += -= *= or /="));
+        }
+        match place {
+            Place::Props(base) => return self.store_three(w, base, true, change),
+            Place::Settings(base) => return self.store_three(w, base, false, change),
+            _ => {}
+        }
+        self.i += 1;
+        if change != 61 {
+            self.load(place);
+        }
+        self.expr(w, 0)?;
+        self.change(change);
+        self.save(place);
+        Ok(())
+    }
+
+    fn change(&mut self, change: i64) {
+        if change == 43 {
+            self.op(Op::Add);
+        } else if change == 45 {
+            self.op(Op::Sub);
+        } else if change == 42 {
+            self.op(Op::Mul);
+        } else if change == 47 {
+            self.op(Op::Div);
+        }
+    }
+
+    // `e.pos = x, y, z`. Each value is stored before the next is computed.
+    fn store_three(&mut self, w: &mut World, base: usize, entity: bool, change: i64) -> Result<(), Fail> {
+        self.i += 1;
+        let mut k = 0;
+        while k < 3 {
+            if k > 0 && !self.take(sign(44)) {
+                return Err(self.error(b"bad_syntax", b"three values: x, y, z"));
+            }
+            if entity && k < 2 {
+                self.op(Op::Dup);
+            }
+            let place = if entity { Place::Prop(base + k) } else { Place::Setting(base + k) };
+            if change != 61 {
+                self.load(place);
+            }
+            self.expr(w, 0)?;
+            self.change(change);
+            self.save(place);
+            k += 1;
+        }
+        Ok(())
+    }
+}
+
+// Value of a constant's name, or -1.
+fn constant(w: &World, name: &[u8]) -> i64 {
+    if eq(name, b"true") {
+        return 1;
+    }
+    if eq(name, b"false") {
+        return 0;
+    }
+    let mut i = 0;
+    while i < 4 {
+        if eq(BODIES[i], name) || eq(SHAPES[i], name) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    w.find_mesh(name)
+}
+
+// `NAME on EVENT ... [when EXPR] { ... }`, after the word `rule`. `source` is kept for `rules` and `dump`.
+pub fn rule(w: &mut World, text: &[u8], start: usize) -> Result<Rule, Fail> {
+    let mut p = Parser::new(text)?;
+    p.i = start;
+    let name = p.name(b"the rule's name")?;
+    if !p.take_word(b"on") {
+        return Err(p.error(b"bad_syntax", b"on"));
+    }
+    let t = p.now();
+    let word = p.name(b"an event")?;
+    let kind = find_row(&EVENT, &word);
+    if kind < 0 || kind > E_SIGNAL as i64 {
+        return Err(p.error_at(b"bad_name", t, &near_row(&EVENT, &word)));
+    }
+    let args = EVENT[kind as usize].args;
+    let mut n = 0;
+    if args == 2 {
+        let what = p.name(EVENT[kind as usize].form)?;
+        n = if kind == E_SIGNAL as i64 { w.signal(&what) } else { w.key(&what) };
+    }
+    let mut a = -1;
+    let mut b = -1;
+    if p.now().kind == T_TAG {
+        a = p.tag(w)? as i64;
+    }
+    if args == 1 && p.now().kind == T_TAG {
+        b = p.tag(w)? as i64;
+    }
+    if p.take_word(b"when") {
+        p.expr(w, 0)?;
+        let skip = p.hole(Op::JumpZero(0));
+        p.block(w, 0)?;
+        p.land(skip);
+    } else {
+        p.block(w, 0)?;
+    }
+    p.finish()?;
+    let source = copy(text);
+    Ok(Rule { name, source, kind: kind as u8, n, a, b, code: p.code, emits: p.emitted })
+}

@@ -1,0 +1,1102 @@
+// Commands. `Engine::run` takes one whole command and returns its reply. See schema::COMMAND for the forms.
+
+use alloc::vec::Vec;
+
+use crate::compile::{self, Code, Op, Parser, Rule};
+use crate::dump;
+use crate::fixed::{self, ONE};
+use crate::lexer::*;
+use crate::physics;
+use crate::png;
+use crate::render;
+use crate::report;
+use crate::schema::*;
+use crate::text::{copy, eq, fail, is_name, parse_hex, part, Fail, Nearest, Out};
+use crate::tick::{press, release, settle, tick};
+use crate::vm::{is_comparison, run, Ctx};
+use crate::world::*;
+
+struct Save {
+    name: Vec<u8>,
+    world: World,
+    rules: Vec<Rule>,
+}
+
+pub struct Engine {
+    pub world: World,
+    pub rules: Vec<Rule>,
+    saves: Vec<Save>,
+    seen: Vec<Entity>, // what the last `diff` saw
+}
+
+// `file` asks the host to write a file. The core itself does no IO.
+pub struct Reply {
+    pub ok: bool,
+    pub text: Vec<u8>,
+    pub path: Vec<u8>, // empty = no file
+    pub file: Vec<u8>,
+}
+
+struct Done {
+    out: Out,        // data lines
+    tail: Out,       // what follows `ok`
+    path: Vec<u8>,
+    file: Vec<u8>,
+}
+
+const NOBODY: Ctx = Ctx { own: 0, other: 0 };
+const MOST_LINES: i64 = 40;
+
+impl Engine {
+    pub fn new() -> Engine {
+        Engine { world: World::new(), rules: Vec::new(), saves: Vec::new(), seen: Vec::new() }
+    }
+
+    pub fn run(&mut self, text: &[u8]) -> Reply {
+        let mut d = Done { out: Out::new(), tail: Out::new(), path: Vec::new(), file: Vec::new() };
+        // A failed command changes nothing. Most commands check before they write; the rest work on a world that can be put back.
+        let backup = if acts(text) { Some(self.world.clone()) } else { None };
+        let result = self.command(text, &mut d);
+        let mut out = d.out;
+        match result {
+            Ok(()) => {
+                out.s(b"ok");
+                out.s(&d.tail.b);
+                out.nl();
+                Reply { ok: true, text: out.b, path: d.path, file: d.file }
+            }
+            Err(f) => {
+                if let Some(world) = backup {
+                    self.world = world;
+                }
+                out.s(b"err ");
+                out.s(&f.code);
+                out.key(b"col");
+                out.int(f.at as i64 + 1);
+                out.key(b"got");
+                out.quoted(&f.got);
+                out.key(b"hint");
+                out.quoted(&f.hint);
+                out.nl();
+                Reply { ok: false, text: out.b, path: Vec::new(), file: Vec::new() }
+            }
+        }
+    }
+
+    fn command(&mut self, text: &[u8], d: &mut Done) -> Result<(), Fail> {
+        // File names are not tokens, so these two split by hand.
+        let (word, rest) = first_word(text, 0);
+        if eq(&word, b"shot") || eq(&word, b"dump") {
+            let (path, after) = first_word(text, rest);
+            d.path = path;
+            if eq(&word, b"dump") {
+                return self.dump(d);
+            }
+            return self.shot(text, after, d);
+        }
+        let mut p = Parser::new(text)?;
+        if p.at_end() {
+            return Ok(());
+        }
+        let t = p.now();
+        let name = p.name(b"a command")?;
+        let c = find_row(&COMMAND, &name);
+        if c < 0 {
+            if eq(&name, b"raw") {
+                return self.raw(&mut p);
+            }
+            let mut hint = near_row(&COMMAND, &name);
+            if hint.len() == 0 {
+                hint = copy(b"help");
+            }
+            return Err(p.error_at(b"bad_command", t, &hint));
+        }
+        if self.define(&name, &mut p, d)? || self.play(&name, &mut p, d)? || self.inspect(&name, &mut p, d)? {
+            return Ok(());
+        }
+        self.keep(&name, &mut p)
+    }
+
+    // ---- building ----
+
+    fn define(&mut self, name: &[u8], p: &mut Parser, d: &mut Done) -> Result<bool, Fail> {
+        if eq(name, b"world") {
+            self.settings(p, d)?;
+        } else if eq(name, b"seed") {
+            let n = number(&mut self.world, p)?;
+            self.world.rng = (n >> 16) as u64;
+        } else if eq(name, b"tags") {
+            while !p.at_end() {
+                let tag = p.name(b"a tag's name")?;
+                self.world.declare_tag(&tag)?;
+            }
+        } else if eq(name, b"var") {
+            self.vars(p)?;
+        } else if eq(name, b"global") {
+            self.globals(p)?;
+        } else if eq(name, b"mesh") {
+            self.mesh(p)?;
+        } else if eq(name, b"prefab") {
+            self.prefab(p)?;
+        } else if eq(name, b"spawn") {
+            let id = self.spawn(p, false)?;
+            settle(&mut self.world, &self.rules);
+            d.tail.key(b"id");
+            d.tail.int(id);
+        } else if eq(name, b"rule") {
+            let start = p.i;
+            let r = compile::rule(&mut self.world, p.text, start)?;
+            self.add_rule(r);
+        } else if eq(name, b"unrule") {
+            let t = p.now();
+            let which = p.name(b"a rule's name")?;
+            let i = self.find_rule(&which);
+            if i < 0 {
+                return Err(self.no_rule(p, t));
+            }
+            self.rules.remove(i as usize);
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn settings(&mut self, p: &mut Parser, d: &mut Done) -> Result<(), Fail> {
+        if p.at_end() {
+            let mut far = self.world.settings.clone();
+            let mut i = 0;
+            while i < far.len() {
+                far[i] = i64::MIN;
+                i += 1;
+            }
+            d.out.s(b"world");
+            report::changes(&self.world, &mut d.out, &SETTING, &self.world.settings, &far, true);
+            d.out.nl();
+            return Ok(());
+        }
+        let mut new = self.world.settings.clone();
+        while !p.at_end() {
+            let t = p.now();
+            let (_, i, vector) = p.slot(&self.world, true)?;
+            let values = assigned(&mut self.world, p, vector)?;
+            let mut k = 0;
+            while k < values.len() {
+                located(check_value(&SETTING[i + k], values[k], 0), t)?;
+                new[i + k] = values[k];
+                k += 1;
+            }
+        }
+        self.world.settings = new;
+        Ok(())
+    }
+
+    fn vars(&mut self, p: &mut Parser) -> Result<(), Fail> {
+        while !p.at_end() {
+            let t = p.now();
+            let name = p.name(b"NAME=DEFAULT")?;
+            if find(&PROP, &name) >= 0 || find_vector(&PROP, &name) >= 0 || eq(&name, b"from") {
+                return Err(p.error_at(b"name_taken", t, b"it is a built-in property"));
+            }
+            let value = assigned(&mut self.world, p, false)?[0];
+            let at = find_named(&self.world.vars, &name);
+            if at >= 0 {
+                self.world.vars[at as usize].value = value;
+                continue;
+            }
+            self.world.vars.push(Named { name, value });
+            let mut i = 0;
+            while i < self.world.ents.len() {
+                self.world.ents[i].v.push(value);
+                i += 1;
+            }
+            i = 0;
+            while i < self.world.prefabs.len() {
+                self.world.prefabs[i].v.push(value);
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn globals(&mut self, p: &mut Parser) -> Result<(), Fail> {
+        while !p.at_end() {
+            let name = p.name(b"NAME=VALUE")?;
+            let value = assigned(&mut self.world, p, false)?[0];
+            let at = find_named(&self.world.globals, &name);
+            if at >= 0 {
+                self.world.globals[at as usize].value = value;
+            } else {
+                self.world.globals.push(Named { name, value });
+            }
+        }
+        Ok(())
+    }
+
+    fn mesh(&mut self, p: &mut Parser) -> Result<(), Fail> {
+        let name = p.name(b"the mesh's name")?;
+        let mut m = Mesh { name, v: Vec::new(), f: Vec::new() };
+        if !p.take_word(b"v") {
+            return Err(p.error(b"bad_syntax", b"v X Y Z ..."));
+        }
+        while !p.is_word(b"f") {
+            m.v.push([literal(p)?, literal(p)?, literal(p)?]);
+        }
+        p.i += 1;
+        while !p.at_end() {
+            let t = p.now();
+            let face = [literal(p)? >> 16, literal(p)? >> 16, literal(p)? >> 16];
+            let n = m.v.len() as i64;
+            let mut k = 0;
+            while k < 3 {
+                if face[k] < 0 || face[k] >= n {
+                    return Err(p.error_at(b"bad_value", t, b"indices of vertices, from 0"));
+                }
+                k += 1;
+            }
+            m.f.push([face[0] as usize, face[1] as usize, face[2] as usize]);
+        }
+        let mut i = 0;
+        while i < m.v.len() {
+            let v = m.v[i];
+            if fixed::max(fixed::max(fixed::abs(v[0]), fixed::abs(v[1])), fixed::abs(v[2])) > ONE / 2 {
+                return Err(fail(b"bad_value", 0, b"vertex", b"-0.5..0.5; size scales it"));
+            }
+            i += 1;
+        }
+        let at = self.world.find_mesh(&m.name);
+        if at >= 0 {
+            self.world.meshes[at as usize] = m;
+        } else {
+            self.world.meshes.push(m);
+        }
+        Ok(())
+    }
+
+    fn prefab(&mut self, p: &mut Parser) -> Result<(), Fail> {
+        let name = p.name(b"the prefab's name")?;
+        let mut f = self.world.blank();
+        if p.take_word(b"from") {
+            let i = p.prefab(&self.world)?;
+            f = self.world.prefabs[i].clone();
+        }
+        self.properties(p, &mut f, false)?;
+        f.name = name;
+        let at = self.world.find_prefab(&f.name);
+        if at >= 0 {
+            self.world.prefabs[at as usize] = f;
+        } else {
+            self.world.prefabs.push(f);
+        }
+        Ok(())
+    }
+
+    fn spawn(&mut self, p: &mut Parser, raw: bool) -> Result<i64, Fail> {
+        let t = p.now();
+        let mut name = Vec::new();
+        let next = p.tokens[if t.kind == T_END { p.i } else { p.i + 1 }];
+        let assigns = next.kind == T_SIGN && (next.n == 61 || next.n == 46);
+        if t.kind == T_NAME && !assigns && !p.is_word(b"from") {
+            name = p.name(b"")?;
+            if self.world.named(&name) != 0 {
+                return Err(p.error_at(b"name_taken", t, b"destroy it first, or leave the name out"));
+            }
+            if name[0] >= 48 && name[0] <= 57 {
+                return Err(p.error_at(b"bad_syntax", t, b"a name that starts with a letter"));
+            }
+        }
+        if self.world.ents.len() >= MAX_ENTITIES {
+            return Err(fail(b"budget", 0, b"spawn", b"at most 4096 entities"));
+        }
+        let mut f = self.world.blank();
+        let mut from = -1;
+        if p.take_word(b"from") {
+            let i = p.prefab(&self.world)?;
+            from = i as i64;
+            f = if raw { self.world.blank() } else { self.world.prefabs[i].clone() };
+        }
+        self.properties(p, &mut f, raw)?;
+        if !raw {
+            return Ok(self.world.add(&name, from, f));
+        }
+        let id = f.p[ID] >> 16;
+        if id <= 0 || (self.world.ents.len() > 0 && self.world.ents[self.world.ents.len() - 1].id >= id) {
+            return Err(fail(b"bad_value", 0, b"id", b"above 0 and rising"));
+        }
+        self.world.ents.push(Entity { id, name, prefab: from, tags: f.tags, p: f.p, v: f.v, dead: false });
+        Ok(id)
+    }
+
+    // `[#tag...] [PROP=EXPR...]` in any order.
+    fn properties(&mut self, p: &mut Parser, f: &mut Prefab, raw: bool) -> Result<(), Fail> {
+        while !p.at_end() {
+            let t = p.now();
+            if t.kind == T_TAG {
+                p.i += 1;
+                let tag = self.world.declare_tag(&p.word(t))?;
+                f.tags = f.tags | (1u64 << tag);
+                continue;
+            }
+            if raw && p.take_word(b"bits") {
+                p.want(61)?;
+                let bits = p.next();
+                f.tags = parse_hex(&part(p.text, bits.a + 2, bits.b));
+                continue;
+            }
+            let (table, i, vector) = p.slot(&self.world, false)?;
+            if table == 0 && PROP[i].fixed && !raw {
+                return Err(p.error_at(b"read_only", t, PROP[i].doc));
+            }
+            let first = p.tokens[if p.at_end() { p.i } else { p.i + 1 }];
+            let values = assigned(&mut self.world, p, vector)?;
+            let mut k = 0;
+            while k < values.len() {
+                if table == 1 {
+                    f.v[i] = values[k];
+                } else {
+                    if !raw {
+                        located(check_value(&PROP[i + k], values[k], self.world.meshes.len()), t)?;
+                    }
+                    let gone = values[k] != 0 && !self.world.is_live(values[k] >> 16);
+                    if !raw && PROP[i].kind == REF && (gone || (values[k] == 0 && first.kind == T_AT)) {
+                        return Err(p.error_at(b"no_entity", first, b"spawn it first"));
+                    }
+                    f.p[i + k] = values[k];
+                }
+                k += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn find_rule(&self, name: &[u8]) -> i64 {
+        let mut i = 0;
+        while i < self.rules.len() {
+            if eq(&self.rules[i].name, name) {
+                return i as i64;
+            }
+            i += 1;
+        }
+        -1
+    }
+
+    fn add_rule(&mut self, r: Rule) {
+        let at = self.find_rule(&r.name);
+        if at >= 0 {
+            self.rules[at as usize] = r;
+        } else {
+            self.rules.push(r);
+        }
+    }
+
+    fn no_rule(&self, p: &Parser, t: Token) -> Fail {
+        let name = p.word(t);
+        let mut near = Nearest::new();
+        let mut i = 0;
+        while i < self.rules.len() {
+            near.offer(&name, &self.rules[i].name);
+            i += 1;
+        }
+        p.error_at(b"bad_name", t, &near.best)
+    }
+
+    // ---- running ----
+
+    fn play(&mut self, name: &[u8], p: &mut Parser, d: &mut Done) -> Result<bool, Fail> {
+        if eq(name, b"do") {
+            while !p.at_end() {
+                p.statement(&mut self.world, 0)?;
+            }
+            let from = self.world.event_count;
+            run(&mut self.world, &p.code, NOBODY)?;
+            settle(&mut self.world, &self.rules);
+            report::events(&self.world, &mut d.out, from, MOST_LINES, true);
+        } else if eq(name, b"eval") {
+            loop {
+                let v = number(&mut self.world, p)?;
+                d.tail.c(32);
+                d.tail.num(v);
+                if !p.take(44) {
+                    break;
+                }
+            }
+            p.finish()?;
+            settle(&mut self.world, &self.rules);
+        } else if eq(name, b"expect") {
+            self.expect(p)?;
+        } else if eq(name, b"press") {
+            let key = p.name(b"a key's name")?;
+            let k = self.world.key(&key);
+            let ticks = if p.at_end() { 0 } else { number(&mut self.world, p)? >> 16 };
+            let until = if ticks > 0 { self.world.tick + ticks + 1 } else { 0 };
+            press(&mut self.world, k, until);
+            settle(&mut self.world, &self.rules);
+        } else if eq(name, b"release") {
+            let key = p.name(b"a key's name")?;
+            let k = self.world.key(&key);
+            release(&mut self.world, k);
+            settle(&mut self.world, &self.rules);
+        } else if eq(name, b"step") {
+            self.step(p, d)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn expect(&mut self, p: &mut Parser) -> Result<(), Fail> {
+        let start = p.now().a;
+        let mut code = p.single(&mut self.world)?;
+        p.finish()?;
+        let mut got = Out::new();
+        let v;
+        if is_comparison(&code) {
+            let n = code.ops.len() - 1;
+            let last = code.ops[n];
+            code.ops.truncate(n);
+            let sides = run(&mut self.world, &code, NOBODY)?;
+            let mut check = Vec::new();
+            check.push(Op::Num(sides[0]));
+            check.push(Op::Num(sides[1]));
+            check.push(last);
+            v = run(&mut self.world, &Code { ops: check, texts: Vec::new() }, NOBODY)?[0];
+            got.s(b"left=");
+            got.num(sides[0]);
+            got.s(b" right=");
+            got.num(sides[1]);
+        } else {
+            v = run(&mut self.world, &code, NOBODY)?[0];
+            got.num(v);
+        }
+        settle(&mut self.world, &self.rules);
+        if v != 0 {
+            return Ok(());
+        }
+        Err(fail(b"expect_failed", start, &got.b, &part(p.text, start, p.text.len())))
+    }
+
+    fn step(&mut self, p: &mut Parser, d: &mut Done) -> Result<(), Fail> {
+        if self.world.over {
+            return Err(fail(b"ended", 0, b"step", b"load a save, reset, or raw over 0"));
+        }
+        let mut n = 1;
+        if !p.at_end() && !p.is_word(b"until") {
+            n = fixed::clamp(number(&mut self.world, p)? >> 16, 0, 1000000);
+        }
+        let until = if p.take_word(b"until") {
+            if n == 1 {
+                n = 3600;
+            }
+            Some(p.single(&mut self.world)?)
+        } else {
+            None
+        };
+        p.finish()?;
+        let from = self.world.event_count;
+        let mut ran = 0;
+        let mut met = false;
+        while ran < n && !met && !self.world.over {
+            tick(&mut self.world, &self.rules);
+            ran += 1;
+            if let Some(code) = &until {
+                met = run(&mut self.world, code, NOBODY)?[0] != 0;
+            }
+        }
+        let more = report::events(&self.world, &mut d.out, from, MOST_LINES, true);
+        d.tail.key(b"tick");
+        d.tail.int(self.world.tick);
+        d.tail.key(b"ran");
+        d.tail.int(ran);
+        if let Some(_) = &until {
+            d.tail.key(b"met");
+            d.tail.int(met as i64);
+        }
+        if more > 0 {
+            d.tail.key(b"unprinted");
+            d.tail.int(more);
+        }
+        if self.world.over {
+            d.tail.s(b" ended=1");
+        }
+        self.hash(&mut d.tail);
+        Ok(())
+    }
+
+    fn hash(&self, out: &mut Out) {
+        out.key(b"ents");
+        out.int(self.world.ents.len() as i64);
+        out.key(b"hash");
+        out.hex(self.world.hash(), 16);
+    }
+
+    // ---- looking ----
+
+    fn inspect(&mut self, name: &[u8], p: &mut Parser, d: &mut Done) -> Result<bool, Fail> {
+        let w = &mut self.world;
+        if eq(name, b"help") {
+            help(p, &mut d.out)?;
+        } else if eq(name, b"state") {
+            self.state(p, d)?;
+        } else if eq(name, b"get") {
+            let i = target(w, p)?;
+            report::every(w, &mut d.out, i);
+        } else if eq(name, b"diff") {
+            let n = report::diff(w, &mut d.out, &self.seen);
+            self.seen = w.ents.clone();
+            d.tail.key(b"changed");
+            d.tail.int(n);
+        } else if eq(name, b"events") {
+            let n = if p.at_end() { MOST_LINES } else { number(w, p)? >> 16 };
+            report::events(w, &mut d.out, w.event_count - n, n, false);
+            d.tail.key(b"total");
+            d.tail.int(w.event_count);
+        } else if eq(name, b"rules") {
+            self.print_rules(p, d)?;
+        } else if eq(name, b"look") {
+            let (width, height) = size(p, 80, 24)?;
+            let n = report::look(w, &mut d.out, width, height);
+            d.tail.key(b"seen");
+            d.tail.int(n);
+        } else if eq(name, b"map") {
+            self.map(p, d)?;
+        } else if eq(name, b"ray") {
+            self.ray(p, d)?;
+        } else if eq(name, b"check") {
+            self.check(d);
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn state(&mut self, p: &mut Parser, d: &mut Done) -> Result<(), Fail> {
+        let w = &mut self.world;
+        if p.now().kind == T_AT {
+            let i = target(w, p)?;
+            report::entity(w, &mut d.out, i);
+            return Ok(());
+        }
+        let tag = if p.now().kind == T_TAG { p.tag(w)? as i64 } else { -1 };
+        p.finish()?;
+        let mut i = 0;
+        while i < w.ents.len() {
+            if w.has_tag(w.ents[i].id, tag) {
+                report::entity(w, &mut d.out, i);
+            }
+            i += 1;
+        }
+        if tag < 0 && w.globals.len() > 0 {
+            d.out.s(b"globals");
+            i = 0;
+            while i < w.globals.len() {
+                d.out.key(&w.globals[i].name);
+                d.out.num(w.globals[i].value);
+                i += 1;
+            }
+            d.out.nl();
+        }
+        d.tail.key(b"tick");
+        d.tail.int(w.tick);
+        self.hash(&mut d.tail);
+        Ok(())
+    }
+
+    fn print_rules(&mut self, p: &mut Parser, d: &mut Done) -> Result<(), Fail> {
+        let t = p.now();
+        let one = if p.at_end() { -1 } else { self.find_rule(&p.word(t)) };
+        if !p.at_end() && one < 0 {
+            return Err(self.no_rule(p, t));
+        }
+        let mut i = 0;
+        while i < self.rules.len() {
+            if one < 0 || one == i as i64 {
+                d.out.s(&self.rules[i].source);
+                d.out.nl();
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn map(&mut self, p: &mut Parser, d: &mut Done) -> Result<(), Fail> {
+        let flat = p.take_word(b"xz");
+        if !flat && !p.take_word(b"xy") {
+            return Err(p.error(b"bad_syntax", b"xz or xy"));
+        }
+        let u = literal(p)?;
+        let v = literal(p)?;
+        let width = fixed::clamp(literal(p)? >> 16, 1, 400);
+        let height = fixed::clamp(literal(p)? >> 16, 1, 400);
+        let cell = literal(p)?;
+        p.finish()?;
+        let n = report::map(&self.world, &mut d.out, flat, [u, v], width, height, cell);
+        d.tail.key(b"seen");
+        d.tail.int(n);
+        Ok(())
+    }
+
+    fn ray(&mut self, p: &mut Parser, d: &mut Done) -> Result<(), Fail> {
+        let o = [literal(p)?, literal(p)?, literal(p)?];
+        let way = fixed::normal([literal(p)?, literal(p)?, literal(p)?]);
+        p.finish()?;
+        let none = usize::MAX;
+        match physics::cast(&self.world, o, way, 40000 * ONE, false, [none, none]) {
+            None => d.tail.s(b" hit=0"),
+            Some((i, t, n)) => {
+                d.tail.key(b"hit");
+                self.world.label(&mut d.tail, self.world.ents[i].id);
+                d.tail.key(b"dist");
+                d.tail.num(t);
+                triple(&mut d.tail, b"at", fixed::along(o, way, t));
+                triple(&mut d.tail, b"normal", n);
+            }
+        }
+        Ok(())
+    }
+
+    fn shot(&mut self, text: &[u8], from: usize, d: &mut Done) -> Result<(), Fail> {
+        if d.path.len() == 0 {
+            return Err(fail(b"bad_syntax", 4, b"", b"shot FILE.png [W H]"));
+        }
+        let sizes = part(text, from, text.len());
+        let mut p = Parser::new(&sizes)?;
+        let (width, height) = size(&mut p, 320, 180)?;
+        let rgb = render::picture(&self.world, width, height);
+        d.file = png::encode(&rgb, width as usize, height as usize);
+        d.tail.key(b"file");
+        d.tail.s(&d.path);
+        Ok(())
+    }
+
+    fn dump(&mut self, d: &mut Done) -> Result<(), Fail> {
+        let mut out = Out::new();
+        dump::dump(&self.world, &self.rules, &mut out);
+        if d.path.len() == 0 {
+            d.out = out;
+        } else {
+            d.file = out.b;
+            d.tail.key(b"file");
+            d.tail.s(&d.path);
+        }
+        self.hash(&mut d.tail);
+        Ok(())
+    }
+
+    // Warnings: things that are legal but do nothing.
+    fn check(&mut self, d: &mut Done) {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.rules.len() {
+            let r = &self.rules[i];
+            let mut j = 0;
+            while j < r.emits.len() {
+                if !self.handles(r.emits[j]) {
+                    n += warn(&mut d.out, r, b"emits a signal that no rule handles:", &self.world.signals[r.emits[j]]);
+                }
+                j += 1;
+            }
+            if r.kind == E_SIGNAL && !self.emits(r.n) {
+                n += warn(&mut d.out, r, b"waits for a signal that no rule emits:", &self.world.signals[r.n]);
+            }
+            if r.a >= 0 && !self.held(r.a) {
+                n += warn(&mut d.out, r, b"selects a tag that nothing has:", &self.world.tags[r.a as usize]);
+            }
+            if r.b >= 0 && !self.held(r.b) {
+                n += warn(&mut d.out, r, b"selects a tag that nothing has:", &self.world.tags[r.b as usize]);
+            }
+            n += self.check_code(r, &mut d.out);
+            i += 1;
+        }
+        d.tail.key(b"warnings");
+        d.tail.int(n);
+    }
+
+    fn check_code(&self, r: &Rule, out: &mut Out) -> i64 {
+        let mut n = 0;
+        let mut own = false;
+        let mut i = 0;
+        while i < r.code.ops.len() {
+            match r.code.ops[i] {
+                Op::Name(t) => {
+                    if self.world.named(&r.code.texts[t]) == 0 {
+                        n += warn(out, r, b"names an entity that is not alive now:", &r.code.texts[t]);
+                    }
+                }
+                Op::Own => own = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        let selects = r.a >= 0 || (r.kind >= E_SPAWN && r.kind <= E_LEAVE);
+        if own && !selects && r.kind != E_SIGNAL {
+            n += warn(out, r, b"reads self, which is 0:", b"add a #tag after the event");
+        }
+        n
+    }
+
+    fn handles(&self, signal: usize) -> bool {
+        let mut i = 0;
+        while i < self.rules.len() {
+            if self.rules[i].kind == E_SIGNAL && self.rules[i].n == signal {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn emits(&self, signal: usize) -> bool {
+        let mut i = 0;
+        while i < self.rules.len() {
+            let mut j = 0;
+            while j < self.rules[i].emits.len() {
+                if self.rules[i].emits[j] == signal {
+                    return true;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn held(&self, tag: i64) -> bool {
+        let mut i = 0;
+        while i < self.world.prefabs.len() {
+            if (self.world.prefabs[i].tags >> tag) & 1 == 1 {
+                return true;
+            }
+            i += 1;
+        }
+        self.world.next_tagged(tag as usize, 0) != 0
+    }
+
+    // ---- saves ----
+
+    fn keep(&mut self, name: &[u8], p: &mut Parser) -> Result<(), Fail> {
+        if eq(name, b"reset") {
+            self.world = World::new();
+            self.rules = Vec::new();
+            self.seen = Vec::new();
+            return Ok(());
+        }
+        let t = p.now();
+        let slot = p.name(b"a save's name")?;
+        let mut i = 0;
+        while i < self.saves.len() && !eq(&self.saves[i].name, &slot) {
+            i += 1;
+        }
+        let found = i < self.saves.len();
+        if eq(name, b"save") {
+            let s = Save { name: slot, world: self.world.clone(), rules: self.rules.clone() };
+            if found {
+                self.saves[i] = s;
+            } else {
+                self.saves.push(s);
+            }
+            return Ok(());
+        }
+        if !found {
+            return Err(p.error_at(b"bad_name", t, b"save it first"));
+        }
+        self.world = self.saves[i].world.clone();
+        self.rules = self.saves[i].rules.clone();
+        Ok(())
+    }
+
+    // What `dump` writes to restore state that no other command can set.
+    fn raw(&mut self, p: &mut Parser) -> Result<(), Fail> {
+        if p.take_word(b"spawn") {
+            self.spawn(p, true)?;
+            return Ok(());
+        }
+        let what = p.name(b"spawn, contact, due, key, rng, next, started, over or tick")?;
+        let w = &mut self.world;
+        if eq(&what, b"contact") {
+            w.contacts.push([literal(p)? >> 16, literal(p)? >> 16]);
+        } else if eq(&what, b"due") {
+            let tick = literal(p)? >> 16;
+            let name = p.name(b"a signal")?;
+            let signal = w.signal(&name);
+            w.due.push(Due { tick, signal, target: literal(p)? >> 16 });
+        } else if eq(&what, b"key") {
+            let name = p.name(b"a key")?;
+            let k = w.key(&name);
+            w.keys[k].down = literal(p)? != 0;
+            w.keys[k].until = literal(p)? >> 16;
+        } else if eq(&what, b"rng") {
+            let t = p.next();
+            w.rng = parse_hex(&part(p.text, t.a + 2, t.b));
+        } else {
+            let n = literal(p)? >> 16;
+            if eq(&what, b"next") {
+                w.next_id = n;
+            } else if eq(&what, b"started") {
+                w.started = n != 0;
+            } else if eq(&what, b"over") {
+                w.over = n != 0;
+            } else if eq(&what, b"tick") {
+                w.tick = n;
+            } else {
+                return Err(fail(b"bad_name", 0, &what, b"spawn, contact, due, key, rng, next, started, over or tick"));
+            }
+        }
+        p.finish()
+    }
+}
+
+// Whether a command can write before it is sure to succeed: `do`, `step`, `raw`, lists of definitions, and functions with effects.
+fn acts(text: &[u8]) -> bool {
+    let (word, _) = first_word(text, 0);
+    if eq(&word, b"do") || eq(&word, b"step") || eq(&word, b"raw") || eq(&word, b"var") || eq(&word, b"global") {
+        return true;
+    }
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == 40 {
+            let mut a = i;
+            while a > 0 && (is_name(text[a - 1]) || text[a - 1] == 32) {
+                a -= 1;
+            }
+            let (name, _) = first_word(&part(text, a, i), 0);
+            let f = find_row(&FUNC, &name);
+            if f == F_RAND as i64 || f >= F_SPAWN as i64 {
+                return !eq(&word, b"rule");
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn warn(out: &mut Out, r: &Rule, what: &[u8], name: &[u8]) -> i64 {
+    out.s(b"warn rule=");
+    out.s(&r.name);
+    out.c(32);
+    out.s(what);
+    out.c(32);
+    out.s(name);
+    out.nl();
+    1
+}
+
+fn triple(out: &mut Out, name: &[u8], v: [i64; 3]) {
+    out.key(name);
+    out.num(v[0]);
+    out.c(44);
+    out.num(v[1]);
+    out.c(44);
+    out.num(v[2]);
+}
+
+// The word at `from`, and where it ends.
+fn first_word(t: &[u8], from: usize) -> (Vec<u8>, usize) {
+    let mut a = from;
+    while a < t.len() && t[a] <= 32 {
+        a += 1;
+    }
+    let mut b = a;
+    while b < t.len() && t[b] > 32 {
+        b += 1;
+    }
+    (part(t, a, b), b)
+}
+
+fn located(r: Result<(), Fail>, t: Token) -> Result<(), Fail> {
+    match r {
+        Ok(()) => Ok(()),
+        Err(f) => Err(Fail { code: f.code, at: t.a, got: f.got, hint: f.hint }),
+    }
+}
+
+fn number(w: &mut World, p: &mut Parser) -> Result<i64, Fail> {
+    let code = p.single(w)?;
+    Ok(run(w, &code, NOBODY)?[0])
+}
+
+// `= E`, or `= E, E, E` for a vector.
+fn assigned(w: &mut World, p: &mut Parser, vector: bool) -> Result<Vec<i64>, Fail> {
+    p.want(61)?;
+    let mut out = Vec::new();
+    out.push(number(w, p)?);
+    while vector && out.len() < 3 {
+        if !p.take(44) {
+            return Err(p.error(b"bad_syntax", b"three values: x,y,z"));
+        }
+        out.push(number(w, p)?);
+    }
+    Ok(out)
+}
+
+// A number with an optional minus, so that `1 -2` is two of them.
+fn literal(p: &mut Parser) -> Result<i64, Fail> {
+    let minus = p.take(45);
+    let t = p.now();
+    if t.kind != T_NUM {
+        return Err(p.error(b"bad_syntax", b"a number"));
+    }
+    p.i += 1;
+    Ok(if minus { -t.n } else { t.n })
+}
+
+fn size(p: &mut Parser, width: i64, height: i64) -> Result<(i64, i64), Fail> {
+    if p.at_end() {
+        return Ok((width, height));
+    }
+    let a = literal(p)? >> 16;
+    let b = literal(p)? >> 16;
+    p.finish()?;
+    if a < 1 || b < 1 || a > 1920 || b > 1080 {
+        return Err(p.error(b"bad_value", b"W 1..1920, H 1..1080"));
+    }
+    Ok((a, b))
+}
+
+// `@e` as an index into World.ents.
+fn target(w: &mut World, p: &mut Parser) -> Result<usize, Fail> {
+    let t = p.now();
+    let v = number(w, p)?;
+    p.finish()?;
+    let i = w.index(v >> 16);
+    if i < 0 {
+        return Err(p.error_at(b"no_entity", t, b"state lists all"));
+    }
+    Ok(i as usize)
+}
+
+fn help(p: &mut Parser, out: &mut Out) -> Result<(), Fail> {
+    if p.at_end() {
+        rows(&COMMAND, out, false);
+        out.s(b"help props|world|funcs|events|syntax|errors for the other tables, or a NAME\n");
+        return Ok(());
+    }
+    let t = p.now();
+    let what = p.word(t);
+    if eq(&what, b"commands") {
+        rows(&COMMAND, out, false);
+    } else if eq(&what, b"props") {
+        props(&PROP, out);
+    } else if eq(&what, b"world") {
+        props(&SETTING, out);
+    } else if eq(&what, b"funcs") {
+        rows(&FUNC, out, true);
+    } else if eq(&what, b"events") {
+        rows(&EVENT, out, false);
+    } else if eq(&what, b"syntax") {
+        lines(SYNTAX, out);
+    } else if eq(&what, b"errors") {
+        lines(ERRORS, out);
+    } else {
+        let before = out.b.len();
+        one_row(&COMMAND, &what, out, false);
+        one_row(&FUNC, &what, out, true);
+        one_row(&EVENT, &what, out, false);
+        one_prop(&PROP, &what, out);
+        one_prop(&SETTING, &what, out);
+        if out.b.len() == before {
+            return Err(p.error(b"bad_name", b"commands, props, world, funcs, events, syntax or errors"));
+        }
+    }
+    Ok(())
+}
+
+fn lines(list: &[&[u8]], out: &mut Out) {
+    let mut i = 0;
+    while i < list.len() {
+        out.s(list[i]);
+        out.nl();
+        i += 1;
+    }
+}
+
+// Commands and events give their form in full, functions as letters.
+fn row(r: &Row, out: &mut Out, letters: bool) {
+    if letters {
+        signature(r, out);
+    } else {
+        out.s(if r.form.len() == 0 { r.name } else { r.form });
+    }
+    out.s(b" -- ");
+    out.s(r.doc);
+    out.nl();
+}
+
+// `dist(e,e)` from the letters of the form.
+fn signature(r: &Row, out: &mut Out) {
+    out.s(r.name);
+    out.c(40);
+    let mut i = 0;
+    while i < r.form.len() {
+        if i > 0 {
+            out.c(44);
+        }
+        let c = r.form[i];
+        if c == 35 {
+            out.s(b"#t");
+        } else if c == 107 {
+            out.s(b"KEY");
+        } else if c == 115 {
+            out.s(b"SIGNAL");
+        } else if c == 102 {
+            out.s(b"PREFAB");
+        } else {
+            out.c(c);
+        }
+        i += 1;
+    }
+    out.c(41);
+}
+
+fn rows(table: &[Row], out: &mut Out, letters: bool) {
+    let mut i = 0;
+    while i < table.len() {
+        row(&table[i], out, letters);
+        i += 1;
+    }
+}
+
+fn prop(r: &Prop, out: &mut Out) {
+    let kinds: [&[u8]; 8] = [b"num", b"int", b"bool", b"body", b"shape", b"color", b"entity", b"mesh"];
+    out.s(r.name);
+    out.key(b"kind");
+    out.s(kinds[r.kind as usize]);
+    if r.fixed {
+        out.s(b" read-only");
+    } else {
+        out.key(b"default");
+        if r.kind == COLOR {
+            out.s(b"0x");
+            out.hex((r.default >> 16) as u64, 6);
+        } else {
+            out.num(r.default);
+        }
+        out.key(b"range");
+        out.num(r.lo);
+        out.s(b"..");
+        out.num(r.hi);
+    }
+    out.s(b" -- ");
+    out.s(r.doc);
+    out.nl();
+}
+
+fn props(table: &[Prop], out: &mut Out) {
+    let mut i = 0;
+    while i < table.len() {
+        prop(&table[i], out);
+        i += 1;
+    }
+}
+
+fn one_row(table: &[Row], name: &[u8], out: &mut Out, letters: bool) {
+    let i = find_row(table, name);
+    if i >= 0 {
+        row(&table[i as usize], out, letters);
+    }
+}
+
+fn one_prop(table: &[Prop], name: &[u8], out: &mut Out) {
+    let i = fixed::max(find(table, name), find_vector(table, name));
+    if i >= 0 {
+        prop(&table[i as usize], out);
+    }
+}

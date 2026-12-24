@@ -1,0 +1,88 @@
+// stdin -> engine -> stdout. All IO of the project is in this file.
+//   rattle-engine [FILE...]   runs the files, then reads commands from stdin until it closes.
+//   Exit status: 0, or 1 if any command failed.
+#![dialect(Rust)]
+
+use engine::engine::Engine;
+use engine::lexer::depth;
+use std::io::{Read, Write};
+
+fn send(e: &mut Engine, command: &[u8], quiet: bool) -> bool {
+    let reply = e.run(command);
+    let mut ok = reply.ok;
+    let mut out = std::io::stdout();
+    if reply.path.len() > 0 {
+        let path = String::from_utf8_lossy(&reply.path).into_owned();
+        if std::fs::write(&path, &reply.file).is_err() {
+            let _ = out.write_all(b"err bad_file hint=\"cannot write it\"\n");
+            let _ = out.flush();
+            return false;
+        }
+        ok = true;
+    }
+    // A script file prints only data lines and errors.
+    if !quiet || !ok || reply.text.iter().filter(|b| **b == 10).count() > 1 {
+        let _ = out.write_all(&reply.text);
+        let _ = out.flush();
+    }
+    ok
+}
+
+// Takes whole commands off the front of `buffer`. A command ends at a line break where all braces are closed.
+fn consume(e: &mut Engine, buffer: &mut Vec<u8>, last: bool, quiet: bool) -> bool {
+    let mut ok = true;
+    let mut start = 0;
+    let mut i = 0;
+    while i < buffer.len() {
+        if buffer[i] == 10 && depth(&buffer[start..i]) <= 0 {
+            ok = command(e, &buffer[start..i], quiet) && ok;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if last && start < buffer.len() {
+        ok = command(e, &buffer[start..], quiet) && ok;
+        start = buffer.len();
+    }
+    *buffer = buffer[start..].to_vec();
+    ok
+}
+
+fn command(e: &mut Engine, text: &[u8], quiet: bool) -> bool {
+    let mut i = 0;
+    while i < text.len() && text[i] <= 32 {
+        i += 1;
+    }
+    if i == text.len() || (i + 1 < text.len() && text[i] == 47 && text[i + 1] == 47 && !text.contains(&10)) {
+        return true;
+    }
+    send(e, text, quiet)
+}
+
+fn main() -> std::process::ExitCode {
+    let mut e = Engine::new();
+    let mut ok = true;
+    for path in std::env::args().skip(1) {
+        match std::fs::read(&path) {
+            Ok(mut text) => ok = consume(&mut e, &mut text, true, true) && ok,
+            Err(_) => {
+                println!("err bad_file got=\"{path}\" hint=\"cannot read it\"");
+                ok = false;
+            }
+        }
+    }
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut input = std::io::stdin();
+    loop {
+        match input.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buffer.extend_from_slice(&chunk[..n]);
+                ok = consume(&mut e, &mut buffer, false, false) && ok;
+            }
+        }
+    }
+    ok = consume(&mut e, &mut buffer, true, false) && ok;
+    std::process::ExitCode::from(if ok { 0 } else { 1 })
+}

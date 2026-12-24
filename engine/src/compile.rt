@@ -111,7 +111,7 @@ enum Place {
 }
 
 pub const MAX_LOCALS: usize = 32;
-const MAX_INSIDE: usize = 16;
+const MAX_INSIDE: usize = 12;
 const MAX_OPS: usize = 50000;
 const MAX_DEPTH: usize = 40;
 
@@ -643,7 +643,7 @@ impl<'a> Parser<'a> {
     // Puts a func's body in place of its call. Its parameters and result are new locals.
     fn inline(&mut self, w: &mut World, k: usize, t: Token, deep: usize) -> Result<(), Fail> {
         if self.inside >= MAX_INSIDE || self.code.ops.len() > MAX_OPS {
-            return Err(self.error_at(b"budget", t, b"funcs nest at most 16 deep and can't call themselves; code is at most 50000 operations"));
+            return Err(self.error_at(b"budget", t, b"funcs nest at most 12 deep and can't call themselves; code is at most 50000 operations"));
         }
         let params = w.funcs[k].params.clone();
         self.want(40)?;

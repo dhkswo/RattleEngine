@@ -578,3 +578,53 @@ fn fuzz() {
     }
     assert!(failed > 10000 && failed < 50000, "{failed}");
 }
+
+// Sorting the items by tiles of the picture and by the sun's view only saves time.
+#[test]
+fn sorted_pictures_show_the_same() {
+    use rattle_engine::render;
+    let mut dice = Dice(77);
+    let mut n = |from: i64, to: i64| (from * 100 + dice.next(((to - from) * 100) as usize) as i64) as f64 / 100.0;
+    let mut hits = 0;
+    for round in 0..160 {
+        let mut e = Engine::new();
+        good(&mut e, "model man { body size=0.5,0.9,0.3 at=0,0.1,0; arm of body size=0.14,0.8,0.14 at=0.4,0.2,0; }");
+        good(&mut e, "texture net 16 { color = 0xffffff; a = u < 0.5; }");
+        // Every fourth round is about huge and thin things, every fifth about a camera in the middle of them.
+        let big = if round % 4 == 0 { 60 } else { 4 };
+        let space = if round % 5 == 0 { 2 } else { 12 };
+        for i in 0..1 + round % 30 {
+            let shape = ["shape=box", "shape=sphere", "shape=box tex=net", "shape=model model=man", "shape=box glow=1"][n(0, 5) as usize];
+            let turn = if i % 2 == 0 { format!("yaw={} pitch={} roll={}", n(-180, 180), n(-90, 90), n(-180, 180)) } else { String::new() };
+            good(&mut e, &format!("spawn {shape} {turn} size={},{},{} pos={},{},{} color=0x{:06x}", n(0, big) + 0.02, n(0, 4) + 0.02, n(0, big) + 0.02, n(-space, space), n(-space, space), n(-space, space), i * 7919 + 0x404040));
+        }
+        good(&mut e, "spawn floor size=200,1,200 pos=0,-13,0");
+        good(&mut e, &format!("world cam={},{},{} look={},{},{} fov={} sun={},{},{}", n(-14, 14), n(-12, 14), n(-14, 14), n(-5, 5), n(-5, 5), n(-5, 5), n(20, 130), n(-3, 3), n(0, 3) + 0.01, n(-3, 3)));
+        // Nearly straight down, and a target right before the eye: short vectors, which are hard to bring to length 1.
+        if round % 7 == 0 {
+            good(&mut e, &format!("world cam=0,8,0 look={},0,{}", n(0, 1) / 20.0, n(0, 1) / 20.0));
+        }
+        if round % 11 == 0 {
+            good(&mut e, "world cam=3,2,3 look=2.99,2,3.02");
+        }
+        if round % 3 == 0 {
+            good(&mut e, &format!("world ortho={}", n(2, 40)));
+        }
+        let (wide, high) = (50 + round as i64 % 17, 30 + round as i64 % 9);
+        let fast = render::picture(&e.world, &e.bank, wide, high);
+        let all = render::sorted(&e.world, &e.bank, wide, high, false);
+        assert!(fast == render::rows(&e.world, &e.bank, &all, 0, high), "round {round}");
+        // A guess, right or wrong, doesn't change what a ray meets.
+        let all = render::items(&e.world, &e.bank);
+        let every = render::every(&all);
+        let c = render::camera(&e.world, 65536);
+        for i in 0..200 {
+            let (o, d) = render::ray(&c, i % 20, i / 20, 20, 10);
+            let a = render::trace(&e.world, &e.bank, &all, &every, 0, o, d);
+            let b = render::trace(&e.world, &e.bank, &all, &every, n(0, all.len() as i64 + 1) as usize, o, d);
+            assert_eq!((a.item, a.t, a.n), (b.item, b.t, b.n), "round {round}");
+            hits += (a.item != 0) as usize;
+        }
+    }
+    assert!(hits > 8000, "{hits}");
+}

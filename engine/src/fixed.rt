@@ -78,10 +78,8 @@ pub fn isqrt(v: i64) -> i64 {
     }
     let mut rest = v;
     let mut root = 0i64;
-    let mut bit = 1i64 << 62;
-    while bit > rest {
-        bit = bit >> 2;
-    }
+    // The greatest power of four that is not over v.
+    let mut bit = 1i64 << ((63 - v.leading_zeros()) & 62);
     while bit != 0 {
         if rest >= root + bit {
             rest -= root + bit;

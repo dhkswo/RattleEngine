@@ -16,6 +16,8 @@ pub mod nav;
 pub mod make;
 pub mod rig;
 pub mod sound;
+pub mod net;
+pub mod json;
 pub mod render;
 pub mod png;
 pub mod report;

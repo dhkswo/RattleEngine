@@ -1,0 +1,109 @@
+// What stage 0 of Rattle's compiler can't build yet: folders, connections and time. tools/stage0/system.rt stands in for this file there.
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+// The names in a folder, sorted.
+pub fn names_in(folder: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries {
+            if let Ok(e) = entry {
+                names.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+pub fn is_folder(path: &str) -> bool {
+    std::fs::read_dir(path).is_ok()
+}
+
+pub fn make_folders(path: &str) {
+    let _ = std::fs::create_dir_all(path);
+}
+
+// What `receive` brings.
+pub enum Got {
+    Bytes(Vec<u8>),
+    Late, // nothing yet
+    Gone,
+}
+
+// A connection to another machine.
+pub struct Line {
+    stream: TcpStream,
+}
+
+impl Line {
+    fn new(stream: TcpStream) -> Line {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        Line { stream }
+    }
+
+    // How long to wait for the other side.
+    pub fn patience(&mut self, seconds: u64) {
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(seconds)));
+        let _ = self.stream.set_write_timeout(Some(Duration::from_secs(seconds)));
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> bool {
+        self.stream.write_all(bytes).is_ok()
+    }
+
+    pub fn receive(&mut self) -> Got {
+        let mut chunk = [0u8; 4096];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => Got::Gone,
+            Ok(n) => Got::Bytes(chunk[..n].to_vec()),
+            Err(e) => {
+                let kind = e.kind();
+                if kind == std::io::ErrorKind::WouldBlock || kind == std::io::ErrorKind::TimedOut {
+                    Got::Late
+                } else {
+                    Got::Gone
+                }
+            }
+        }
+    }
+}
+
+// A port where others can connect, for some time.
+pub struct Door {
+    listener: TcpListener,
+    opened: Instant,
+    seconds: u64,
+}
+
+pub fn open_door(port: i64, seconds: u64) -> Option<Door> {
+    match TcpListener::bind(format!("0.0.0.0:{port}")) {
+        Ok(listener) => {
+            let _ = listener.set_nonblocking(true);
+            Some(Door { listener, opened: Instant::now(), seconds })
+        }
+        Err(_) => None,
+    }
+}
+
+impl Door {
+    pub fn next(&mut self) -> Option<Line> {
+        while self.opened.elapsed().as_secs() < self.seconds {
+            match self.listener.accept() {
+                Ok((stream, _)) => return Some(Line::new(stream)),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        None
+    }
+}
+
+// Connects to ADDRESS:PORT.
+pub fn dial(address: &str) -> Option<Line> {
+    match TcpStream::connect(address) {
+        Ok(stream) => Some(Line::new(stream)),
+        Err(_) => None,
+    }
+}

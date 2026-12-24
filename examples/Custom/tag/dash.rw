@@ -1,0 +1,10 @@
+// Loaded after games/tag.rw only. A rule of the same name replaces the game's.
+var ready=0 boost=0
+rule dash on press dash #runner when tick() >= self.ready { self.ready = tick() + 90; self.boost = 1; play(pop, 0.7, self); }
+rule steer on tick #runner {
+  self.boost = max(self.boost - 0.05, 0);
+  let v = 4 + ($it == self.player) + 10 * ease(self.boost);
+  self.vel.x = (key(right) - key(left)) * v;
+  self.vel.z = (key(down) - key(up)) * v;
+  self.glow = $it == self.player;
+}

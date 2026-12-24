@@ -82,8 +82,17 @@ pub struct Due {
 #[derive(Clone)]
 pub struct Key {
     pub name: Vec<u8>,
-    pub down: bool,
-    pub until: i64, // tick at which it is let go; 0 = never
+    pub down: i64,       // a bit per player; bit 0 is for everyone
+    pub until: [i64; 9], // per player, the tick at which it is let go; 0 = never
+}
+
+// A function made in the game's own language.
+#[derive(Clone)]
+pub struct Func {
+    pub name: Vec<u8>,
+    pub params: Vec<Vec<u8>>,
+    pub source: Vec<u8>,
+    pub body: usize, // the token at which its block starts
 }
 
 #[derive(Clone)]
@@ -99,6 +108,7 @@ pub struct World {
     pub globals: Vec<Named>,
     pub meshes: Vec<Mesh>,
     pub assets: Vec<Asset>,
+    pub funcs: Vec<Func>,
     pub prefabs: Vec<Prefab>,
     pub ents: Vec<Entity>,
     pub keys: Vec<Key>,
@@ -136,6 +146,7 @@ impl World {
             globals: Vec::new(),
             meshes: Vec::new(),
             assets: Vec::new(),
+            funcs: Vec::new(),
             prefabs: Vec::new(),
             ents: Vec::new(),
             keys: Vec::new(),
@@ -266,6 +277,17 @@ impl World {
         Some(self.assets[i as usize].slot)
     }
 
+    pub fn find_func(&self, name: &[u8]) -> i64 {
+        let mut i = 0;
+        while i < self.funcs.len() {
+            if eq(&self.funcs[i].name, name) {
+                return i as i64;
+            }
+            i += 1;
+        }
+        -1
+    }
+
     // Keys and signals come into being when they are first named.
     pub fn key(&mut self, name: &[u8]) -> usize {
         let mut i = 0;
@@ -275,8 +297,24 @@ impl World {
             }
             i += 1;
         }
-        self.keys.push(Key { name: copy(name), down: false, until: 0 });
+        self.keys.push(Key { name: copy(name), down: 0, until: [0; 9] });
         i
+    }
+
+    pub fn has_key(&self, name: &[u8]) -> bool {
+        let mut i = 0;
+        while i < self.keys.len() {
+            if eq(&self.keys[i].name, name) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn is_down(&self, key: usize, player: i64) -> bool {
+        let bits = self.keys[key].down;
+        if player == 0 { bits != 0 } else { bits & (1 | (1 << player)) != 0 }
     }
 
     pub fn signal(&mut self, name: &[u8]) -> usize {
@@ -399,8 +437,14 @@ impl World {
         }
         i = 0;
         while i < self.keys.len() {
-            if self.keys[i].down {
-                h = mix(mix(h, i as u64 + 1), self.keys[i].until as u64);
+            if self.keys[i].down != 0 {
+                // By name, since looking can add keys.
+                let mut k = 0;
+                while k < self.keys[i].name.len() {
+                    h = mix(h, self.keys[i].name[k] as u64);
+                    k += 1;
+                }
+                h = mix_all(mix(h, self.keys[i].down as u64), &self.keys[i].until);
             }
             i += 1;
         }

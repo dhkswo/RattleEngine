@@ -11,8 +11,12 @@ Two jobs, two reading lists:
 
 ```sh
 cargo build --release --manifest-path host/Cargo.toml      # any OS with Rust
-host/target/release/rattle-engine games/courtyard.rw       # runs files, then reads commands from stdin
+host/target/release/rattle-engine games/courtyard.rw       # runs files, then reads commands from stdin; `open FILE` starts another
 ```
+
+As an MCP server: `rattle-engine --mcp`, run in the folder that holds the games. For Claude Code: `claude mcp add rattle -- PATH/rattle-engine --mcp`. Its tools are `run` (the commands below; `shot - 480 270` returns the picture), `read` and `write`.
+
+On Windows, people use `rattle-studio.exe` (`docs/STUDIO.md`): it shows the game and has a chat with an AI, which reaches the running game through the same three tools. There, the game `main` is the one on screen.
 
 `tools/rattle-build.sh` builds the same sources with Rattle's own bootstrap toolchain (x86-64 Linux).
 
@@ -98,6 +102,16 @@ rule band on start { music(theme, 0.5); }                                      /
 
 `games/workshop.rw` has one of each. A program can't read entities, globals, keys or `rand`; use `noise`, `hash` and `cells`.
 
+## Your own additions
+
+`func ease(t) { return t * t * (3 - 2 * t); }` makes a function for rules and assets. Everything built in keeps its meaning: a func can't take a built-in name, and no command changes the engine.
+
+A folder `Custom` beside you, or `--custom FOLDER`, holds what you want in every game. `open FILE.rw` starts anew with `Custom/*.rw`, the file, then `Custom/NAME_OF_THE_FILE/*.rw`, which can replace the game's rules by name. `examples/Custom` shows both. `source` prints the engine's code and documents.
+
+## Several players
+
+Give each hero `player=1`, `player=2`; `key()` and `on press` then hear only that player. `press right 30 by 2` tries it alone. `host 7777 2` on one machine and `join ADDRESS:7777` on the other share the game: both `press` and `step` as usual, and a tick runs once everyone's moves are in. `follow @red 0 5 8` is a camera of your own. `games/tag.rw` is an example, `help network` has the rest.
+
 ## Facts that bite
 
 - `body` defaults to `none`: drawn, moved by `vel`, never collides. Give floors `body=static`.
@@ -112,4 +126,5 @@ rule band on start { music(theme, 0.5); }                                      /
 - `color` multiplies `tex`. Give `color=0xffffff` to see a texture as it was made.
 - An anim that stands on the ground should keep `lowest_point` in `asset NAME` near `at_rest`, or the feet sink or float.
 - Sounds don't change the game: `hash` ignores them. `mix` lists what was played.
-- There is no networking. A model's parts are rigid: joints turn, skin doesn't bend.
+- A shared game is not encrypted and has no password. Use it on a local network or a VPN.
+- A model's parts are rigid: joints turn, skin doesn't bend.

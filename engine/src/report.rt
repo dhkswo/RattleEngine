@@ -269,12 +269,22 @@ pub fn look(w: &World, bank: &Bank, out: &mut Out, width: i64, height: i64) -> i
     while y < height {
         let mut x = 0;
         while x < width {
-            let (o, d) = render::ray(&c, x, y, width, height);
-            let hit = render::trace(w, bank, &all, o, d);
-            if hit.item == 0 {
+            // The nearest of four rays, so that small things in front don't fall between the letters.
+            let (mut item, mut near) = (0, i64::MAX);
+            let mut k = 0;
+            while k < 4 {
+                let (o, d) = render::ray(&c, x * 2 + (k & 1), y * 2 + (k >> 1), width * 2, height * 2);
+                let hit = render::trace(w, bank, &all, o, d);
+                if hit.item != 0 && hit.t < near {
+                    item = hit.item;
+                    near = hit.t;
+                }
+                k += 1;
+            }
+            if item == 0 {
                 out.c(46);
             } else {
-                out.c(letter(note(&mut seen, all[hit.item - 1].id, hit.t, x, y)));
+                out.c(letter(note(&mut seen, all[item - 1].id, near, x, y)));
             }
             x += 1;
         }

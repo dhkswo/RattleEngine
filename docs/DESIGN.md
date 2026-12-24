@@ -19,7 +19,9 @@
 | `dump.rt` | State as commands | |
 | `engine.rt` | Commands, replies, saves | Add a command |
 | `fixed.rt`, `text.rt` | Numbers and bytes | |
-| `app/src/main.rt` | The only IO | |
+| `net.rt` | Text of the network messages, and moves into the world | |
+| `app/src/` | The only IO: `main.rt` pipes, `files.rt` files and Custom, `session.rt` sockets, `mcp.rt` the MCP server (with `engine/src/json.rt`), `library.rt` these sources, `system.rt` what stage 0 of Rattle has no system calls for: folders, connections, time (`tools/stage0/system.rt` stands in there) | |
+| `host/src/studio/` | The Windows windows. rustc only: `play.rs` the game's thread, `win.rs` Win32, `chat.rs` Claude Code and its way back in, `data.rs` values in a file, `pack.rs` a game inside the exe | |
 
 ## Recipes
 
@@ -40,11 +42,20 @@
 | `World: Clone` is the save system | Trying a future and going back is one command |
 | Assets are programs in the rule language | One syntax to know, a few lines instead of a file, and they diff, dump and replay as text |
 | The world keeps an asset's source, the bank its product | Saves and backups stay small. The bank only grows, so an old save still finds its products |
+| A shared game sends key moves, not state | Every machine has the whole game, so an AI can look at all of it. It needs the same future everywhere, which fixed point gives; hashes check it |
+| A `func` is copied to where it is called | No frames at run time, and it works in assets as in rules. Each sound that calls it keeps its own oscillators |
 | Errors are values with a position and a hint | The reader repairs its command in one turn |
 | A failed command changes nothing | No partial state to reason about |
 | Tables drive the parser and the help | The documentation can't fall behind |
 
 Patterns, for a reader who knows them by name: Prototype (`Prefab`), Command and Interpreter (`Op`, `vm.rt`), Observer (`Trigger`, rules), Memento (`save`, `dump`), Strategy (collision by shape), Facade (`Engine::run`).
+
+## The studio
+
+- One thread owns the pace of the game. Windows, the chat's connection and that thread share one `mcp::Server` behind a lock, so the AI and the person work on the same game. While the AI works on it, the game on screen waits.
+- The chat starts Claude Code with no tools but this engine's. Claude Code starts `rattle-studio --bridge PORT`, which carries lines over 127.0.0.1 to the open window. A random token, passed in the environment, keeps other programs out.
+- An exported game is a copy of the exe with the game's text at its end.
+- Changing a value rewrites only its characters in the `.rw` file. It is saved only if the file then loads with no more errors than before.
 
 ## Rattle
 

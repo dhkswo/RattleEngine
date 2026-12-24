@@ -375,13 +375,18 @@ fn color(w: &World, bank: &Bank, all: &Vec<Item>, o: V3, d: V3, view: &View) -> 
 
 // Rows of RGB, top first.
 pub fn picture(w: &World, bank: &Bank, width: i64, height: i64) -> Vec<u8> {
+    rows(w, bank, width, height, 0, height)
+}
+
+// Some rows of the picture, so that a host with threads can share the work.
+pub fn rows(w: &World, bank: &Bank, width: i64, height: i64, from: i64, to: i64) -> Vec<u8> {
     let all = items(w, bank);
     let c = camera(w, width * ONE / height);
     let s = &w.settings;
     let view = View { sun: fixed::normal([s[SUN], s[SUN + 1], s[SUN + 2]]), wide: c.high * 2 / height, ortho: c.ortho };
-    let mut out = Vec::with_capacity((width * height * 3) as usize);
-    let mut y = 0;
-    while y < height {
+    let mut out = Vec::with_capacity((width * (to - from) * 3) as usize);
+    let mut y = from;
+    while y < to {
         let mut x = 0;
         while x < width {
             let (o, d) = ray(&c, x, y, width, height);

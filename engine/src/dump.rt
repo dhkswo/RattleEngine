@@ -69,13 +69,28 @@ fn declare(w: &World, out: &mut Out) {
         out.nl();
         i += 1;
     }
+    i = 0;
+    while i < w.funcs.len() {
+        out.s(b"raw ");
+        out.s(&w.funcs[i].source);
+        out.nl();
+        i += 1;
+    }
     // Before the rules, so that keys keep their order.
     i = 0;
     while i < w.keys.len() {
         out.s(b"raw key ");
         out.s(&w.keys[i].name);
-        out.s(if w.keys[i].down { b" 1 " } else { b" 0 " });
-        out.int(w.keys[i].until);
+        let mut by = 0;
+        while by <= 8 {
+            if w.keys[i].down & (1 << by) != 0 {
+                out.c(32);
+                out.int(by);
+                out.c(32);
+                out.int(w.keys[i].until[by as usize]);
+            }
+            by += 1;
+        }
         out.nl();
         i += 1;
     }

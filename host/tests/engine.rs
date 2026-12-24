@@ -20,6 +20,13 @@ fn feed(e: &mut Engine, script: &str) -> Vec<(bool, String)> {
     replies
 }
 
+// A dump, whose last line is only its reply.
+fn rebuild(e: &mut Engine, dump: &str) {
+    for (ok, text) in feed(e, dump.trim_end().rsplit_once('\n').unwrap().0) {
+        assert!(ok, "{text}");
+    }
+}
+
 fn good(e: &mut Engine, script: &str) -> String {
     let all = feed(e, script);
     for (ok, text) in &all {
@@ -235,7 +242,7 @@ fn textures() {
     assert!(before == e.run(b"shot a.png 40 40").file);
     let dump = good(&mut e, "dump");
     let mut f = Engine::new();
-    feed(&mut f, &dump);
+    rebuild(&mut f, &dump);
     assert!(before == f.run(b"shot a.png 40 40").file);
     assert!(e.run(b"asset t t.png").file.starts_with(b"\x89PNG"));
     // The example that `help assets` gives has to work.
@@ -259,7 +266,7 @@ fn models_and_anims() {
     let fading = good(&mut e, "dump");
     good(&mut e, "step 40\nexpect @a.phase == 1\nexpect @a.mix == 1");
     let mut f = Engine::new();
-    feed(&mut f, &fading);
+    rebuild(&mut f, &fading);
     good(&mut f, "step 40");
     assert_eq!(e.world.hash(), f.world.hash());
     assert!(e.run(b"shot a.png 64 64").file == f.run(b"shot a.png 64 64").file);
@@ -311,7 +318,7 @@ fn sounds_and_tunes() {
     let file = e.run(b"mix a.wav").file;
     assert!(file.starts_with(b"RIFF") && file.len() == 44 + 90 * 22050 / 60 * 4);
     let mut f = Engine::new();
-    feed(&mut f, &good(&mut e, "dump"));
+    rebuild(&mut f, &good(&mut e, "dump"));
     assert_eq!(e.world.hash(), f.world.hash());
     assert!(f.run(b"mix a.wav").file == file);
     // A new version of a sound is heard in the tunes that use it.
@@ -326,11 +333,197 @@ fn sounds_and_tunes() {
     err(&mut e, "rule z on tick { play(right, 1, 0); }", "bad_name");
 }
 
+#[test]
+fn keys_have_players() {
+    let mut e = game("tag");
+    good(&mut e, "press right 30 by 2\nstep 20\nexpect @blue.vel.x > 0\nexpect @red.vel.x == 0");
+    let held = good(&mut e, "dump");
+    good(&mut e, "step 20\nexpect @blue.vel.x == 0\npress jump by 1\nstep 5\nexpect @red.pos.y > 0.6\nexpect @blue.pos.y < 0.5");
+    good(&mut e, "press jump\nstep 5\nexpect @blue.pos.y > 0.6");
+    let mut f = Engine::new();
+    rebuild(&mut f, &held);
+    good(&mut f, "step 20\npress jump by 1\nstep 5\npress jump\nstep 5");
+    assert_eq!(e.world.hash(), f.world.hash());
+    err(&mut e, "press jump by 9", "bad_value");
+    err(&mut e, "press jump by", "bad_syntax");
+    // A camera of one's own changes nothing.
+    let (hash, look) = (e.world.hash(), good(&mut e, "look 40 12"));
+    good(&mut e, "follow @red 0 5 5");
+    assert!(good(&mut e, "look 40 12") != look && e.world.hash() == hash);
+    good(&mut e, "follow off");
+    assert_eq!(good(&mut e, "look 40 12"), look);
+}
+
+#[test]
+fn funcs() {
+    let mut e = Engine::new();
+    good(&mut e, "tags foe\nvar hp=5\nglobal n=0\nspawn a #foe");
+    good(&mut e, "func heal(e, n) { if n < 0 { return 0; } e.hp = min(e.hp + n, 10); return e.hp; }");
+    good(&mut e, "func twice(x) { return x * 2; }\nfunc quad(x) { let y = twice(x); return twice(y) + twice(0); }");
+    good(&mut e, "func shade(a) { return blend(0xff0000, 0x00ff00, a); }\ntexture t 16 { color = shade(u); }");
+    good(&mut e, "rule r on tick #foe { let k = 7; heal(self, 1); $n = quad(3) + twice(1); if heal(self, -1) == 0 { $n += k; } }");
+    good(&mut e, "step 3\nexpect @a.hp == 8\nexpect $n == 21");
+    // A new version reaches the rules and assets that use it.
+    let old = e.run(b"asset t a.png").file;
+    good(&mut e, "func twice(x) { return x * 3; }\nstep 1\nexpect $n == 37\nfunc shade(a) { return blend(0, 0xffffff, a); }");
+    assert!(e.run(b"asset t a.png").file != old);
+    let mut f = Engine::new();
+    rebuild(&mut f, &good(&mut e, "dump"));
+    good(&mut e, "step 5");
+    good(&mut f, "step 5");
+    assert_eq!(e.world.hash(), f.world.hash());
+    err(&mut e, "func twice(x) { return quad(x); }", "budget");
+    err(&mut e, "func twice(x, y) { return x; }", "bad_syntax");
+    good(&mut e, "expect twice(2) == 6");
+    // What is built in stays as it is.
+    err(&mut e, "func min(a, b) { return a; }", "name_taken");
+    err(&mut e, "func if(a) { return a; }", "name_taken");
+    err(&mut e, "eval twise(2)", "bad_name");
+    err(&mut e, "open x.rw", "no_host");
+}
+
+#[test]
+fn custom_folder() {
+    let run = |args: &[&str], script: &str| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut p = Command::new(env!("CARGO_BIN_EXE_rattle-engine")).args(args).current_dir("..").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let play = "press right by 1\nstep 20\npress dash by 1\nstep 2\nexpect @red.vel.x > 10\n";
+    assert!(run(&["--custom", "examples/Custom", "games/tag.rw"], play).ends_with("ok\n"));
+    assert!(run(&["games/tag.rw"], play).contains("err expect_failed"));
+    let out = run(&[], "custom examples/Custom\ncustom\nopen games/tag.rw\nexpect ease(1) == 1\nsource engine/src/vm.rt\nsource ../secret\nopen no.rw\n");
+    assert!(out.starts_with("ok loaded=examples/Custom\nfile examples/Custom/kit.rw\nok folder=examples/Custom\nok loaded=games/tag.rw\nok\n"), "{out}");
+    assert!(out.contains("pub struct Machine") && out.contains("err bad_file got=\"../secret\"") && out.contains("err bad_file got=\"no.rw\""));
+}
+
+#[test]
+fn json() {
+    use rattle_engine::json::{Json, base64, parse, quote};
+    let Some(Json::Text(t)) = parse(br#" "a\"\\\n\u00e9\ud55c\ud83d\ude00" "#) else { panic!() };
+    assert_eq!(t, "a\"\\\n\u{e9}\u{d55c}\u{1f600}".as_bytes());
+    let mut out = Out::new();
+    quote(&mut out, &t);
+    let Some(Json::Text(back)) = parse(&out.b) else { panic!() };
+    assert_eq!(back, t);
+    let v = parse(br#"{"a":[1,-2.5e3,true,null,{}],"b":{"c":"d"}}"#).unwrap();
+    assert_eq!(v.get(b"b").unwrap().text(b"c").unwrap(), b"d");
+    for bad in ["", "{", "[1,]", "{\"a\"}", "nul", "\"a", "\"\\x\"", "\"\\ud800\\u0041\"", "1 2", "{a:1}", "-"] {
+        assert!(parse(bad.as_bytes()).is_none(), "{bad}");
+    }
+    assert!(parse("[".repeat(100000).as_bytes()).is_none());
+    for (plain, coded) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj")] {
+        let mut out = Out::new();
+        base64(&mut out, plain.as_bytes());
+        assert_eq!(out.b, coded.as_bytes());
+    }
+    let mut dice = Dice(9);
+    let line = br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"r\u00e9ad","arguments":{"n":[1,2]}}}"#;
+    for _ in 0..50000 {
+        let mut t = line.to_vec();
+        for _ in 0..1 + dice.next(3) {
+            let at = dice.next(t.len());
+            t[at] = b"\"\\{}[]:,u0d8 \xff"[dice.next(14)];
+        }
+        parse(&t);
+    }
+}
+
+#[test]
+fn mcp() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let folder = std::env::temp_dir().join(format!("rattle-mcp-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut p = Command::new(env!("CARGO_BIN_EXE_rattle-engine")).arg("--mcp").current_dir(&folder).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let call = |id: u32, name: &str, arguments: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#) + "\n";
+    let mut input = String::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#) + "\n";
+    input += "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+    input += &call(2, "write", r##"{"path":"games/a.rw","text":"spawn b #x shape=sphere\n"}"##);
+    input += &call(3, "run", r#"{"commands":"open games/a.rw\nstate @b\nshot - 16 9"}"#);
+    input += &call(4, "run", r#"{"commands":"state @b","game":"other"}"#);
+    input += &call(5, "write", r#"{"path":"../a.rw","text":""}"#);
+    input += &call(6, "read", r#"{"path":"AGENTS.md"}"#);
+    // Nothing outside the folder is read or written.
+    for (i, bad) in ["open ../x.rw", "open /etc/passwd", "custom ..", "shot ../a.png 16 9", "shot a.exe 16 9", "shot C:/a.png 16 9"].iter().enumerate() {
+        input += &call(20 + i as u32, "run", &format!(r#"{{"commands":"{bad}"}}"#));
+    }
+    input += &call(30, "run", r#"{"commands":"shot a.png 16 9\nopen games/a.rw"}"#);
+    input += "nonsense\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x\"}\n";
+    p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap();
+    assert!(folder.join("a.png").exists() && !folder.join("a.exe").exists());
+    let _ = std::fs::remove_dir_all(&folder);
+    let (inside, lines): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.contains("\"id\":2") && !l.contains("\"id\":2,") || l.contains("\"id\":30"));
+    assert_eq!((inside.len(), lines.len()), (7, 8), "{out}");
+    assert!(inside[..6].iter().all(|l| l.contains("err bad_file") && l.contains("\"isError\":true")), "{inside:?}");
+    assert!(inside[6].contains("\"isError\":false"), "{inside:?}");
+    assert!(lines.iter().all(|l| rattle_engine::json::parse(l.as_bytes()).is_some()));
+    assert!(lines[0].contains("\"protocolVersion\":\"2025-06-18\""));
+    assert!(lines[2].contains("shape=sphere") && lines[2].contains("\"type\":\"image\"") && lines[2].contains("\"isError\":false"));
+    assert!(lines[3].contains("no_entity") && lines[3].contains("\"isError\":true"), "games are apart");
+    assert!(lines[4].contains("\"isError\":true") && lines[5].contains("RattleEngine"));
+    assert!(lines[6].contains("-32700") && lines[7].contains("-32601"));
+}
+
+// Two processes play one game over TCP and end in the same state.
+#[test]
+fn a_shared_game() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let start = |args: &[&str], script: String| {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_rattle-engine")).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        p
+    };
+    let port = 20000 + std::process::id() % 20000;
+    let a = start(&["../games/tag.rw"], format!("host {port} 2\npress right 60\nstep 100\ndo @red.pos.y = 5;\neval key(new)\npress up 30\nstep 100\nstate\nstep 60\n"));
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let b = start(&[], format!("join 127.0.0.1:{port}\npress left 90\nstep 50\npress jump\nstep 150\nstate\nleave\nstep 1\n"));
+    let text = |p: std::process::Child| String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap();
+    let (a, b) = (text(a), text(b));
+    let state = |t: &str| t.lines().filter(|l| l.starts_with("ok tick=200 ents")).collect::<String>();
+    assert!(a.contains("err in_session got=\"do\""), "{a}");
+    assert!(state(&a).len() > 0 && state(&a) == state(&b), "{a}\n----\n{b}");
+    assert!(a.contains("press jump player=2") && b.contains("press jump player=2"));
+    assert!(a.contains("left player=2") && a.contains("ok tick=260"), "the host goes on alone: {a}");
+}
+
+// Nothing that a stranger sends may panic, and what is written is read back.
+#[test]
+fn messages() {
+    use rattle_engine::net::{self, Message};
+    let moves = vec![net::pressed(3, b"right", 7), net::released(1, b"a"), net::left(2)];
+    let line = net::write(b'b', 42, &moves);
+    assert_eq!(line, b"b 42 3+right:7 1-a 2!\n");
+    let Message::Bundle(42, back) = net::read(&line[..line.len() - 1]) else { panic!() };
+    assert_eq!(net::write(b'b', 42, &back), line);
+    for bad in ["", "i", "i x", "i 1 2+a", "i 1 +", "i 1 !", "b 1 +a", "b 1 0+a", "b 1 9+a", "b 1 1!x", "b 1 1+a:", "i 1  +a", "h 1 12", "z 1", "i 1 +a;"] {
+        let is_bad = matches!(net::read(bad.as_bytes()), Message::Bad);
+        assert!(is_bad || bad == "b 1 1+a:", "{bad}");
+    }
+    let mut rng = Dice(5);
+    let mut w = rattle_engine::world::World::new();
+    for _ in 0..50000 {
+        let mut t = line[..line.len() - 1].to_vec();
+        for _ in 0..1 + rng.next(4) {
+            let at = rng.next(t.len());
+            t[at] = b" ib+-!:0129azAZ_\xff\n"[rng.next(18)];
+        }
+        if let Message::Bundle(_, m) | Message::Moves(_, m) = net::read(&t) {
+            net::apply(&mut w, &m);
+        }
+    }
+    assert!(w.keys.len() <= 256);
+}
+
 // Random edits of real commands. Nothing may panic, and errors may not change state.
 #[test]
 fn fuzz() {
     let mut lines: Vec<String> = Vec::new();
-    for g in ["courtyard", "platformer", "workshop"] {
+    for g in ["courtyard", "platformer", "workshop", "tag"] {
         let text = std::fs::read_to_string(format!("../games/{g}.rw")).unwrap();
         let mut held = String::new();
         for l in text.lines() {

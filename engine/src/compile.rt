@@ -7,7 +7,7 @@ use crate::fixed::ONE;
 use crate::lexer::*;
 use crate::schema::*;
 use crate::text::{copy, eq, fail, part, Fail, Nearest};
-use crate::world::{find_named, World};
+use crate::world::{find_named, Func, World};
 
 // Stack machine. "pops a, b" means that b is on top.
 #[derive(Clone, Copy)]
@@ -86,6 +86,9 @@ pub struct Parser<'a> {
     pub posing: bool, // PART.CHANNEL is a name
     pub sounding: bool, // sine and its like work
     pub channels: Vec<Channel>,
+    base: usize,        // locals below this belong to the caller of the func that is being put in
+    inside: usize,      // how many funcs deep
+    exits: Vec<usize>,  // jumps of this func's `return`
 }
 
 #[derive(Clone)]
@@ -108,6 +111,8 @@ enum Place {
 }
 
 pub const MAX_LOCALS: usize = 32;
+const MAX_INSIDE: usize = 12;
+const MAX_OPS: usize = 50000;
 const MAX_DEPTH: usize = 40;
 
 fn sign(a: u8) -> i64 {
@@ -122,7 +127,7 @@ impl<'a> Parser<'a> {
     pub fn new(text: &'a [u8]) -> Result<Parser<'a>, Fail> {
         let tokens = lex(text)?;
         let code = Code { ops: Vec::new(), texts: Vec::new() };
-        Ok(Parser { text, tokens, i: 0, code, locals: Vec::new(), emitted: Vec::new(), posing: false, sounding: false, channels: Vec::new() })
+        Ok(Parser { text, tokens, i: 0, code, locals: Vec::new(), emitted: Vec::new(), posing: false, sounding: false, channels: Vec::new(), base: 0, inside: 0, exits: Vec::new() })
     }
 
     pub fn now(&self) -> Token {
@@ -228,13 +233,22 @@ impl<'a> Parser<'a> {
 
     fn find_local(&self, name: &[u8]) -> i64 {
         let mut i = self.locals.len();
-        while i > 0 {
+        while i > self.base {
             i -= 1;
             if eq(&self.locals[i], name) {
                 return i as i64;
             }
         }
         -1
+    }
+
+    // The parameters of the func being put in. Its result is the local after them, which has no name.
+    fn count_params(&self) -> usize {
+        let mut i = self.base;
+        while self.locals[i].len() > 0 {
+            i += 1;
+        }
+        i - self.base
     }
 
     fn new_local(&mut self, name: Vec<u8>) -> Result<usize, Fail> {
@@ -591,9 +605,20 @@ impl<'a> Parser<'a> {
         if eq(&name, b"keys") {
             return self.keys(w, deep);
         }
+        let own = w.find_func(&name);
+        if own >= 0 {
+            return self.inline(w, own as usize, t, deep);
+        }
         let f = find_row(&FUNC, &name);
         if f < 0 {
-            return Err(self.error_at(b"bad_name", t, &near_row(&FUNC, &name)));
+            let mut near = Nearest::new();
+            let mut i = 0;
+            while i < w.funcs.len() {
+                near.offer(&name, &w.funcs[i].name);
+                i += 1;
+            }
+            let hint = if near.best.len() > 0 { near.best } else { near_row(&FUNC, &name) };
+            return Err(self.error_at(b"bad_name", t, &hint));
         }
         let row = &FUNC[f as usize];
         if f >= F_SINE as i64 && f <= F_LOW as i64 && !self.sounding {
@@ -612,6 +637,65 @@ impl<'a> Parser<'a> {
             return Err(self.error(b"bad_syntax", row.doc));
         }
         self.op(Op::Call(f as usize));
+        Ok(())
+    }
+
+    // Puts a func's body in place of its call. Its parameters and result are new locals.
+    fn inline(&mut self, w: &mut World, k: usize, t: Token, deep: usize) -> Result<(), Fail> {
+        if self.inside >= MAX_INSIDE || self.code.ops.len() > MAX_OPS {
+            return Err(self.error_at(b"budget", t, b"funcs nest at most 12 deep and can't call themselves; code is at most 50000 operations"));
+        }
+        let params = w.funcs[k].params.clone();
+        self.want(40)?;
+        let mut i = 0;
+        while i < params.len() {
+            if i > 0 {
+                self.want(44)?;
+            }
+            self.expr(w, deep + 1)?;
+            i += 1;
+        }
+        self.want(41)?;
+        let first = self.locals.len();
+        i = 0;
+        while i < params.len() {
+            self.new_local(copy(&params[i]))?;
+            i += 1;
+        }
+        let result = self.new_local(Vec::new())?;
+        while i > 0 {
+            i -= 1;
+            self.op(Op::SetLocal(first + i));
+        }
+        self.op(Op::Num(0));
+        self.op(Op::SetLocal(result));
+        let source = copy(&w.funcs[k].source);
+        let mut q = Parser::new(&source)?;
+        q.i = w.funcs[k].body;
+        q.code = core::mem::replace(&mut self.code, Code { ops: Vec::new(), texts: Vec::new() });
+        q.locals = core::mem::replace(&mut self.locals, Vec::new());
+        q.emitted = core::mem::replace(&mut self.emitted, Vec::new());
+        q.posing = self.posing;
+        q.sounding = self.sounding;
+        q.channels = core::mem::replace(&mut self.channels, Vec::new());
+        q.base = first;
+        q.inside = self.inside + 1;
+        if let Err(mut f) = q.block(w, 0) {
+            f.at = t.a;
+            return Err(f);
+        }
+        i = 0;
+        while i < q.exits.len() {
+            let at = q.exits[i];
+            q.land(at);
+            i += 1;
+        }
+        self.code = q.code;
+        self.locals = q.locals;
+        self.emitted = q.emitted;
+        self.channels = q.channels;
+        self.locals.truncate(first);
+        self.op(Op::Local(result));
         Ok(())
     }
 
@@ -825,7 +909,16 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         if self.take_word(b"return") {
-            self.op(Op::Return);
+            if self.inside == 0 {
+                self.op(Op::Return);
+                return Ok(());
+            }
+            if !self.is(sign(59)) && !self.is(sign(125)) {
+                self.expr(w, 0)?;
+                self.op(Op::SetLocal(self.base + self.count_params()));
+            }
+            let out = self.hole(Op::Jump(0));
+            self.exits.push(out);
             return Ok(());
         }
         if self.take_word(b"log") {
@@ -1065,6 +1158,38 @@ fn constant(w: &World, name: &[u8]) -> i64 {
     }
     let asset = w.find_asset(name);
     if asset >= 0 { asset + 1 } else { -1 }
+}
+
+// `NAME(PARAM, ...) { ... }`, after the word `func`. Its body is compiled where it is called, and here once as a test.
+pub fn func(w: &mut World, text: &[u8], start: usize, test: bool) -> Result<Func, Fail> {
+    let mut p = Parser::new(text)?;
+    p.i = start;
+    let t = p.now();
+    let name = p.name(b"the func's name")?;
+    let word = eq(&name, b"log") || eq(&name, b"end") || eq(&name, b"keys") || eq(&name, b"if") || eq(&name, b"while") || eq(&name, b"return");
+    if word || find_row(&FUNC, &name) >= 0 {
+        return Err(p.error_at(b"name_taken", t, b"it is built in, and what is built in can't be changed"));
+    }
+    p.want(40)?;
+    let mut params = Vec::new();
+    while !p.take(sign(41)) {
+        if params.len() > 0 {
+            p.want(44)?;
+        }
+        params.push(p.name(b"a parameter's name")?);
+    }
+    // Kept from the word `func` on, also if that came after `raw`.
+    let source = part(text, p.tokens[start - 1].a, text.len());
+    let made = Func { name, params, source, body: p.i + 1 - start };
+    if test {
+        p.sounding = true;
+        p.inside = 1;
+        p.locals = made.params.clone();
+        p.locals.push(Vec::new());
+        p.block(w, 0)?;
+        p.finish()?;
+    }
+    Ok(made)
 }
 
 // `NAME on EVENT ... [when EXPR] { ... }`, after the word `rule`. `source` is kept for `rules` and `dump`.

@@ -1,0 +1,635 @@
+// A game shared by several machines, over TCP. engine/src/net.rt has the messages.
+// The host waits until it has every player's moves for a tick, then sends them all to everyone.
+
+use crate::system::{dial, open_door, Got, Line};
+use engine::engine::{Engine, Reply};
+use engine::lexer::depth;
+use engine::net::{self, Message, Move};
+use engine::text::{eq, is_name, Out};
+
+const JOIN_SECONDS: u64 = 120;
+const WAIT_SECONDS: u64 = 30;
+const HASH_EVERY: i64 = 30;
+const MOST_DUMP: usize = 1 << 26;
+const HELLO: &[u8] = b"rattle-engine 1";
+
+struct Peer {
+    player: i64,
+    wire: Line,
+    held: Vec<u8>,
+    open: bool,
+    mourned: bool, // the others know that it has left
+    moves: Vec<(i64, Vec<Move>)>, // that have come, by tick
+}
+
+struct Session {
+    me: i64,
+    delay: i64,
+    first: i64,       // before this tick nobody can have moves
+    sent: i64,        // the last tick that has this player's moves
+    next: Vec<Move>,  // this player's, not yet sent
+    mine: Vec<(i64, Vec<Move>)>,
+    peers: Vec<Peer>, // of the host: all others. Of the others: the host
+    hashes: Vec<(i64, Vec<u8>)>,
+}
+
+// The engine with what needs files and sockets.
+pub struct App {
+    pub engine: Engine,
+    pub custom: String, // folder, or empty
+    pub game: String,   // the file that was opened last
+    session: Option<Session>,
+}
+
+enum Wait {
+    Late,
+    Gone,
+    Differ,
+}
+
+impl Peer {
+    fn new(player: i64, line: Line) -> Peer {
+        let mut peer = Peer { player, wire: line, held: Vec::new(), open: true, mourned: false, moves: Vec::new() };
+        peer.wire.patience(WAIT_SECONDS);
+        peer
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        if self.open && !self.wire.send(bytes) {
+            self.open = false;
+        }
+    }
+
+    fn fill(&mut self) -> Result<(), Wait> {
+        match self.wire.receive() {
+            Got::Bytes(b) => {
+                self.held.extend_from_slice(&b);
+                Ok(())
+            }
+            Got::Late => Err(Wait::Late),
+            Got::Gone => Err(Wait::Gone),
+        }
+    }
+
+    // The next line, without its end.
+    fn line(&mut self) -> Result<Vec<u8>, Wait> {
+        let mut looked = 0;
+        loop {
+            while looked < self.held.len() {
+                if self.held[looked] == 10 {
+                    let line = self.held[..looked].to_vec();
+                    self.held = self.held[looked + 1..].to_vec();
+                    return Ok(line);
+                }
+                looked += 1;
+            }
+            if looked > net::MOST_LINE {
+                return Err(Wait::Gone);
+            }
+            self.fill()?;
+        }
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<Vec<u8>, Wait> {
+        while self.held.len() < n {
+            self.fill()?;
+        }
+        let out = self.held[..n].to_vec();
+        self.held = self.held[n..].to_vec();
+        Ok(out)
+    }
+
+    fn has(&self, tick: i64) -> bool {
+        let mut i = 0;
+        while i < self.moves.len() {
+            if self.moves[i].0 == tick {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    // Takes the moves for a tick out of those that have come.
+    fn take(&mut self, tick: i64) -> Option<Vec<Move>> {
+        let mut i = 0;
+        while i < self.moves.len() {
+            if self.moves[i].0 == tick {
+                return Some(self.moves.remove(i).1);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+impl Session {
+    // This player's moves for the tick that lies `delay` ahead, or None if they are given already.
+    fn plan(&mut self, tick: i64) -> Option<(i64, Vec<Move>)> {
+        let ahead = tick + self.delay;
+        if ahead <= self.sent {
+            return None;
+        }
+        self.sent = ahead;
+        Some((ahead, std::mem::replace(&mut self.next, Vec::new())))
+    }
+
+    // The host: waits for everyone's moves, and sends them all to everyone. `now` is the tick that has just run.
+    fn gather(&mut self, now: i64, hash: Vec<u8>) -> Result<Vec<Move>, Wait> {
+        let tick = now + 1;
+        if let Some(m) = self.plan(tick) {
+            self.mine.push(m);
+        }
+        if hash.len() > 0 && !self.is_hashed(now) {
+            self.hashes.push((now, hash));
+        }
+        if self.hashes.len() > 8 {
+            self.hashes.remove(0);
+        }
+        let mut i = 0;
+        while i < self.peers.len() {
+            while tick >= self.first && self.peers[i].open && !self.peers[i].has(tick) {
+                match self.peers[i].line() {
+                    Ok(line) => {
+                        if self.hear(i, tick, &line) {
+                            let end = net::write(100, now, &Vec::new());
+                            let mut k = 0;
+                            while k < self.peers.len() {
+                                self.peers[k].send(&end);
+                                k += 1;
+                            }
+                            return Err(Wait::Differ);
+                        }
+                    }
+                    Err(Wait::Late) => return Err(Wait::Late),
+                    Err(_) => self.peers[i].open = false,
+                }
+            }
+            i += 1;
+        }
+        let mut all = Vec::new();
+        i = 0;
+        while i < self.mine.len() {
+            if self.mine[i].0 == tick {
+                all = self.mine.remove(i).1;
+                break;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.peers.len() {
+            let player = self.peers[i].player;
+            if let Some(moves) = self.peers[i].take(tick) {
+                for mut m in moves {
+                    m.player = player;
+                    all.push(m);
+                }
+            }
+            if !self.peers[i].open && !self.peers[i].mourned {
+                self.peers[i].mourned = true;
+                all.push(net::left(player));
+            }
+            i += 1;
+        }
+        let line = net::write(98, tick, &all);
+        i = 0;
+        while i < self.peers.len() {
+            self.peers[i].send(&line);
+            i += 1;
+        }
+        Ok(all)
+    }
+
+    // A line from a player. True if its hash differs from the host's. A player who sends nonsense is dropped.
+    fn hear(&mut self, i: usize, tick: i64, line: &[u8]) -> bool {
+        match net::read(line) {
+            Message::Moves(at, moves) => {
+                if at < tick || at > tick + self.delay + 1 || self.peers[i].has(at) {
+                    self.peers[i].open = false;
+                } else {
+                    self.peers[i].moves.push((at, moves));
+                }
+                false
+            }
+            Message::Hash(at, hash) => {
+                let mut k = 0;
+                while k < self.hashes.len() {
+                    if self.hashes[k].0 == at {
+                        return !eq(&self.hashes[k].1, &hash);
+                    }
+                    k += 1;
+                }
+                false
+            }
+            _ => {
+                self.peers[i].open = false;
+                false
+            }
+        }
+    }
+
+    fn is_hashed(&self, tick: i64) -> bool {
+        self.hashes.len() > 0 && self.hashes[self.hashes.len() - 1].0 == tick
+    }
+
+    // The others: send their moves, and wait for the host's bundle.
+    fn follow(&mut self, now: i64, hash: Vec<u8>) -> Result<Vec<Move>, Wait> {
+        let tick = now + 1;
+        let mut text = Vec::new();
+        if hash.len() > 0 && !self.is_hashed(now) {
+            text.extend_from_slice(format!("h {now} ").as_bytes());
+            text.extend_from_slice(&hash);
+            text.push(10);
+            self.hashes.clear();
+            self.hashes.push((now, hash));
+        }
+        if let Some((ahead, moves)) = self.plan(tick) {
+            text.extend_from_slice(&net::write(105, ahead, &moves));
+        }
+        self.peers[0].send(&text);
+        // What the host sent before it left still counts.
+        let line = self.peers[0].line()?;
+        match net::read(&line) {
+            Message::Bundle(at, moves) => {
+                if at == tick { Ok(moves) } else { Err(Wait::Gone) }
+            }
+            Message::Differ(_) => Err(Wait::Differ),
+            _ => Err(Wait::Gone),
+        }
+    }
+}
+
+pub fn refuse(code: &[u8], got: &[u8], hint: &[u8]) -> Reply {
+    let mut out = Out::new();
+    out.s(b"err ");
+    out.s(code);
+    out.s(b" got=\"");
+    out.s(got);
+    out.s(b"\" hint=\"");
+    out.s(hint);
+    out.s(b"\"\n");
+    Reply { ok: false, text: out.b, path: Vec::new(), file: Vec::new() }
+}
+
+pub fn accept(text: Vec<u8>) -> Reply {
+    Reply { ok: true, text, path: Vec::new(), file: Vec::new() }
+}
+
+pub fn words(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut from = 0;
+    let mut i = 0;
+    while i <= text.len() {
+        if i == text.len() || text[i] <= 32 {
+            if i > from {
+                all.push(text[from..i].to_vec());
+            }
+            from = i + 1;
+        }
+        i += 1;
+    }
+    all
+}
+
+// A whole number from 0 to 99999, or -1.
+fn count(word: &[u8]) -> i64 {
+    if word.len() == 0 || word.len() > 5 {
+        return -1;
+    }
+    let mut n = 0;
+    let mut i = 0;
+    while i < word.len() {
+        if word[i] < 48 || word[i] > 57 {
+            return -1;
+        }
+        n = n * 10 + (word[i] - 48) as i64;
+        i += 1;
+    }
+    n
+}
+
+fn large(word: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0;
+    while i < word.len() && i < 10 && word[i] >= 48 && word[i] <= 57 {
+        n = n * 10 + (word[i] - 48) as usize;
+        i += 1;
+    }
+    n
+}
+
+fn find(t: &[u8], what: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + what.len() <= t.len() {
+        if eq(&t[i..i + what.len()], what) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+impl App {
+    pub fn new() -> App {
+        App { engine: Engine::new(), custom: String::new(), game: String::new(), session: None }
+    }
+
+    pub fn run(&mut self, text: &[u8]) -> Reply {
+        let w = words(text);
+        if w.len() == 0 {
+            return self.engine.run(text);
+        }
+        if eq(&w[0], b"leave") {
+            self.session = None;
+            return accept(b"ok\n".to_vec());
+        }
+        let first: &[u8] = &w[0];
+        let starts = eq(first, b"host") || eq(first, b"join");
+        if !self.shares() {
+            if !starts {
+                return match self.on_disk(&w) {
+                    Some(reply) => reply,
+                    None => self.engine.run(text),
+                };
+            }
+            return if eq(first, b"host") { self.host(&w) } else { self.join(&w) };
+        }
+        if eq(first, b"step") {
+            return self.step(text, &w);
+        }
+        if eq(first, b"press") || eq(first, b"release") {
+            return self.act(&w);
+        }
+        if eq(first, b"source") {
+            return self.source(&w);
+        }
+        let looks: [&[u8]; 18] = [
+            b"help", b"rules", b"asset", b"mix", b"eval", b"expect", b"state", b"get", b"diff", b"events", b"look", b"map", b"shot", b"ray",
+            b"check", b"save", b"dump", b"follow",
+        ];
+        let mut i = 0;
+        while i < looks.len() {
+            if eq(first, looks[i]) {
+                return self.engine.peek(text);
+            }
+            i += 1;
+        }
+        refuse(b"in_session", first, b"leave ends the session")
+    }
+
+    // host PORT PLAYERS [DELAY]
+    fn host(&mut self, w: &Vec<Vec<u8>>) -> Reply {
+        let port = if w.len() > 1 { count(&w[1]) } else { -1 };
+        let players = if w.len() > 2 { count(&w[2]) } else { -1 };
+        let delay = if w.len() > 3 { count(&w[3]) } else { 3 };
+        if port < 1 || port > 65535 || players < 2 || players > net::MOST_PLAYERS || delay < 0 || delay > 60 || w.len() > 4 {
+            return refuse(b"bad_syntax", b"host", b"host PORT PLAYERS [DELAY], 2 to 8 players, 0 to 60 ticks");
+        }
+        let mut door = match open_door(port, JOIN_SECONDS) {
+            Some(d) => d,
+            None => return refuse(b"bad_net", &w[1], b"a port that is free"),
+        };
+        let dump = self.engine.run(b"dump").text;
+        let tick = self.engine.world.tick;
+        let hash = self.hash();
+        let mut peers: Vec<Peer> = Vec::new();
+        while (peers.len() as i64) < players - 1 {
+            match door.next() {
+                Some(line) => {
+                    let mut peer = Peer::new(peers.len() as i64 + 2, line);
+                    if welcome(&mut peer, players, delay, &dump, &hash) {
+                        peers.push(peer);
+                    }
+                }
+                None => return refuse(b"waiting", b"join", b"nobody joined for two minutes; host again"),
+            }
+        }
+        // They all wait for this, so that nobody starts alone.
+        let mut i = 0;
+        while i < peers.len() {
+            peers[i].send(b"start\n");
+            i += 1;
+        }
+        self.begin(1, players, delay, tick, peers)
+    }
+
+    fn begin(&mut self, me: i64, players: i64, delay: i64, tick: i64, peers: Vec<Peer>) -> Reply {
+        let first = tick + 1 + delay;
+        self.session =
+            Some(Session { me, delay, first, sent: first - 1, next: Vec::new(), mine: Vec::new(), peers, hashes: Vec::new() });
+        accept(format!("ok player={me} players={players} tick={tick} delay={delay}\n").into_bytes())
+    }
+
+    // join ADDRESS:PORT
+    fn join(&mut self, w: &Vec<Vec<u8>>) -> Reply {
+        if w.len() != 2 {
+            return refuse(b"bad_syntax", b"join", b"join ADDRESS:PORT");
+        }
+        let address = String::from_utf8_lossy(&w[1]).into_owned();
+        let line = match dial(&address) {
+            Some(l) => l,
+            None => return refuse(b"bad_net", &w[1], b"start host on the other machine first"),
+        };
+        let mut peer = Peer::new(1, line);
+        peer.send(HELLO);
+        peer.send(b"\n");
+        let hello = match peer.line() {
+            Ok(l) => words(&l),
+            Err(_) => return refuse(b"bad_net", &w[1], b"it doesn't answer as RattleEngine"),
+        };
+        if hello.len() != 5 || !eq(&hello[0], b"welcome") {
+            return refuse(b"bad_net", &w[1], b"it doesn't answer as RattleEngine");
+        }
+        let (me, players, delay, size) = (count(&hello[1]), count(&hello[2]), count(&hello[3]), large(&hello[4]));
+        if me < 2 || me > players || players > net::MOST_PLAYERS || delay < 0 || delay > 60 || size > MOST_DUMP {
+            return refuse(b"bad_net", &w[1], b"it doesn't answer as RattleEngine");
+        }
+        let dump = match peer.bytes(size) {
+            Ok(b) => b,
+            Err(_) => return refuse(b"peer_left", &w[1], b"join again"),
+        };
+        // Built beside the present game, which stays if this fails. No command here can reach a file: the engine has no IO.
+        let mut engine = Engine::new();
+        let mut start = 0;
+        let mut i = 0;
+        while i < dump.len() {
+            if dump[i] == 10 && depth(&dump[start..i]) <= 0 {
+                let line = &dump[start..i];
+                // The last line is the reply of `dump`.
+                if !(line.len() > 2 && eq(&line[..3], b"ok ")) && !engine.run(line).ok {
+                    return refuse(b"bad_net", &w[1], b"its version of RattleEngine differs");
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        let old = std::mem::replace(&mut self.engine, engine);
+        let mut hash = self.hash();
+        hash.push(10);
+        peer.send(&hash);
+        // Others may still be on their way.
+        peer.wire.patience(JOIN_SECONDS);
+        let started = match peer.line() {
+            Ok(l) => eq(&l, b"start"),
+            Err(_) => false,
+        };
+        if !started {
+            self.engine = old;
+            return refuse(b"peer_left", &w[1], b"the host gave up, or its state came out different here");
+        }
+        peer.wire.patience(WAIT_SECONDS);
+        let tick = self.engine.world.tick;
+        let mut peers = Vec::new();
+        peers.push(peer);
+        self.begin(me, players, delay, tick, peers)
+    }
+
+    fn hash(&self) -> Vec<u8> {
+        let mut out = Out::new();
+        out.hex(self.engine.world.hash(), 16);
+        out.b
+    }
+
+    // press KEY [TICKS] and release KEY wait for the next tick.
+    fn act(&mut self, w: &Vec<Vec<u8>>) -> Reply {
+        let press = eq(&w[0], b"press");
+        let ticks = if w.len() > 2 { count(&w[2]) } else { 0 };
+        let mut named = w.len() > 1 && w[1].len() <= 32;
+        let mut i = 0;
+        while named && i < w[1].len() {
+            named = is_name(w[1][i]);
+            i += 1;
+        }
+        if !named || ticks < 0 || w.len() > if press { 3 } else { 2 } {
+            return refuse(b"bad_syntax", &w[0], b"press KEY [TICKS], release KEY; in a session only for yourself");
+        }
+        if let Some(s) = &mut self.session {
+            if s.next.len() >= net::MOST_MOVES {
+                return refuse(b"budget", &w[1], b"at most 32 moves in a tick; step first");
+            }
+            s.next.push(if press { net::pressed(s.me, &w[1], ticks) } else { net::released(s.me, &w[1]) });
+        }
+        accept(b"ok\n".to_vec())
+    }
+
+    // step [N] [until EXPR], a tick at a time.
+    fn step(&mut self, text: &[u8], w: &Vec<Vec<u8>>) -> Reply {
+        let mut n = 1;
+        let mut until: Vec<u8> = Vec::new();
+        if let Some(at) = find(text, b" until ") {
+            n = 3600;
+            until = text[at..].to_vec();
+        }
+        if w.len() > 1 && !eq(&w[1], b"until") {
+            n = count(&w[1]);
+            if n < 0 || (w.len() > 2 && until.len() == 0) {
+                return refuse(b"bad_syntax", &w[1], b"step [N] [until EXPR], at most 99999");
+            }
+        }
+        let mut one = b"step 1".to_vec();
+        one.extend_from_slice(&until);
+        let mut lines: Vec<u8> = Vec::new();
+        let mut last = b"ok ran=0\n".to_vec();
+        let mut ran = 0;
+        while ran < n {
+            match self.exchange() {
+                Ok(news) => lines.extend_from_slice(&news),
+                Err(mut r) => {
+                    lines.extend_from_slice(&r.text);
+                    r.text = lines;
+                    return r;
+                }
+            }
+            let r = self.engine.run(&one);
+            if !r.ok {
+                lines.extend_from_slice(&r.text);
+                return Reply { ok: false, text: lines, path: Vec::new(), file: Vec::new() };
+            }
+            ran += 1;
+            let mut from = r.text.len() - 1;
+            while from > 0 && r.text[from - 1] != 10 {
+                from -= 1;
+            }
+            lines.extend_from_slice(&r.text[..from]);
+            last = r.text[from..].to_vec();
+            if find(&last, b" met=1").is_some() || find(&last, b" ended=1").is_some() {
+                break;
+            }
+        }
+        if let Some(at) = find(&last, b" ran=1 ") {
+            lines.extend_from_slice(&last[..at]);
+            lines.extend_from_slice(format!(" ran={ran} ").as_bytes());
+            lines.extend_from_slice(&last[at + 7..]);
+        } else {
+            lines.extend_from_slice(&last);
+        }
+        accept(lines)
+    }
+
+    pub fn shares(&self) -> bool {
+        self.session.is_some()
+    }
+
+    // Brings everyone's moves for the next tick into the world. If it fails, it can be called again.
+    // Returns what `step` has to print of it.
+    fn exchange(&mut self) -> Result<Vec<u8>, Reply> {
+        let tick = self.engine.world.tick;
+        let due = tick > 0 && tick % HASH_EVERY == 0;
+        let hash = if due { self.hash() } else { Vec::new() };
+        let mut lost = false;
+        let mut result = Ok(Vec::new());
+        if let Some(s) = &mut self.session {
+            let gathered = if s.me == 1 { s.gather(tick, hash) } else { s.follow(tick, hash) };
+            match gathered {
+                Ok(moves) => {
+                    net::apply(&mut self.engine.world, &moves);
+                    result = Ok(farewells(tick + 1, &moves));
+                }
+                Err(Wait::Late) => result = Err(refuse(b"waiting", b"step", b"the others have not stepped; step again")),
+                Err(Wait::Gone) => {
+                    lost = true;
+                    result = Err(refuse(b"peer_left", b"host", b"the game is yours alone now; join again"));
+                }
+                Err(Wait::Differ) => {
+                    lost = true;
+                    result = Err(refuse(b"desync", b"session", b"the game is yours alone now; host or join again"));
+                }
+            }
+        }
+        if lost {
+            self.session = None;
+        }
+        result
+    }
+}
+
+fn farewells(tick: i64, moves: &Vec<Move>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < moves.len() {
+        if moves[i].kind == 33 {
+            out.extend_from_slice(format!("ev {tick} log left player={}\n", moves[i].player).as_bytes());
+        }
+        i += 1;
+    }
+    out
+}
+
+// The host's half of joining. False sends the newcomer away.
+fn welcome(peer: &mut Peer, players: i64, delay: i64, dump: &Vec<u8>, hash: &Vec<u8>) -> bool {
+    match peer.line() {
+        Ok(l) => {
+            if !eq(&l, HELLO) {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    let head = format!("welcome {} {players} {delay} {}\n", peer.player, dump.len());
+    peer.send(head.as_bytes());
+    peer.send(dump);
+    match peer.line() {
+        Ok(l) => eq(&l, hash),
+        Err(_) => false,
+    }
+}

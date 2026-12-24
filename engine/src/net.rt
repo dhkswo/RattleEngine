@@ -1,0 +1,166 @@
+// Several players, one game. Every machine runs the same ticks with the same key moves, so only the moves travel.
+// This file is the text of the messages. Nothing here trusts what it reads. The sockets are in app/src/session.rt.
+//
+//   i TICK MOVE...     a player's moves for a tick
+//   b TICK MOVE...     everyone's, from the host. A move is [PLAYER]+KEY[:TICKS], [PLAYER]-KEY or PLAYER! (has left)
+//   h TICK HASH        a player's hash after that tick
+//   d TICK             hashes differ: the session is over
+
+use alloc::vec::Vec;
+
+use crate::schema::E_LOG;
+use crate::text::{copy, is_name, part, Out};
+use crate::world::World;
+
+pub const MOST_PLAYERS: i64 = 8;
+pub const MOST_MOVES: usize = 32; // of a player in a tick
+pub const MOST_LINE: usize = 16384;
+const MOST_KEYS: usize = 256;
+
+#[derive(Clone)]
+pub struct Move {
+    pub player: i64,
+    pub kind: u8, // + - !
+    pub key: Vec<u8>,
+    pub ticks: i64,
+}
+
+pub enum Message {
+    Moves(i64, Vec<Move>),
+    Bundle(i64, Vec<Move>),
+    Hash(i64, Vec<u8>),
+    Differ(i64),
+    Bad,
+}
+
+pub fn write(kind: u8, tick: i64, moves: &Vec<Move>) -> Vec<u8> {
+    let mut out = Out::new();
+    out.c(kind);
+    out.c(32);
+    out.int(tick);
+    let mut i = 0;
+    while i < moves.len() {
+        let m = &moves[i];
+        out.c(32);
+        if kind == 98 {
+            out.int(m.player);
+        }
+        out.c(m.kind);
+        out.s(&m.key);
+        if m.ticks > 0 {
+            out.c(58);
+            out.int(m.ticks);
+        }
+        i += 1;
+    }
+    out.nl();
+    out.b
+}
+
+// Digits from `at`, as the number and where they end. At most nine, so it can't overflow.
+fn digits(t: &[u8], at: usize) -> (i64, usize) {
+    let mut n = 0;
+    let mut i = at;
+    while i < t.len() && i < at + 9 && t[i] >= 48 && t[i] <= 57 {
+        n = n * 10 + (t[i] - 48) as i64;
+        i += 1;
+    }
+    (n, i)
+}
+
+// Reads one line without its end.
+pub fn read(t: &[u8]) -> Message {
+    if t.len() < 3 || t.len() > MOST_LINE || t[1] != 32 {
+        return Message::Bad;
+    }
+    let (tick, mut i) = digits(t, 2);
+    if i == 2 || (i < t.len() && t[i] != 32) {
+        return Message::Bad;
+    }
+    if t[0] == 104 && t.len() == i + 17 {
+        return Message::Hash(tick, part(t, i + 1, t.len()));
+    }
+    if t[0] == 100 {
+        return Message::Differ(tick);
+    }
+    if t[0] != 105 && t[0] != 98 {
+        return Message::Bad;
+    }
+    let bundle = t[0] == 98;
+    let mut moves = Vec::new();
+    while i < t.len() {
+        i += 1;
+        let (player, after) = digits(t, i);
+        if (after > i) != bundle || after >= t.len() || player > MOST_PLAYERS || (bundle && player == 0) {
+            return Message::Bad;
+        }
+        let kind = t[after];
+        let mut end = after + 1;
+        while end < t.len() && is_name(t[end]) {
+            end += 1;
+        }
+        let key = part(t, after + 1, end);
+        let mut ticks = 0;
+        if kind == 43 && end < t.len() && t[end] == 58 {
+            let (n, last) = digits(t, end + 1);
+            ticks = n;
+            end = last;
+        }
+        let fits = if kind == 33 { bundle && key.len() == 0 } else { (kind == 43 || kind == 45) && key.len() > 0 && key.len() <= 32 };
+        if !fits || (end < t.len() && t[end] != 32) || moves.len() >= MOST_MOVES * MOST_PLAYERS as usize {
+            return Message::Bad;
+        }
+        moves.push(Move { player, kind, key, ticks });
+        i = end;
+    }
+    if bundle {
+        Message::Bundle(tick, moves)
+    } else if moves.len() > MOST_MOVES {
+        Message::Bad
+    } else {
+        Message::Moves(tick, moves)
+    }
+}
+
+// Puts a bundle in front of the next tick. The same bundle has the same effect on every machine.
+pub fn apply(w: &mut World, moves: &Vec<Move>) {
+    let next = w.tick + 1;
+    let mut i = 0;
+    while i < moves.len() {
+        let m = &moves[i];
+        i += 1;
+        if m.kind == 33 {
+            let mut line = Out::new();
+            line.s(b"left player=");
+            line.int(m.player);
+            w.event(E_LOG, 0, 0, line.b);
+            let mut k = 0;
+            while k < w.keys.len() {
+                crate::tick::release(w, k, m.player);
+                k += 1;
+            }
+            continue;
+        }
+        if w.keys.len() >= MOST_KEYS && !w.has_key(&m.key) {
+            continue;
+        }
+        let k = w.key(&m.key);
+        if m.kind == 43 {
+            crate::tick::press(w, k, if m.ticks > 0 { next + m.ticks } else { 0 }, m.player);
+        } else {
+            crate::tick::release(w, k, m.player);
+        }
+    }
+}
+
+pub fn pressed(player: i64, key: &[u8], ticks: i64) -> Move {
+    Move { player, kind: 43, key: copy(key), ticks }
+}
+
+pub fn left(player: i64) -> Move {
+    Move { player, kind: 33, key: Vec::new(), ticks: 0 }
+}
+
+pub fn released(player: i64, key: &[u8]) -> Move {
+    Move { player, kind: 45, key: copy(key), ticks: 0 }
+}

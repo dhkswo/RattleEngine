@@ -73,12 +73,13 @@ pub const SHOWN: usize = 39;
 pub const BACK: usize = 40;
 pub const BACK_PHASE: usize = 41;
 pub const MIX: usize = 42;
-pub const GROUND: usize = 43;
-pub const ID: usize = 44;
-pub const AGE: usize = 45;
-pub const PROPS: usize = 46;
+pub const PLAYER: usize = 43;
+pub const GROUND: usize = 44;
+pub const ID: usize = 45;
+pub const AGE: usize = 46;
+pub const PROPS: usize = 47;
 
-pub static PROP: [Prop; 46] = [
+pub static PROP: [Prop; 47] = [
     p(b"pos.x", NUM, 0, -16000, 16000, b"center, world units"),
     p(b"pos.y", NUM, 0, -16000, 16000, b"center, y is up"),
     p(b"pos.z", NUM, 0, -16000, 16000, b"center, +z is toward the default camera"),
@@ -122,6 +123,7 @@ pub static PROP: [Prop; 46] = [
     ro(b"back", CLIP, b"the anim it fades from"),
     ro(b"back_phase", NUM, b"where back stopped"),
     ro(b"mix", NUM, b"share of shown over back, 0..1"),
+    p(b"player", INT, 0, 0, 8, b"whose keys it hears, in key() and on press; 0 = everyone's"),
     ro(b"ground", REF, b"entity it rests on, or 0"),
     ro(b"id", REF, b"never reused"),
     ro(b"age", INT, b"ticks since spawn"),
@@ -293,7 +295,7 @@ pub static FUNC: [Row; 47] = [
     r(b"nearest", 2, b"e#", b"closest other entity with the tag, or 0"),
     r(b"has", 2, b"e#", b"1 if it has the tag"),
     r(b"exists", 1, b"e", b"1 if alive; the only use of a dead ref that is not a fault"),
-    r(b"key", 1, b"k", b"1 while the key is down"),
+    r(b"key", 1, b"k", b"1 while the key is down, for self.player"),
     r(b"sees", 2, b"ee", b"1 if no static or kinematic body is between the centers"),
     r(b"touching", 2, b"e#", b"entity with the tag in contact with e, or 0"),
     r(b"spawn", 4, b"fnnn", b"(prefab, x, y, z) returns the new entity"),
@@ -331,7 +333,7 @@ pub static EVENT: [Row; 12] = [
     r(b"destroy", 0, b"on destroy [#t]", b"self = dying entity, still readable"),
     r(b"hit", 1, b"on hit [#a [#b]]", b"contact began; self has #a, other has #b"),
     r(b"leave", 1, b"on leave [#a [#b]]", b"contact ended"),
-    r(b"press", 2, b"on press KEY [#t]", b"key went down"),
+    r(b"press", 2, b"on press KEY [#t]", b"key went down; runs for #t of that player"),
     r(b"release", 2, b"on release KEY [#t]", b"key went up"),
     r(b"signal", 2, b"on signal NAME [#t]", b"from emit or after"),
     r(b"log", 9, b"", b"output of log()"),
@@ -339,8 +341,8 @@ pub static EVENT: [Row; 12] = [
     r(b"end", 9, b"", b"end() ran; step refuses until load or `raw over 0`"),
 ];
 
-pub static COMMAND: [Row; 38] = [
-    r(b"help", 0, b"help [commands|props|world|funcs|events|syntax|parts|assets|errors|NAME]", b"these tables"),
+pub static COMMAND: [Row; 46] = [
+    r(b"help", 0, b"help [commands|props|world|funcs|events|syntax|parts|assets|network|errors|NAME]", b"these tables"),
     r(b"world", 0, b"world SETTING=EXPR...", b"changes settings; with no argument prints them"),
     r(b"seed", 0, b"seed N", b"restarts rand()"),
     r(b"tags", 0, b"tags NAME...", b"declares tags (prefab and spawn also declare)"),
@@ -356,14 +358,15 @@ pub static COMMAND: [Row; 38] = [
     r(b"asset", 0, b"asset [NAME [FILE]]", b"lists what is made; checks one in text; writes it as a file"),
     r(b"prefab", 0, b"prefab NAME [from PREFAB] [#tag...] [PROP=EXPR...]", b"template; redefining does not change living entities"),
     r(b"spawn", 0, b"spawn [NAME] [from PREFAB] [#tag...] [PROP=EXPR...]", b"creates an entity"),
+    r(b"func", 0, b"func NAME(A, B...) { STATEMENTS return E; }", b"your own function, for rules and assets; self and other are its caller's. Redefining changes everything that uses it"),
     r(b"rule", 0, b"rule NAME on EVENT [when EXPR] { STATEMENTS }", b"adds or replaces; may span lines"),
     r(b"unrule", 0, b"unrule NAME", b"removes a rule"),
     r(b"rules", 0, b"rules [NAME]", b"prints rule sources"),
     r(b"do", 0, b"do STATEMENTS", b"runs statements once, now"),
     r(b"eval", 0, b"eval EXPR[, EXPR...]", b"prints values"),
     r(b"expect", 0, b"expect EXPR", b"ok if it is not 0, else err expect_failed with both sides"),
-    r(b"press", 0, b"press KEY [TICKS]", b"holds a key, for ever or for so many ticks"),
-    r(b"release", 0, b"release KEY", b"lets a key go"),
+    r(b"press", 0, b"press KEY [TICKS] [by PLAYER]", b"holds a key, for ever or for so many ticks; for everyone if no player is given"),
+    r(b"release", 0, b"release KEY [by PLAYER]", b"lets a key go"),
     r(b"step", 0, b"step [N] [until EXPR]", b"runs ticks; prints events"),
     r(b"state", 0, b"state [@e|#tag]", b"entities with what differs from their prefab"),
     r(b"get", 0, b"get @e", b"every property of one entity"),
@@ -373,6 +376,13 @@ pub static COMMAND: [Row; 38] = [
     r(b"map", 0, b"map xz|xy X Y W H CELL", b"text map around a point, straight down or from the front"),
     r(b"shot", 0, b"shot FILE.png [W H]", b"camera view as an image"),
     r(b"ray", 0, b"ray X Y Z DX DY DZ", b"first collider hit"),
+    r(b"follow", 0, b"follow @e X Y Z | off", b"moves only the camera of look and shot: from this offset, at the entity. No part of the game, so each player has their own"),
+    r(b"open", 0, b"open FILE.rw", b"starts anew with this game: Custom/*.rw, the file, then Custom/ITS_NAME/*.rw"),
+    r(b"custom", 0, b"custom [FOLDER]", b"attaches a folder of your own funcs, assets and rules and loads it; alone, lists it"),
+    r(b"source", 0, b"source [FILE]", b"the engine's own code and documents, to read only"),
+    r(b"host", 0, b"host PORT PLAYERS [DELAY]", b"shares this game and waits for the others; you are player 1. help network"),
+    r(b"join", 0, b"join ADDRESS:PORT", b"takes over a shared game, as the next player"),
+    r(b"leave", 0, b"leave", b"ends sharing; the game goes on alone"),
     r(b"check", 0, b"check", b"warns of dead signals, tags that nothing has, names not alive now, and self without a tag"),
     r(b"save", 0, b"save NAME", b"keeps the whole state in memory"),
     r(b"load", 0, b"load NAME", b"returns to a saved state"),
@@ -390,6 +400,7 @@ pub static SYNTAX: &[&[u8]] = &[
     b"VECTOR pos vel size off, and world.gravity cam look sun take 3 values: self.vel = 0, 5, 0",
     b"STATEMENT PLACE = E;  PLACE += E;  (also -= *= /=)  let x = E;  FUNC(...);  { ... }",
     b"STATEMENT if E { } else { }   while E { }   for e in #tag { }   return;",
+    b"FUNC func heal(e, n) { e.hp = min(e.hp + n, 10); return e.hp; }   then heal(self, 2); or let h = heal(self, 2);",
     b"STATEMENT log(\"text\", E, ...);  end(\"text\");",
     b"ORDER in a tick: keys, on tick, due signals, physics, hit and leave, ttl, destroy. Rules run in the order they were added.",
     b"NUMBERS are fixed point with 16 fraction bits. The same input always gives the same hash.",
@@ -419,6 +430,19 @@ pub static ASSETS: &[&[u8]] = &[
     b"CHECK asset NAME, then asset NAME FILE.png and look at it",
 ];
 
+pub static NETWORK: &[&[u8]] = &[
+    b"IDEA all machines run the same ticks from the same state. Only key moves travel, so rules need nothing special.",
+    b"RULES give each hero player=1, player=2...; key() and on press then hear that player only. An entity with player=0 hears everyone.",
+    b"TRY ALONE press right 30 by 2",
+    b"HOST load the game, then: host 7777 2. It returns once all have joined. DELAY (3) is how many ticks a move waits; raise it for slow lines.",
+    b"JOIN join 192.168.0.5:7777 replaces your state by the host's. The reply says which player you are.",
+    b"THEN press, release and step work as before, for your player. A tick runs when everyone's moves for it are in, so all must keep stepping.",
+    b"THEN anything that only looks also works, on a copy. What changes the game is refused, since the others would not see it.",
+    b"CAMERA follow @me 0 4 8 is yours alone; world.cam is everyone's",
+    b"ERRORS waiting: nobody moved for 30 s, step again. peer_left: the session ended, or a player's keys were let go. desync: states differ, host again.",
+    b"SAFETY no encryption and no password: use it on a local network or a VPN. What arrives can only move keys, or before the start build a game.",
+];
+
 pub static ERRORS: &[&[u8]] = &[
     b"bad_command unknown first word",
     b"bad_syntax the parser wanted what hint says",
@@ -431,6 +455,13 @@ pub static ERRORS: &[&[u8]] = &[
     b"div_zero division or remainder by 0",
     b"budget more than 200000 operations in one rule run or 100 million in one asset, or 4096 entities, or 10000 events in one tick",
     b"expect_failed the expression was 0",
+    b"in_session others share this game; only press, release, step and looking work until leave",
+    b"waiting the other players have not stepped yet; step again",
+    b"peer_left the connection closed",
+    b"desync the machines' states differ",
+    b"bad_file it can't be read or written, or commands in it failed; lines that start with `at` say where",
+    b"no_host the engine alone has no files and no network",
+    b"bad_net no connection, or no RattleEngine at the other end",
     b"ended end() ran; load a save, reset or raw over 0",
 ];
 

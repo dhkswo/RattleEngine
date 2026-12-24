@@ -20,8 +20,10 @@ rm -rf build/compare; mkdir -p build/compare
 
 # Custom folders. The stage 0 build reads the names of a folder's files from `.names`.
 cp -r examples/Custom build/compare/
-for folder in build/compare/Custom build/compare/Custom/*/; do ls "$folder" > "$folder/.names"; done
-commands='open games/tag.rw\ncustom\npress dash by 1\nstep 60\nstate\nopen nothing.rw\nsource AGENTS.md\n'
+own=(engine/src app/src docs games .)
+trap 'rm -f "${own[@]/%//.names}"' EXIT
+for folder in build/compare/Custom build/compare/Custom/*/ "${own[@]}"; do ls "$folder" > "$folder/.names"; done
+commands='open games/tag.rw\ncustom\npress dash by 1\nstep 60\nstate\nopen nothing.rw\nsource AGENTS.md\nsource\n'
 for build in rattle rustc; do
   printf "$commands" | "${!build}" --custom build/compare/Custom > "build/compare/custom.$build"
 done

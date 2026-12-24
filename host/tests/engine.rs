@@ -20,6 +20,13 @@ fn feed(e: &mut Engine, script: &str) -> Vec<(bool, String)> {
     replies
 }
 
+// A dump, whose last line is only its reply.
+fn rebuild(e: &mut Engine, dump: &str) {
+    for (ok, text) in feed(e, dump.trim_end().rsplit_once('\n').unwrap().0) {
+        assert!(ok, "{text}");
+    }
+}
+
 fn good(e: &mut Engine, script: &str) -> String {
     let all = feed(e, script);
     for (ok, text) in &all {
@@ -235,7 +242,7 @@ fn textures() {
     assert!(before == e.run(b"shot a.png 40 40").file);
     let dump = good(&mut e, "dump");
     let mut f = Engine::new();
-    feed(&mut f, &dump);
+    rebuild(&mut f, &dump);
     assert!(before == f.run(b"shot a.png 40 40").file);
     assert!(e.run(b"asset t t.png").file.starts_with(b"\x89PNG"));
     // The example that `help assets` gives has to work.
@@ -259,7 +266,7 @@ fn models_and_anims() {
     let fading = good(&mut e, "dump");
     good(&mut e, "step 40\nexpect @a.phase == 1\nexpect @a.mix == 1");
     let mut f = Engine::new();
-    feed(&mut f, &fading);
+    rebuild(&mut f, &fading);
     good(&mut f, "step 40");
     assert_eq!(e.world.hash(), f.world.hash());
     assert!(e.run(b"shot a.png 64 64").file == f.run(b"shot a.png 64 64").file);
@@ -311,7 +318,7 @@ fn sounds_and_tunes() {
     let file = e.run(b"mix a.wav").file;
     assert!(file.starts_with(b"RIFF") && file.len() == 44 + 90 * 22050 / 60 * 4);
     let mut f = Engine::new();
-    feed(&mut f, &good(&mut e, "dump"));
+    rebuild(&mut f, &good(&mut e, "dump"));
     assert_eq!(e.world.hash(), f.world.hash());
     assert!(f.run(b"mix a.wav").file == file);
     // A new version of a sound is heard in the tunes that use it.
@@ -334,7 +341,7 @@ fn keys_have_players() {
     good(&mut e, "step 20\nexpect @blue.vel.x == 0\npress jump by 1\nstep 5\nexpect @red.pos.y > 0.6\nexpect @blue.pos.y < 0.5");
     good(&mut e, "press jump\nstep 5\nexpect @blue.pos.y > 0.6");
     let mut f = Engine::new();
-    feed(&mut f, &held);
+    rebuild(&mut f, &held);
     good(&mut f, "step 20\npress jump by 1\nstep 5\npress jump\nstep 5");
     assert_eq!(e.world.hash(), f.world.hash());
     err(&mut e, "press jump by 9", "bad_value");
@@ -361,7 +368,7 @@ fn funcs() {
     good(&mut e, "func twice(x) { return x * 3; }\nstep 1\nexpect $n == 37\nfunc shade(a) { return blend(0, 0xffffff, a); }");
     assert!(e.run(b"asset t a.png").file != old);
     let mut f = Engine::new();
-    feed(&mut f, &good(&mut e, "dump"));
+    rebuild(&mut f, &good(&mut e, "dump"));
     good(&mut e, "step 5");
     good(&mut f, "step 5");
     assert_eq!(e.world.hash(), f.world.hash());

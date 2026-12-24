@@ -1178,6 +1178,7 @@ impl Engine {
                 return Err(fail(b"name_taken", 0, &f.name, b"raw func is for dumps"));
             }
             w.funcs.push(f);
+            return Ok(());
         } else if eq(&what, b"play") {
             let tick = literal(p)? >> 16;
             let asset = p.audio(w)?;

@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
+use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BROWSEINFOW, ShellExecuteW, SHBrowseForFolderW, SHGetPathFromIDListW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::chat::{self, Agent, Chat, Settings};
@@ -50,6 +50,19 @@ const REDO: usize = 18;
 const LIST: usize = 20;
 const PROPS: usize = 21;
 const VALUE: usize = 22;
+const FILES: usize = 23;
+const ASSETS: usize = 24;
+const TAB_LOG: usize = 50;
+const TAB_FILES: usize = 51;
+const TAB_ASSETS: usize = 52;
+const TAB_PROPS: usize = 53;
+const TROUBLE: usize = 54;
+const CLEAR: usize = 55;
+const OPEN_FILE: usize = 56;
+const NEW: usize = 57;
+const NOTEPAD: usize = 58;
+const LISTEN: usize = 59;
+const USE: usize = 60;
 const SEND: usize = 30;
 const STOP: usize = 31;
 const FRESH: usize = 32;
@@ -214,10 +227,11 @@ pub fn main(game: Option<String>) {
         InitCommonControlsEx(&controls);
         for (name, procedure) in [
             ("RattleMain", main_window as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
-            ("RattleView", view_window), ("RattleChat", chat_window), ("RattleSettings", settings_window),
+            ("RattleView", view_window), ("RattlePicture", picture_window), ("RattleChat", chat_window), ("RattleSettings", settings_window),
         ] {
             let name = wide(name);
             let mut class: WNDCLASSW = zeroed();
+            class.style = CS_HREDRAW | CS_VREDRAW;
             class.lpfnWndProc = Some(procedure);
             class.hInstance = instance;
             class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
@@ -234,7 +248,7 @@ pub fn main(game: Option<String>) {
         let view = make.control(main, "RattleView", "", 0, 0);
         let names = [
             ("열기", OPEN), ("▶ 실행", PLAY), ("일시정지", RUN), ("한 틱", STEP), ("선택", SELECT), ("이동", MOVE), ("회전", TURN), ("크기", SIZE),
-            ("맞춤", SNAP), ("게임 카메라", GAME_VIEW), ("+ 추가", THINGS), ("되돌리기", UNDO), ("다시", REDO), ("AI 대화", CHAT), ("쉬핑으로 보기", SHIP),
+            ("맞춤", SNAP), ("게임 카메라", GAME_VIEW), ("+ 추가", THINGS), ("되돌리기", UNDO), ("다시", REDO), ("쉬핑으로 보기", SHIP),
             ("exe로 내보내기", EXPORT), ("설정", SETTINGS),
         ];
         let buttons = names.iter().map(|(t, id)| make.button(main, t, *id)).collect();
@@ -245,10 +259,10 @@ pub fn main(game: Option<String>) {
         SendMessageW(command, WM_SETFONT, mono as usize, 1);
         SendMessageW(command, EM_SETCUEBANNER, 1, wide("엔진 명령을 적고 Enter (예: help)").as_ptr() as LPARAM);
 
-        let docks = make_docks(&make, main, dpi);
+        let docks = make_docks(&make, main, dpi, &settings.read("layout.txt"));
         SendMessageW(docks.editor, WM_SETFONT, mono as usize, 1);
 
-        let talk = make.window("RattleChat", "AI 대화", s(820), s(720));
+        let talk = make.control(main, "RattleChat", "", WS_CLIPCHILDREN, 0);
         let told = make.many_lines(talk, true);
         let ask = make.many_lines(talk, false);
         let talk_buttons = vec![make.button(talk, "보내기", SEND), make.button(talk, "멈추기", STOP), make.button(talk, "새 대화", FRESH),
@@ -398,53 +412,38 @@ fn physical(code: usize) -> Option<&'static str> {
 
 fn arrange_main() {
     close_editor(true);
-    let Some((main, view, buttons, status, log, command, dpi, bare, docks)) = with(|u| {
-        let d = &u.docks;
-        (u.main, u.view, u.buttons.clone(), u.status, u.log, u.command, u.dpi, u.shipping, [d.search, d.list, d.title, d.props_list, d.meaning])
-    }) else {
+    let Some((main, view, dpi, bare, buttons)) = with(|u| (u.main, u.view, u.dpi, u.shipping, u.buttons.clone())) else {
         return;
     };
     unsafe {
         let mut r: RECT = zeroed();
         GetClientRect(main, &mut r);
         let s = |n: i32| n * dpi / 96;
-        for w in buttons.iter().chain([&status, &log, &command]).chain(&docks) {
-            ShowWindow(*w, if bare { SW_HIDE } else { SW_SHOWNA });
+        // Everything but the picture goes when the game is shown as it ships. `arrange_docks` hides what isn't on top.
+        let mut child = GetWindow(main, GW_CHILD);
+        let editor = with(|u| u.docks.editor).unwrap_or(null_mut());
+        while !child.is_null() {
+            if child != view && child != editor && (bare || GetWindowLongPtrW(child, GWLP_ID) < TAB_LOG as isize && GetWindowLongPtrW(child, GWLP_ID) > 0) {
+                ShowWindow(child, if bare { SW_HIDE } else { SW_SHOWNA });
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
         }
         if bare {
             place(view, 0, 0, r.right, r.bottom);
         } else {
             // Files and playing at the left, tools next to them, and what opens other windows at the right.
-            let widths = [52, 92, 76, 56, 50, 50, 50, 50, 50, 88, 64, 72, 48, 72, 100, 108, 52];
-            let gaps = [14, 3, 3, 14, 3, 3, 3, 14, 3, 14, 3, 3, 0, 3, 3, 3, 0];
+            let widths = [52, 92, 76, 56, 50, 50, 50, 50, 50, 88, 64, 72, 48, 100, 108, 52];
+            let gaps = [14, 3, 3, 14, 3, 3, 3, 14, 3, 14, 3, 3, 0, 3, 3, 0];
             let mut x = s(8);
             for (i, b) in buttons.iter().enumerate() {
                 if i == 13 {
-                    let rest: i32 = (13..17).map(|k| widths[k] + gaps[k]).sum();
+                    let rest: i32 = (13..16).map(|k| widths[k] + gaps[k]).sum();
                     x = (r.right - s(rest + 8)).max(x + s(14));
                 }
                 place(*b, x, s(7), s(widths[i]), s(28));
                 x += s(widths[i] + gaps[i]);
             }
-            let (top, gap) = (s(42), s(4));
-            let (left, right, low) = (s(230).min(r.right / 4), s(310).min(r.right / 3), s(190).min(r.bottom / 3));
-            let high = r.bottom - top - gap;
-            place(docks[0], gap, top, left - gap, s(24));
-            place(docks[1], gap, top + s(28), left - gap, high - s(28));
-            let x = left + gap;
-            let width = r.right - left - right - gap * 2;
-            place(view, x, top, width, r.bottom - top - low);
-            let y = r.bottom - low;
-            place(status, x + s(4), y + s(5), width - s(8), s(20));
-            place(log, x, y + s(27), width, low - s(27) - s(32));
-            place(command, x, r.bottom - s(28), width, s(24));
-            let x = r.right - right;
-            place(docks[2], x + s(6), top + s(4), right - s(10), s(20));
-            place(docks[3], x, top + s(28), right - gap, high - s(28) - s(44));
-            place(docks[4], x + s(6), r.bottom - s(42), right - s(10), s(38));
-            for (list, column, width) in [(docks[1], 0, left - gap - s(20)), (docks[3], 0, s(110)), (docks[3], 1, right - gap - s(130))] {
-                SendMessageW(list, LVM_SETCOLUMNWIDTH, column, width as isize);
-            }
+            arrange_docks(&r);
         }
         GetClientRect(view, &mut r);
         with(|u| *lock(&u.shared.size) = (r.right.max(0) as usize, r.bottom.max(0) as usize));
@@ -482,8 +481,8 @@ fn ship(on: bool) {
 }
 
 fn refresh_status() {
-    let Some((shared, chat, status, log, run, main, packed)) = with(|u| {
-        (u.shared.clone(), u.chat.clone(), u.status, u.log, u.buttons[2], u.main, u.packed)
+    let Some((shared, chat, status, run, main, packed)) = with(|u| {
+        (u.shared.clone(), u.chat.clone(), u.status, u.buttons[2], u.main, u.packed)
     }) else {
         return;
     };
@@ -508,7 +507,7 @@ fn refresh_status() {
     set_text(run, if playing && !s.running && !s.over { "계속" } else { "일시정지" });
     set_text(main, &if s.game.is_empty() { "RattleStudio".to_string() } else { format!("RattleStudio - {}", s.game) });
     let news = std::mem::take(&mut *lock(&shared.log));
-    append(log, &news);
+    add_log(&news);
     if let Some(chat) = chat {
         refresh_talk(&chat);
     }
@@ -528,6 +527,9 @@ unsafe extern "system" fn main_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
             }
             WM_TIMER => refresh_status(),
             WM_NOTIFY => return notified(b),
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE if pull(w, m, b) => {}
+            WM_SETCURSOR if a as HWND == w && pull(w, m, b) => return 1,
+            WM_COMMAND if a >> 16 == EN_CHANGE as usize && with(|u| u.docks.filter == b as HWND) == Some(true) => filter_log(),
             WM_COMMAND if a & 0xffff == VALUE && a >> 16 == EN_KILLFOCUS as usize => close_editor(true),
             WM_COMMAND if a >> 16 == 0 && b != 0 => press(a & 0xffff),
             WM_DESTROY => PostQuitMessage(0),
@@ -538,7 +540,7 @@ unsafe extern "system" fn main_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
 }
 
 fn press(id: usize) {
-    let Some((shared, main, view, talk, settings, ask)) = with(|u| (u.shared.clone(), u.main, u.view, u.talk, u.settings, u.ask)) else { return };
+    let Some((shared, main, view, settings)) = with(|u| (u.shared.clone(), u.main, u.view, u.settings)) else { return };
     if pressed(&shared, main, id) {
         return;
     }
@@ -556,11 +558,6 @@ fn press(id: usize) {
             STEP => shared.send(Input::Step),
             RESTART => shared.send(Input::Restart),
             SHIP => return ship(true),
-            CHAT => {
-                front(talk);
-                SetFocus(ask);
-                return;
-            }
             SETTINGS => return front(settings),
             EXPORT => export(main, &shared),
             _ => return,
@@ -628,6 +625,36 @@ fn export(main: HWND, shared: &Shared) {
     }
 }
 
+// Draws a picture into a place that is given as left, top, width, height.
+fn stretch(dc: HDC, f: &play::Frame, to: RECT) {
+    unsafe {
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = f.width as i32;
+        info.bmiHeader.biHeight = -(f.height as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 24;
+        SetStretchBltMode(dc, HALFTONE);
+        let bits = f.bgr.as_ptr() as *const c_void;
+        StretchDIBits(dc, to.left, to.top, to.right, to.bottom, 0, 0, f.width as i32, f.height as i32, bits, &info, DIB_RGB_COLORS, SRCCOPY);
+    }
+}
+
+unsafe extern "system" fn picture_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    unsafe {
+        if m != WM_PAINT {
+            return DefWindowProcW(w, m, a, b);
+        }
+        let mut p: PAINTSTRUCT = zeroed();
+        let dc = BeginPaint(w, &mut p);
+        let mut r: RECT = zeroed();
+        GetClientRect(w, &mut r);
+        picture_window_paint(dc, &r);
+        EndPaint(w, &p);
+        0
+    }
+}
+
 unsafe extern "system" fn view_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     unsafe {
         match m {
@@ -641,15 +668,7 @@ unsafe extern "system" fn view_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
                     if f.bgr.is_empty() {
                         FillRect(dc, &r, GetStockObject(BLACK_BRUSH) as HBRUSH);
                     } else {
-                        let mut info: BITMAPINFO = zeroed();
-                        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-                        info.bmiHeader.biWidth = f.width as i32;
-                        info.bmiHeader.biHeight = -(f.height as i32);
-                        info.bmiHeader.biPlanes = 1;
-                        info.bmiHeader.biBitCount = 24;
-                        SetStretchBltMode(dc, HALFTONE);
-                        let (from, bits) = ((f.width as i32, f.height as i32), f.bgr.as_ptr() as *const c_void);
-                        StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, from.0, from.1, bits, &info, DIB_RGB_COLORS, SRCCOPY);
+                        stretch(dc, &f, r);
                     }
                 }
                 edge(dc, &r);
@@ -812,6 +831,26 @@ unsafe extern "system" fn chat_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
                 {
                     let (wide, high) = ((b & 0xffff) as i32, (b >> 16 & 0xffff) as i32);
                     let s = |n: i32| n * dpi / 96;
+                    if wide < s(560) {
+                        // Beside the picture: the AIs above, then their words, and the person's below.
+                        place(who, s(4), s(4), wide - s(90), s(76));
+                        place(buttons[3], wide - s(80), s(4), s(76), s(26));
+                        place(buttons[4], wide - s(80), s(33), s(76), s(26));
+                        place(buttons[6], s(4), s(90), s(30), s(20));
+                        place(name, s(34), s(86), s(84), s(24));
+                        place(buttons[7], s(124), s(90), s(30), s(20));
+                        place(role, s(154), s(86), wide - s(240), s(24));
+                        place(buttons[5], wide - s(80), s(85), s(76), s(26));
+                        place(told, s(4), s(116), wide - s(8), high - s(226));
+                        place(ask, s(4), high - s(104), wide - s(8), s(68));
+                        for (i, button) in buttons.iter().take(3).enumerate() {
+                            place(*button, s(4) + i as i32 * s(84), high - s(30), s(80), s(26));
+                        }
+                        // It was filled while it had no room, and stands past its text.
+                        SendMessageW(told, EM_LINESCROLL, 0, -100_000);
+                        SendMessageW(told, EM_SCROLLCARET, 0, 0);
+                        return 0;
+                    }
                     let left = s(168);
                     place(who, s(8), s(8), left - s(16), high - s(54));
                     place(buttons[3], s(8), high - s(38), s(74), s(30));

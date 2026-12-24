@@ -25,6 +25,7 @@ pub enum Input {
     Step,
     Restart,
     Edit(Edit),
+    Look(String), // at an asset
     Debug(bool),
     Quit,
 }
@@ -56,6 +57,7 @@ pub struct Shared {
     pub frame: Mutex<Frame>,
     pub status: Mutex<Status>,
     pub scene: Mutex<Scene>,
+    pub preview: Mutex<crate::assets::Preview>,
     pub log: Mutex<String>, // new lines for the window to take
     pub audio: Mutex<VecDeque<Vec<i16>>>, // a tick of left, right each
     pub size: Mutex<(usize, usize)>, // of the view on screen
@@ -78,6 +80,7 @@ impl Shared {
             frame: Mutex::default(),
             status: Mutex::default(),
             scene: Mutex::default(),
+            preview: Mutex::default(),
             log: Mutex::default(),
             audio: Mutex::default(),
             size: Mutex::new((960, 540)),
@@ -436,6 +439,7 @@ impl Game {
                 self.running = false;
                 self.one(app);
             }
+            Input::Look(key) => *lock(&self.shared.preview) = crate::assets::look(app, &key),
             Input::Edit(edit) => {
                 let size = *lock(&self.shared.size);
                 if self.editor.edit(app, edit, size.0.max(1) as f64 / size.1.max(1) as f64) {

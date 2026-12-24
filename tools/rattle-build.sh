@@ -21,6 +21,11 @@ if [ ! -x "$rattle/build/cargo/release/antt" ]; then
   )
 fi
 
+# Stage 0 refuses a few parts of the standard library, so one file of the app has a simpler stand-in.
+mkdir -p build/app
+cp app/src/*.rt build/app/
+cp tools/stage0/*.rt build/app/
+
 {
   earlier=
   for crate in core os access heap global alloc std; do
@@ -28,11 +33,11 @@ fi
     earlier+=" $crate"
   done
   echo "engine $root/engine/src/lib.rt alloc global"
-  echo "app $root/app/src/main.rt std engine"
+  echo "app $root/build/app/main.rt std engine"
 } > build/crates
 
 # Forget what came from older sources of this project.
-now=$(cat engine/src/*.rt app/src/*.rt | sha256sum)
+now=$(cat engine/src/*.rt build/app/*.rt | sha256sum)
 if [ "$now" != "$(cat "$work/ours" 2> /dev/null)" ] && [ -e "$work/Crate_engine" ]; then
   first=$(head -c 200 "$work/Crate_engine" | sed -En '1s/^[^=]*= \[\]; count = ([0-9]+).*/\1/p')
   (

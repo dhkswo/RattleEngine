@@ -66,7 +66,7 @@ fn main() {
     let app = inline("../app/src", "main.rt").replace("use engine::", "use rattle_engine::");
     fs::write(Path::new(&dir).join("app.rs"), app).unwrap();
     // The same modules without `main`, for the studio.
-    let modules: String = ["session", "files", "mcp"].iter().map(|m| format!("mod {m} {{\n{}}}\n", read(&format!("../app/src/{m}.rt")))).collect();
+    let modules: String = ["system", "session", "files", "mcp"].iter().map(|m| format!("mod {m} {{\n{}}}\n", read(&format!("../app/src/{m}.rt")))).collect();
     let modules = (modules + &format!("mod library {{\n{}}}\n", library())).replace("use engine::", "use rattle_engine::");
     fs::write(Path::new(&dir).join("modules.rs"), modules).unwrap();
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {

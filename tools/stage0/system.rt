@@ -1,0 +1,19 @@
+// app/src/system.rt for the build with Rattle's stage 0, which refuses the library's folders and host names.
+use std::net::TcpStream;
+
+// Reads the names from the file `.names` in the folder: ls FOLDER > FOLDER/.names
+pub fn names_in(folder: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(bytes) = std::fs::read(&format!("{folder}/.names")) {
+        for name in String::from_utf8_lossy(&bytes).lines() {
+            names.push(String::from(name));
+        }
+    }
+    names.sort();
+    names
+}
+
+// Addresses in numbers never come here.
+pub fn dial(_address: &str) -> Option<TcpStream> {
+    None
+}

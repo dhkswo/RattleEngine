@@ -1,0 +1,21 @@
+// What stage 0 of Rattle's compiler can't build yet: folders and host names. tools/stage0/system.rt stands in for this file there.
+use std::net::TcpStream;
+
+// The names in a folder, sorted.
+pub fn names_in(folder: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries {
+            if let Ok(e) = entry {
+                names.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+// Connects to NAME:PORT.
+pub fn dial(address: &str) -> Option<TcpStream> {
+    TcpStream::connect(address).ok()
+}

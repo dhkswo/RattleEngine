@@ -5,6 +5,7 @@
 //   Exit status: 0, or 1 if any command failed.
 #![dialect(Rust)]
 
+mod system;
 mod session;
 mod files;
 mod library;

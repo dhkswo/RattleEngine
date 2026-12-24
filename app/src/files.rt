@@ -1,6 +1,7 @@
 // Commands that read files: open, custom, source. Also writes what the engine gives to be written.
 // Custom is a folder of the user's own .rw files. They are loaded on top of the engine, which itself can't be changed.
 
+use crate::system::names_in;
 use engine::engine::{Engine, Reply};
 use engine::lexer::depth;
 use engine::text::{eq, Out};
@@ -37,21 +38,11 @@ fn text(word: &[u8]) -> String {
 
 // The .rw files of a folder, by name.
 fn scripts(folder: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(folder) {
-        for entry in entries {
-            if let Ok(e) = entry {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".rw") {
-                    names.push(name);
-                }
-            }
-        }
-    }
-    names.sort();
     let mut out = Vec::new();
-    for name in names {
-        out.push(format!("{folder}/{name}"));
+    for name in names_in(folder) {
+        if name.ends_with(".rw") {
+            out.push(format!("{folder}/{name}"));
+        }
     }
     out
 }

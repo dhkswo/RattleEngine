@@ -1,6 +1,8 @@
 // The engine's own files, to read only. The rustc build has them inside the program (host/build.rs replaces this
 // module); this one reads them from the folder that holds the repository.
 
+use crate::system::names_in;
+
 const FOLDERS: [&str; 5] = ["engine/src", "app/src", "docs", "games", "."];
 
 fn fits(folder: &str, name: &str) -> bool {
@@ -10,14 +12,9 @@ fn fits(folder: &str, name: &str) -> bool {
 pub fn names() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for folder in FOLDERS {
-        if let Ok(entries) = std::fs::read_dir(folder) {
-            for entry in entries {
-                if let Ok(e) = entry {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if fits(folder, &name) {
-                        out.push(if folder == "." { name } else { format!("{folder}/{name}") });
-                    }
-                }
+        for name in names_in(folder) {
+            if fits(folder, &name) {
+                out.push(if folder == "." { name } else { format!("{folder}/{name}") });
             }
         }
     }

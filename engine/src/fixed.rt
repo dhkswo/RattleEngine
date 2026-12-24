@@ -9,6 +9,8 @@ pub const LIMIT: i64 = 70368744177664; // 2^46
 pub fn clamp(v: i64, lo: i64, hi: i64) -> i64
     ensures bounds { lo ≤ℤ hi → (lo ≤ℤ result × result ≤ℤ hi) }
     ensures keeps { (lo ≤ℤ v × v ≤ℤ hi) → result ≡ v }
+    ensures below { v <ℤ lo → result ≡ lo }
+    ensures above { lo ≤ℤ v → hi <ℤ v → result ≡ hi }
 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
@@ -45,19 +47,28 @@ pub fn max(a: i64, b: i64) -> i64
 }
 
 // Truncates toward zero, so decaying values reach 0.
-pub fn mul(a: i64, b: i64) -> i64 {
+#[total]
+pub fn mul(a: i64, b: i64) -> i64
+    ensures bounds { pos 0 -ℤ pos 140737488355328 ≤ℤ result × result ≤ℤ pos 140737488355328 }
+{
     a.saturating_mul(b) / ONE
 }
 
 // b == 0 gives 0. Callers that must report it test b first.
-pub fn div(a: i64, b: i64) -> i64 {
+#[total]
+pub fn div(a: i64, b: i64) -> i64
+    ensures bounds { pos 0 -ℤ pos 70368744177664 ≤ℤ result × result ≤ℤ pos 70368744177664 }
+    ensures zero { b ≡ pos 0 → result ≡ pos 0 }
+{
     if b == 0 {
         return 0;
     }
     limit(clamp(a, -LIMIT, LIMIT).saturating_mul(ONE) / b)
 }
 
-pub fn floor(v: i64) -> i64 {
+#[total]
+pub fn floor(v: i64) -> i64
+{
     v & !(ONE - 1)
 }
 
@@ -87,8 +98,21 @@ pub fn sqrt(v: i64) -> i64 {
     if v >= LIMIT { isqrt(v) << 8 } else { isqrt(v << 16) }
 }
 
+// One step of Horner's rule in Q30. On its own, so that a proof has one product to look at.
+#[total]
+fn rise(c: i64, s: i64, f: i64) -> i64
+    requires c { pos 0 ≤ℤ c × c ≤ℤ pos 1073741824 }
+    requires s { pos 0 ≤ℤ s × s ≤ℤ pos 1073741824 }
+    requires f { pos 0 ≤ℤ f × f <ℤ pos 1073741824 }
+    ensures bounds { c ≤ℤ result × result ≤ℤ c +ℤ s }
+{
+    c + ((s * f) >> 30)
+}
+
 // 2^x. Horner's rule in Q30 for the fraction, error < 2^-16 of the value.
-pub fn exp2(x: i64) -> i64 {
+#[total]
+pub fn exp2(x: i64) -> i64
+{
     let whole = x >> 16;
     if whole >= 30 {
         return LIMIT;
@@ -98,16 +122,38 @@ pub fn exp2(x: i64) -> i64 {
     }
     let f = (x & (ONE - 1)) << 14;
     let mut s = 1431680i64;
-    s = 10327387 + ((s * f) >> 30);
-    s = 59597073 + ((s * f) >> 30);
-    s = 257941248 + ((s * f) >> 30);
-    s = 744261118 + ((s * f) >> 30);
-    s = (1i64 << 30) + ((s * f) >> 30);
+    s = rise(10327387, s, f);
+    s = rise(59597073, s, f);
+    s = rise(257941248, s, f);
+    s = rise(744261118, s, f);
+    s = rise(1i64 << 30, s, f);
     if whole >= 14 { s << (whole - 14) } else { s >> (14 - whole) }
 }
 
+// x * x in Q30, for |x| <= pi/2.
+#[total]
+fn square(x: i64) -> i64
+    requires { pos 0 -ℤ pos 1686629700 ≤ℤ x × x ≤ℤ pos 1686629700 }
+    ensures bounds { pos 0 ≤ℤ result × result ≤ℤ pos 3221225472 }
+{
+    (x * x) >> 30
+}
+
+// One step of the series: 1 - x2 * s / n in Q30.
+#[total]
+fn fall(x2: i64, s: i64, n: i64) -> i64
+    requires x2 { pos 0 ≤ℤ x2 × x2 ≤ℤ pos 3221225472 }
+    requires s { pos 0 ≤ℤ s × s ≤ℤ pos 1073741824 }
+    requires n { pos 6 ≤ℤ n }
+    ensures bounds { pos 0 ≤ℤ result × result ≤ℤ pos 1073741824 }
+{
+    (1i64 << 30) - ((x2 * s) >> 30) / n
+}
+
 // Degrees in, value out. Taylor series in Q30, error < 2^-16.
-pub fn sin(degrees: i64) -> i64 {
+#[total]
+pub fn sin(degrees: i64) -> i64
+{
     let turn = 360 * ONE;
     let mut d = degrees % turn;
     if d > 180 * ONE {
@@ -121,17 +167,18 @@ pub fn sin(degrees: i64) -> i64 {
         d = -180 * ONE - d;
     }
     let x = d * 18740330 / 65536; // pi/180 in Q30
-    let x2 = (x * x) >> 30;
-    let one = 1i64 << 30;
-    let mut s = one - x2 / 110;
-    s = one - ((x2 * s) >> 30) / 72;
-    s = one - ((x2 * s) >> 30) / 42;
-    s = one - ((x2 * s) >> 30) / 20;
-    s = one - ((x2 * s) >> 30) / 6;
+    let x2 = square(x);
+    let mut s = (1i64 << 30) - x2 / 110;
+    s = fall(x2, s, 72);
+    s = fall(x2, s, 42);
+    s = fall(x2, s, 20);
+    s = fall(x2, s, 6);
     (((x * s) >> 30) + 8192) >> 14
 }
 
-pub fn cos(degrees: i64) -> i64 {
+#[total]
+pub fn cos(degrees: i64) -> i64
+{
     sin(degrees % (360 * ONE) + 90 * ONE)
 }
 
@@ -171,7 +218,9 @@ pub fn atan2(y0: i64, x0: i64) -> i64 {
 
 pub type V3 = [i64; 3];
 
-pub fn dot(a: V3, b: V3) -> i64 {
+#[total]
+pub fn dot(a: V3, b: V3) -> i64
+{
     mul(a[0], b[0]) + mul(a[1], b[1]) + mul(a[2], b[2])
 }
 
@@ -184,7 +233,9 @@ pub fn along(a: V3, b: V3, k: i64) -> V3 {
     [limit(a[0] + mul(b[0], k)), limit(a[1] + mul(b[1], k)), limit(a[2] + mul(b[2], k))]
 }
 
-pub fn cross(a: V3, b: V3) -> V3 {
+#[total]
+pub fn cross(a: V3, b: V3) -> V3
+{
     [
         mul(a[1], b[2]) - mul(a[2], b[1]),
         mul(a[2], b[0]) - mul(a[0], b[2]),

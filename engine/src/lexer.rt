@@ -1,0 +1,137 @@
+// Bytes to tokens. One lexer serves commands, expressions and rules.
+
+use alloc::vec::Vec;
+
+use crate::text::{fail, is_digit, is_name, parse_number, part, Fail};
+
+pub const T_END: u8 = 0;
+pub const T_NUM: u8 = 1; // n = fixed point
+pub const T_NAME: u8 = 2;
+pub const T_AT: u8 = 3; // @name or @12; a..b leaves out the mark
+pub const T_TAG: u8 = 4; // #name
+pub const T_GLOBAL: u8 = 5; // $name
+pub const T_TEXT: u8 = 6; // "..."; a..b leaves out the quotes
+pub const T_SIGN: u8 = 7; // n = first byte, or first + 256 * second
+
+#[derive(Clone, Copy)]
+pub struct Token {
+    pub kind: u8,
+    pub a: usize,
+    pub b: usize,
+    pub n: i64,
+}
+
+fn name_end(t: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < t.len() && is_name(t[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn mark_kind(b: u8) -> u8 {
+    if b == 64 {
+        T_AT
+    } else if b == 35 {
+        T_TAG
+    } else if b == 36 {
+        T_GLOBAL
+    } else {
+        0
+    }
+}
+
+fn is_sign(b: u8) -> bool {
+    let all = b"+-*/%=<>!&|(){},;.";
+    let mut i = 0;
+    while i < all.len() {
+        if all[i] == b {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Two-byte signs: == != <= >= && || += -= *= /=
+fn pairs(a: u8, b: u8) -> bool {
+    if b == 61 {
+        return a == 61 || a == 33 || a == 60 || a == 62 || a == 43 || a == 45 || a == 42 || a == 47;
+    }
+    (a == 38 && b == 38) || (a == 124 && b == 124)
+}
+
+pub fn lex(t: &[u8]) -> Result<Vec<Token>, Fail> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1;
+        } else if c == 47 && i + 1 < t.len() && t[i + 1] == 47 {
+            while i < t.len() && t[i] != 10 {
+                i += 1;
+            }
+        } else if is_digit(c) {
+            let (n, len) = parse_number(t, i);
+            out.push(Token { kind: T_NUM, a: i, b: i + len, n });
+            i += len;
+        } else if is_name(c) {
+            let b = name_end(t, i);
+            out.push(Token { kind: T_NAME, a: i, b, n: 0 });
+            i = b;
+        } else if mark_kind(c) != 0 {
+            let b = name_end(t, i + 1);
+            if b == i + 1 {
+                return Err(fail(b"bad_syntax", i, &part(t, i, i + 1), b"a name after the mark"));
+            }
+            out.push(Token { kind: mark_kind(c), a: i + 1, b, n: 0 });
+            i = b;
+        } else if c == 34 {
+            let mut b = i + 1;
+            while b < t.len() && t[b] != 34 {
+                b += 1;
+            }
+            if b == t.len() {
+                return Err(fail(b"bad_syntax", i, b"\"", b"a closing quote"));
+            }
+            out.push(Token { kind: T_TEXT, a: i + 1, b, n: 0 });
+            i = b + 1;
+        } else if i + 1 < t.len() && pairs(c, t[i + 1]) {
+            out.push(Token { kind: T_SIGN, a: i, b: i + 2, n: c as i64 + 256 * t[i + 1] as i64 });
+            i += 2;
+        } else if is_sign(c) {
+            out.push(Token { kind: T_SIGN, a: i, b: i + 1, n: c as i64 });
+            i += 1;
+        } else {
+            return Err(fail(b"bad_syntax", i, &part(t, i, i + 1), b"ASCII names, numbers and operators"));
+        }
+    }
+    out.push(Token { kind: T_END, a: t.len(), b: t.len(), n: 0 });
+    Ok(out)
+}
+
+// Open braces minus closed ones, outside text and comments. The app feeds lines until it is 0.
+pub fn depth(t: &[u8]) -> i64 {
+    let mut d = 0;
+    let mut i = 0;
+    let mut quoted = false;
+    while i < t.len() {
+        let c = t[i];
+        if c == 34 {
+            quoted = !quoted;
+        } else if c == 10 {
+            quoted = false;
+        } else if !quoted && c == 47 && i + 1 < t.len() && t[i + 1] == 47 {
+            while i + 1 < t.len() && t[i + 1] != 10 {
+                i += 1;
+            }
+        } else if !quoted && c == 123 {
+            d += 1;
+        } else if !quoted && c == 125 {
+            d -= 1;
+        }
+        i += 1;
+    }
+    d
+}

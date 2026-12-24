@@ -1,0 +1,168 @@
+// Q47.16 fixed point in an i64. ONE = 1.0. Every op saturates; none can overflow or divide by zero.
+// Invariant kept by all callers: stored values satisfy |v| <= LIMIT.
+
+pub const ONE: i64 = 65536;
+pub const HALF: i64 = 32768;
+pub const LIMIT: i64 = 70368744177664; // 2^46
+
+pub fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn limit(v: i64) -> i64 {
+    clamp(v, -LIMIT, LIMIT)
+}
+
+pub fn abs(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+pub fn min(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+pub fn max(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+// Truncates toward zero, so decaying values reach 0.
+pub fn mul(a: i64, b: i64) -> i64 {
+    a.saturating_mul(b) / ONE
+}
+
+// b == 0 gives 0. Callers that must report it test b first.
+pub fn div(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0;
+    }
+    limit(clamp(a, -LIMIT, LIMIT).saturating_mul(ONE) / b)
+}
+
+pub fn floor(v: i64) -> i64 {
+    v & !(ONE - 1)
+}
+
+pub fn isqrt(v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    let mut rest = v;
+    let mut root = 0i64;
+    let mut bit = 1i64 << 62;
+    while bit > rest {
+        bit = bit >> 2;
+    }
+    while bit != 0 {
+        if rest >= root + bit {
+            rest -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root = root >> 1;
+        }
+        bit = bit >> 2;
+    }
+    root
+}
+
+pub fn sqrt(v: i64) -> i64 {
+    if v >= LIMIT { isqrt(v) << 8 } else { isqrt(v << 16) }
+}
+
+// Degrees in, value out. Taylor series in Q30, error < 2^-16.
+pub fn sin(degrees: i64) -> i64 {
+    let turn = 360 * ONE;
+    let mut d = degrees % turn;
+    if d > 180 * ONE {
+        d -= turn;
+    } else if d < -180 * ONE {
+        d += turn;
+    }
+    if d > 90 * ONE {
+        d = 180 * ONE - d;
+    } else if d < -90 * ONE {
+        d = -180 * ONE - d;
+    }
+    let x = d * 18740330 / 65536; // pi/180 in Q30
+    let x2 = (x * x) >> 30;
+    let one = 1i64 << 30;
+    let mut s = one - x2 / 110;
+    s = one - ((x2 * s) >> 30) / 72;
+    s = one - ((x2 * s) >> 30) / 42;
+    s = one - ((x2 * s) >> 30) / 20;
+    s = one - ((x2 * s) >> 30) / 6;
+    (((x * s) >> 30) + 8192) >> 14
+}
+
+pub fn cos(degrees: i64) -> i64 {
+    sin(degrees % (360 * ONE) + 90 * ONE)
+}
+
+const ATAN: [i64; 16] = [
+    2949120, 1740967, 919879, 466945, 234379, 117304, 58666, 29335, 14668, 7334, 3667, 1833, 917, 458, 229, 115,
+];
+
+// CORDIC. Degrees in (-180, 180].
+pub fn atan2(y0: i64, x0: i64) -> i64 {
+    if x0 == 0 && y0 == 0 {
+        return 0;
+    }
+    let mut x = clamp(x0, -LIMIT, LIMIT) * 256 / 4;
+    let mut y = clamp(y0, -LIMIT, LIMIT) * 256 / 4;
+    let mut angle = 0;
+    if x < 0 {
+        angle = if y >= 0 { 180 * ONE } else { -180 * ONE };
+        x = -x;
+        y = -y;
+    }
+    let mut i = 0;
+    while i < 16 {
+        let (nx, ny) = (x >> i, y >> i);
+        if y > 0 {
+            x += ny;
+            y -= nx;
+            angle += ATAN[i];
+        } else {
+            x -= ny;
+            y += nx;
+            angle -= ATAN[i];
+        }
+        i += 1;
+    }
+    angle
+}
+
+pub type V3 = [i64; 3];
+
+pub fn dot(a: V3, b: V3) -> i64 {
+    mul(a[0], b[0]) + mul(a[1], b[1]) + mul(a[2], b[2])
+}
+
+pub fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+// a + b * k
+pub fn along(a: V3, b: V3, k: i64) -> V3 {
+    [limit(a[0] + mul(b[0], k)), limit(a[1] + mul(b[1], k)), limit(a[2] + mul(b[2], k))]
+}
+
+pub fn cross(a: V3, b: V3) -> V3 {
+    [
+        mul(a[1], b[2]) - mul(a[2], b[1]),
+        mul(a[2], b[0]) - mul(a[0], b[2]),
+        mul(a[0], b[1]) - mul(a[1], b[0]),
+    ]
+}
+
+pub fn length(a: V3) -> i64 {
+    sqrt(limit(dot(a, a)))
+}
+
+// The zero vector stays zero.
+pub fn normal(a: V3) -> V3 {
+    let n = length(a);
+    if n == 0 {
+        return [0, 0, 0];
+    }
+    [div(a[0], n), div(a[1], n), div(a[2], n)]
+}

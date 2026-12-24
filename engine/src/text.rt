@@ -1,0 +1,288 @@
+// Byte-string output, number syntax, name distance. All text in the engine is &[u8] / Vec<u8>.
+
+use alloc::vec::Vec;
+
+use crate::fixed;
+
+#[derive(Clone)]
+pub struct Out {
+    pub b: Vec<u8>,
+}
+
+impl Out {
+    pub fn new() -> Out {
+        Out { b: Vec::new() }
+    }
+
+    pub fn s(&mut self, text: &[u8]) {
+        let mut i = 0;
+        while i < text.len() {
+            self.b.push(text[i]);
+            i += 1;
+        }
+    }
+
+    pub fn c(&mut self, byte: u8) {
+        self.b.push(byte);
+    }
+
+    pub fn nl(&mut self) {
+        self.b.push(10);
+    }
+
+    pub fn int(&mut self, value: i64) {
+        if value < 0 {
+            self.b.push(45);
+        }
+        let mut digits = [0u8; 20];
+        let mut n = value.unsigned_abs();
+        let mut len = 0;
+        loop {
+            digits[len] = 48 + (n % 10) as u8;
+            len += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        while len > 0 {
+            len -= 1;
+            self.b.push(digits[len]);
+        }
+    }
+
+    // Fixed point, with the fewest decimals (at most 5) that parse_number reads back as the same value.
+    pub fn num(&mut self, value: i64) {
+        let size = fixed::abs(value);
+        let mut whole = size >> 16;
+        let rest = size & 65535;
+        let mut scale = 1;
+        let mut part = 0;
+        if rest != 0 {
+            loop {
+                part = (rest * scale + 32768) >> 16;
+                if (part * 65536 + scale / 2) / scale == rest || scale == 100000 {
+                    break;
+                }
+                scale *= 10;
+            }
+        }
+        if part == scale {
+            whole += 1;
+            part = 0;
+        }
+        if value < 0 {
+            self.b.push(45);
+        }
+        self.int(whole);
+        if part == 0 {
+            return;
+        }
+        self.b.push(46);
+        while scale > 1 {
+            scale /= 10;
+            self.b.push(48 + (part / scale) as u8);
+            part %= scale;
+        }
+    }
+
+    pub fn hex(&mut self, value: u64, digits: u32) {
+        let mut i = digits;
+        while i > 0 {
+            i -= 1;
+            let d = ((value >> (i * 4)) & 15) as u8;
+            self.b.push(if d < 10 { 48 + d } else { 87 + d });
+        }
+    }
+
+    // ` key=`
+    pub fn key(&mut self, name: &[u8]) {
+        self.c(32);
+        self.s(name);
+        self.c(61);
+    }
+
+    pub fn quoted(&mut self, text: &[u8]) {
+        self.c(34);
+        let mut i = 0;
+        while i < text.len() {
+            let b = text[i];
+            if b == 34 || b == 92 {
+                self.c(92);
+                self.c(b);
+            } else if b == 10 {
+                self.s(b"\\n");
+            } else {
+                self.c(b);
+            }
+            i += 1;
+        }
+        self.c(34);
+    }
+}
+
+pub fn eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn copy(text: &[u8]) -> Vec<u8> {
+    part(text, 0, text.len())
+}
+
+pub fn part(text: &[u8], from: usize, to: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = from;
+    while i < to && i < text.len() {
+        out.push(text[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+pub fn is_name(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+pub fn hex_digit(b: u8) -> i64 {
+    if is_digit(b) {
+        (b - 48) as i64
+    } else if b >= 97 && b <= 102 {
+        (b - 87) as i64
+    } else if b >= 65 && b <= 70 {
+        (b - 55) as i64
+    } else {
+        -1
+    }
+}
+
+// Unsigned `12`, `1.5` or `0xff8800`, as fixed point. Returns (value, bytes read), or 0 bytes if there is none.
+// Values past 2^30 saturate.
+pub fn parse_number(t: &[u8], from: usize) -> (i64, usize) {
+    let mut i = from;
+    let mut whole = 0i64;
+    if from + 2 < t.len() && t[from] == 48 && t[from + 1] == 120 && hex_digit(t[from + 2]) >= 0 {
+        i += 2;
+        while i < t.len() && hex_digit(t[i]) >= 0 {
+            whole = fixed::min(whole * 16 + hex_digit(t[i]), 1 << 30);
+            i += 1;
+        }
+        return (whole << 16, i - from);
+    }
+    while i < t.len() && is_digit(t[i]) {
+        whole = fixed::min(whole * 10 + (t[i] - 48) as i64, 1 << 30);
+        i += 1;
+    }
+    if i == from {
+        return (0, 0);
+    }
+    let mut value = whole << 16;
+    if i + 1 < t.len() && t[i] == 46 && is_digit(t[i + 1]) {
+        i += 1;
+        let mut digits = 0i64;
+        let mut scale = 1i64;
+        while i < t.len() && is_digit(t[i]) {
+            if scale < 1000000000 {
+                digits = digits * 10 + (t[i] - 48) as i64;
+                scale *= 10;
+            }
+            i += 1;
+        }
+        value += (digits * 65536 + scale / 2) / scale;
+    }
+    (fixed::limit(value), i - from)
+}
+
+// Plain u64, for `raw`.
+pub fn parse_hex(t: &[u8]) -> u64 {
+    let mut value = 0u64;
+    let mut i = 0;
+    while i < t.len() && i < 16 {
+        let d = hex_digit(t[i]);
+        if d < 0 {
+            return value;
+        }
+        value = (value << 4) | d as u64;
+        i += 1;
+    }
+    value
+}
+
+// Edit distance, for hints. Long names count as far apart.
+pub fn distance(a: &[u8], b: &[u8]) -> usize {
+    if a.len() > 30 || b.len() > 30 {
+        return 99;
+    }
+    let mut row = [0usize; 32];
+    let mut j = 0;
+    while j <= b.len() {
+        row[j] = j;
+        j += 1;
+    }
+    let mut i = 1;
+    while i <= a.len() {
+        let mut corner = row[0];
+        row[0] = i;
+        j = 1;
+        while j <= b.len() {
+            let mut best = corner + if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            corner = row[j];
+            if corner + 1 < best {
+                best = corner + 1;
+            }
+            if row[j - 1] + 1 < best {
+                best = row[j - 1] + 1;
+            }
+            row[j] = best;
+            j += 1;
+        }
+        i += 1;
+    }
+    row[b.len()]
+}
+
+// Keeps the candidate closest to `name`.
+pub struct Nearest {
+    pub best: Vec<u8>,
+    score: usize,
+}
+
+impl Nearest {
+    pub fn new() -> Nearest {
+        Nearest { best: Vec::new(), score: 4 }
+    }
+
+    pub fn offer(&mut self, name: &[u8], candidate: &[u8]) {
+        let d = distance(name, candidate);
+        if d < self.score {
+            self.score = d;
+            self.best = copy(candidate);
+        }
+    }
+}
+
+// Every error the engine reports. `at` is a byte column in the command, `hint` says what would be accepted.
+#[derive(Clone)]
+pub struct Fail {
+    pub code: Vec<u8>,
+    pub at: usize,
+    pub got: Vec<u8>,
+    pub hint: Vec<u8>,
+}
+
+pub fn fail(code: &[u8], at: usize, got: &[u8], hint: &[u8]) -> Fail {
+    Fail { code: copy(code), at, got: copy(got), hint: copy(hint) }
+}

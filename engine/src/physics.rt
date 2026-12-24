@@ -1,0 +1,546 @@
+// Fixed-step physics: axis-aligned boxes and spheres.
+// A substep moves one axis at a time (y, x, z) and resolves along it, so bodies never catch on seams between tiles.
+
+use alloc::vec::Vec;
+
+use crate::fixed::{self, abs, div, max, min, mul, ONE, V3};
+use crate::schema::*;
+use crate::world::World;
+
+const REST_SPEED: i64 = ONE; // slower impacts do not bounce
+
+// A body's working copy. Written back once per tick.
+#[derive(Clone, Copy)]
+struct Body {
+    e: usize, // index in World.ents
+    pos: V3,
+    vel: V3,
+    half: V3,
+    mass: i64, // 0 = immovable
+    ball: bool,
+    moves: bool,
+    sensor: bool,
+    layer: i64,
+    mask: i64,
+    ground: usize, // index of a body + 1
+}
+
+#[derive(Clone, Copy)]
+struct Pair {
+    a: usize,
+    b: usize,
+    touched: bool,
+}
+
+fn half_of(p: &Vec<i64>) -> V3 {
+    if p[SHAPE_P] == 2 * ONE {
+        let r = p[SIZE] / 2;
+        return [r, r, r];
+    }
+    [p[SIZE] / 2, p[SIZE + 1] / 2, p[SIZE + 2] / 2]
+}
+
+fn gather(w: &World) -> Vec<Body> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < w.ents.len() {
+        let p = &w.ents[i].p;
+        let kind = p[BODY_P] >> 16;
+        if !w.ents[i].dead && kind != 0 {
+            let still = [0, 0, 0];
+            out.push(Body {
+                e: i,
+                pos: [p[POS], p[POS + 1], p[POS + 2]],
+                vel: if kind == 1 { still } else { [p[VEL], p[VEL + 1], p[VEL + 2]] },
+                half: half_of(p),
+                mass: if kind == 2 { p[MASS] } else { 0 },
+                ball: p[SHAPE_P] == 2 * ONE,
+                moves: kind != 1 && p[PARENT] == 0,
+                sensor: p[SENSOR] != 0,
+                layer: p[LAYER] >> 16,
+                mask: p[MASK] >> 16,
+                ground: 0,
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
+// Forces, then movement. Returns the pairs in contact, as sorted ids with the smaller first.
+pub fn step(w: &mut World) -> Vec<[i64; 2]> {
+    let rate = w.settings[RATE] >> 16;
+    accelerate(w, rate);
+    let mut bodies = gather(w);
+    let steps = substeps(&bodies, rate);
+    let mut contacts = Vec::new();
+    let mut s = 0;
+    while s < steps {
+        let mut pairs = broad(w, &bodies, rate * steps);
+        advance(w, &mut bodies, &mut pairs, rate * steps);
+        let mut i = 0;
+        while i < pairs.len() {
+            if pairs[i].touched {
+                let a = w.ents[bodies[pairs[i].a].e].id;
+                let b = w.ents[bodies[pairs[i].b].e].id;
+                contacts.push([min(a, b), max(a, b)]);
+            }
+            i += 1;
+        }
+        s += 1;
+    }
+    write_back(w, &bodies, rate);
+    sort_pairs(contacts)
+}
+
+fn accelerate(w: &mut World, rate: i64) {
+    let g = [w.settings[GRAVITY], w.settings[GRAVITY + 1], w.settings[GRAVITY + 2]];
+    let mut i = 0;
+    while i < w.ents.len() {
+        if w.ents[i].p[BODY_P] == 2 * ONE && w.ents[i].p[PARENT] == 0 {
+            let scale = w.ents[i].p[GRAV];
+            let drag = w.ents[i].p[DRAG] / rate;
+            let mut k = 0;
+            while k < 3 {
+                let v = w.ents[i].p[VEL + k] + mul(g[k], scale) / rate;
+                w.ents[i].p[VEL + k] = clamp_speed(v - mul(v, min(drag, ONE)));
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn clamp_speed(v: i64) -> i64 {
+    fixed::clamp(v, -1000 * ONE, 1000 * ONE)
+}
+
+fn clamp_place(v: i64) -> i64 {
+    fixed::clamp(v, -16000 * ONE, 16000 * ONE)
+}
+
+// Enough that nothing moves past its own half size at once, up to 16.
+fn substeps(bodies: &Vec<Body>, rate: i64) -> i64 {
+    let mut most = 1;
+    let mut i = 0;
+    while i < bodies.len() {
+        let b = &bodies[i];
+        if b.moves {
+            let mut k = 0;
+            while k < 3 {
+                let need = abs(b.vel[k]) / rate / max(b.half[k], 655) + 1;
+                most = max(most, need);
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    min(most, 16)
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    lo: i64,
+    hi: i64,
+    i: usize,
+}
+
+fn merge_sort(items: Vec<Span>) -> Vec<Span> {
+    let n = items.len();
+    let mut from = items;
+    let mut width = 1;
+    while width < n {
+        let mut to = Vec::new();
+        let mut start = 0;
+        while start < n {
+            let mid = if start + width < n { start + width } else { n };
+            let end = if mid + width < n { mid + width } else { n };
+            let mut a = start;
+            let mut b = mid;
+            while a < mid || b < end {
+                if b >= end || (a < mid && from[a].lo <= from[b].lo) {
+                    to.push(from[a]);
+                    a += 1;
+                } else {
+                    to.push(from[b]);
+                    b += 1;
+                }
+            }
+            start = end;
+        }
+        from = to;
+        width *= 2;
+    }
+    from
+}
+
+fn sort_pairs(pairs: Vec<[i64; 2]>) -> Vec<[i64; 2]> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < pairs.len() {
+        spans.push(Span { lo: pairs[i][0] * 4294967296 + pairs[i][1], hi: 0, i });
+        i += 1;
+    }
+    let sorted = merge_sort(spans);
+    let mut out: Vec<[i64; 2]> = Vec::new();
+    i = 0;
+    while i < sorted.len() {
+        if i == 0 || sorted[i].lo != sorted[i - 1].lo {
+            out.push(pairs[sorted[i].i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+// Pairs whose boxes, stretched by this substep's motion, overlap. Sweeps along x.
+fn broad(w: &World, bodies: &Vec<Body>, parts: i64) -> Vec<Pair> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bodies.len() {
+        let b = &bodies[i];
+        let reach = b.half[0] + if b.moves { abs(b.vel[0]) / parts } else { 0 } + 64;
+        spans.push(Span { lo: b.pos[0] - reach, hi: b.pos[0] + reach, i });
+        i += 1;
+    }
+    let sorted = merge_sort(spans);
+    let mut out = Vec::new();
+    i = 0;
+    while i < sorted.len() {
+        let mut j = i + 1;
+        while j < sorted.len() && sorted[j].lo <= sorted[i].hi {
+            let (a, b) = if sorted[i].i < sorted[j].i { (sorted[i].i, sorted[j].i) } else { (sorted[j].i, sorted[i].i) };
+            if may_touch(w, &bodies[a], &bodies[b], parts) {
+                out.push(Pair { a, b, touched: false });
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn may_touch(w: &World, a: &Body, b: &Body, parts: i64) -> bool {
+    // Two bodies that nothing pushes only matter if one is a sensor.
+    if a.mass == 0 && b.mass == 0 && !a.sensor && !b.sensor {
+        return false;
+    }
+    if !a.moves && !b.moves && a.mass == 0 && b.mass == 0 && a.vel[0] == 0 && b.vel[0] == 0 {
+        let parented = w.ents[a.e].p[PARENT] != 0 || w.ents[b.e].p[PARENT] != 0;
+        if !parented {
+            return false;
+        }
+    }
+    if a.layer & b.mask == 0 || b.layer & a.mask == 0 {
+        return false;
+    }
+    let mut k = 1;
+    while k < 3 {
+        let reach = a.half[k] + b.half[k] + (abs(a.vel[k]) + abs(b.vel[k])) / parts + 64;
+        if abs(a.pos[k] - b.pos[k]) > reach {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn advance(w: &World, bodies: &mut Vec<Body>, pairs: &mut Vec<Pair>, parts: i64) {
+    let order = [1usize, 0, 2];
+    let mut o = 0;
+    while o < 3 {
+        let k = order[o];
+        let mut i = 0;
+        while i < bodies.len() {
+            if bodies[i].moves {
+                bodies[i].pos[k] = clamp_place(bodies[i].pos[k] + bodies[i].vel[k] / parts);
+            }
+            i += 1;
+        }
+        let mut pass = 0;
+        while pass < 3 {
+            i = 0;
+            while i < pairs.len() {
+                let (a, b) = (pairs[i].a, pairs[i].b);
+                let touched = if bodies[a].ball || bodies[b].ball {
+                    o == 2 && meet_round(w, bodies, a, b)
+                } else {
+                    meet_boxes(w, bodies, a, b, k, parts)
+                };
+                pairs[i].touched = pairs[i].touched || touched;
+                i += 1;
+            }
+            pass += 1;
+        }
+        o += 1;
+    }
+}
+
+fn overlap(a: &Body, b: &Body, k: usize) -> i64 {
+    a.half[k] + b.half[k] - abs(a.pos[k] - b.pos[k])
+}
+
+fn meet_boxes(w: &World, bodies: &mut Vec<Body>, a: usize, b: usize, k: usize, parts: i64) -> bool {
+    let depth = [overlap(&bodies[a], &bodies[b], 0), overlap(&bodies[a], &bodies[b], 1), overlap(&bodies[a], &bodies[b], 2)];
+    if depth[0] <= 0 || depth[1] <= 0 || depth[2] <= 0 {
+        return false;
+    }
+    if bodies[a].sensor || bodies[b].sensor || (bodies[a].mass == 0 && bodies[b].mass == 0) {
+        return true;
+    }
+    // Deeper than this axis's motion explains: they already overlapped, so leave by the nearest side.
+    let moved = (abs(bodies[a].vel[k]) + abs(bodies[b].vel[k])) / parts + 1311;
+    let mut axis = k;
+    if depth[k] > moved {
+        axis = if depth[1] <= depth[0] && depth[1] <= depth[2] {
+            1
+        } else if depth[0] <= depth[2] {
+            0
+        } else {
+            2
+        };
+    }
+    let mut n = [0, 0, 0];
+    n[axis] = if bodies[b].pos[axis] >= bodies[a].pos[axis] { ONE } else { -ONE };
+    push_apart(w, bodies, a, b, n, depth[axis]);
+    true
+}
+
+// At least one is a sphere.
+fn meet_round(w: &World, bodies: &mut Vec<Body>, a: usize, b: usize) -> bool {
+    let mut near = [0, 0, 0]; // from a's surface point or center to b's
+    let radius;
+    if bodies[a].ball && bodies[b].ball {
+        near = fixed::sub(bodies[b].pos, bodies[a].pos);
+        radius = bodies[a].half[0] + bodies[b].half[0];
+    } else {
+        let (ball, block) = if bodies[a].ball { (a, b) } else { (b, a) };
+        let mut k = 0;
+        let mut inside = true;
+        while k < 3 {
+            let d = bodies[ball].pos[k] - bodies[block].pos[k];
+            let c = fixed::clamp(d, -bodies[block].half[k], bodies[block].half[k]);
+            inside = inside && c == d;
+            near[k] = if ball == a { c - d } else { d - c };
+            k += 1;
+        }
+        radius = bodies[ball].half[0];
+        if inside {
+            return meet_deep(w, bodies, a, b);
+        }
+    }
+    let distance = fixed::length(near);
+    if distance >= radius {
+        return false;
+    }
+    if bodies[a].sensor || bodies[b].sensor || (bodies[a].mass == 0 && bodies[b].mass == 0) {
+        return true;
+    }
+    let n = if distance < 16 { [0, ONE, 0] } else { fixed::normal(near) };
+    push_apart(w, bodies, a, b, n, radius - distance);
+    true
+}
+
+// A sphere's center is inside the box, so treat both as boxes.
+fn meet_deep(w: &World, bodies: &mut Vec<Body>, a: usize, b: usize) -> bool {
+    meet_boxes(w, bodies, a, b, 1, 1 << 40)
+}
+
+// `n` points from a to b. Corrects positions, then exchanges an impulse with friction.
+fn push_apart(w: &World, bodies: &mut Vec<Body>, a: usize, b: usize, n: V3, depth: i64) {
+    let (ma, mb) = (bodies[a].mass, bodies[b].mass);
+    // Shares of the correction: the lighter one moves more.
+    let sa = if ma == 0 {
+        0
+    } else if mb == 0 {
+        ONE
+    } else {
+        div(mb, ma + mb)
+    };
+    let sb = if mb == 0 { 0 } else { ONE - sa };
+    let mut k = 0;
+    while k < 3 {
+        bodies[a].pos[k] = clamp_place(bodies[a].pos[k] - mul(mul(n[k], depth), sa));
+        bodies[b].pos[k] = clamp_place(bodies[b].pos[k] + mul(mul(n[k], depth), sb));
+        k += 1;
+    }
+    let down = [w.settings[GRAVITY], w.settings[GRAVITY + 1], w.settings[GRAVITY + 2]];
+    let lean = fixed::dot(n, fixed::normal(down));
+    if lean > ONE / 2 {
+        bodies[a].ground = b + 1;
+    } else if lean < -ONE / 2 {
+        bodies[b].ground = a + 1;
+    }
+    let relative = fixed::sub(bodies[b].vel, bodies[a].vel);
+    let closing = -fixed::dot(relative, n);
+    if closing <= 0 {
+        return;
+    }
+    let (pa, pb) = (&w.ents[bodies[a].e].p, &w.ents[bodies[b].e].p);
+    let bounce = if closing > REST_SPEED { max(pa[BOUNCE], pb[BOUNCE]) } else { 0 };
+    let hit = mul(closing, ONE + bounce);
+    let slide = [
+        relative[0] + mul(n[0], closing),
+        relative[1] + mul(n[1], closing),
+        relative[2] + mul(n[2], closing),
+    ];
+    let speed = fixed::length(slide);
+    let grip = min(speed, mul(hit, (pa[FRICTION] + pb[FRICTION]) / 2));
+    let t = fixed::normal(slide);
+    k = 0;
+    while k < 3 {
+        let change = mul(n[k], hit) - mul(t[k], grip);
+        bodies[a].vel[k] = clamp_speed(bodies[a].vel[k] - mul(change, sa));
+        bodies[b].vel[k] = clamp_speed(bodies[b].vel[k] + mul(change, sb));
+        k += 1;
+    }
+}
+
+fn write_back(w: &mut World, bodies: &Vec<Body>, rate: i64) {
+    let mut i = 0;
+    while i < bodies.len() {
+        let b = bodies[i];
+        let ground = if b.ground == 0 { 0 } else { w.ents[bodies[b.ground - 1].e].id * ONE };
+        let p = &mut w.ents[b.e].p;
+        if b.moves {
+            let mut k = 0;
+            while k < 3 {
+                p[POS + k] = b.pos[k];
+                p[VEL + k] = b.vel[k];
+                k += 1;
+            }
+        }
+        p[GROUND] = ground;
+        i += 1;
+    }
+    // Bodies of kind none still move by their velocity.
+    i = 0;
+    while i < w.ents.len() {
+        let p = &mut w.ents[i].p;
+        if p[BODY_P] == 0 && p[PARENT] == 0 {
+            let mut k = 0;
+            while k < 3 {
+                p[POS + k] = clamp_place(p[POS + k] + p[VEL + k] / rate);
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+// Places children, parents first. A child of a missing parent is destroyed.
+pub fn follow(w: &mut World) {
+    let mut depth = 0;
+    let mut again = true;
+    while again && depth < 8 {
+        again = false;
+        let mut i = 0;
+        while i < w.ents.len() {
+            let parent = w.ents[i].p[PARENT] >> 16;
+            if parent != 0 && !w.ents[i].dead {
+                let j = w.index(parent);
+                if j < 0 || w.ents[j as usize].dead {
+                    let id = w.ents[i].id;
+                    w.destroy(id);
+                    again = true;
+                } else {
+                    again = place(w, i, j as usize) || again;
+                }
+            }
+            i += 1;
+        }
+        depth += 1;
+    }
+}
+
+fn place(w: &mut World, i: usize, j: usize) -> bool {
+    let yaw = w.ents[j].p[YAW];
+    let (s, c) = (fixed::sin(yaw), fixed::cos(yaw));
+    let off = [w.ents[i].p[OFF], w.ents[i].p[OFF + 1], w.ents[i].p[OFF + 2]];
+    let turned = [mul(off[0], c) + mul(off[2], s), off[1], mul(off[2], c) - mul(off[0], s)];
+    let mut changed = false;
+    let mut k = 0;
+    while k < 3 {
+        let v = clamp_place(w.ents[j].p[POS + k] + turned[k]);
+        changed = changed || w.ents[i].p[POS + k] != v;
+        w.ents[i].p[POS + k] = v;
+        w.ents[i].p[VEL + k] = w.ents[j].p[VEL + k];
+        k += 1;
+    }
+    changed
+}
+
+// First collider that the ray meets: (entity index, distance, normal). `d` has length 1.
+pub fn cast(w: &World, o: V3, d: V3, reach: i64, solid_only: bool, skip: [usize; 2]) -> Option<(usize, i64, V3)> {
+    let mut best = reach;
+    let mut found = None;
+    let mut i = 0;
+    while i < w.ents.len() {
+        let p = &w.ents[i].p;
+        let kind = p[BODY_P] >> 16;
+        let wanted = kind != 0 && !w.ents[i].dead && (!solid_only || (kind != 2 && p[SENSOR] == 0));
+        if wanted && i != skip[0] && i != skip[1] {
+            let local = [o[0] - p[POS], o[1] - p[POS + 1], o[2] - p[POS + 2]];
+            let hit = if p[SHAPE_P] == 2 * ONE { hit_ball(local, d, p[SIZE] / 2) } else { hit_box(local, d, half_of(p)) };
+            if let Some((t, n)) = hit {
+                if t < best {
+                    best = t;
+                    found = Some((i, t, n));
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+// Entry of a ray into a box at the origin. A ray that starts inside misses.
+pub fn hit_box(o: V3, d: V3, half: V3) -> Option<(i64, V3)> {
+    let mut enter = -1;
+    let mut leave = i64::MAX;
+    let mut axis = 0;
+    let mut k = 0;
+    while k < 3 {
+        if abs(d[k]) < 2 {
+            if abs(o[k]) > half[k] {
+                return None;
+            }
+        } else {
+            let wall = if d[k] > 0 { -half[k] } else { half[k] };
+            let near = div(wall - o[k], d[k]);
+            let far = div(-wall - o[k], d[k]);
+            if near > enter {
+                enter = near;
+                axis = k;
+            }
+            leave = min(leave, far);
+        }
+        k += 1;
+    }
+    if enter < 0 || enter > leave {
+        return None;
+    }
+    let mut n = [0, 0, 0];
+    n[axis] = if d[axis] > 0 { -ONE } else { ONE };
+    Some((enter, n))
+}
+
+pub fn hit_ball(o: V3, d: V3, r: i64) -> Option<(i64, V3)> {
+    let b = -fixed::dot(o, d);
+    if b < 0 {
+        return None;
+    }
+    // Squared distance from the center to the ray, from the closest point, which keeps more bits than b*b - c.
+    let close = fixed::along(o, d, b);
+    let miss = fixed::dot(close, close);
+    let rr = mul(r, r);
+    if miss >= rr {
+        return None;
+    }
+    let t = b - fixed::sqrt(rr - miss);
+    if t < 0 {
+        return None;
+    }
+    let at = fixed::along(o, d, t);
+    Some((t, fixed::normal(at)))
+}

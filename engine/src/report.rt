@@ -1,0 +1,379 @@
+// Text views of the world: entity lines, diffs, events, camera and map.
+
+use alloc::vec::Vec;
+
+use crate::fixed::{self, ONE};
+use crate::render;
+use crate::schema::*;
+use crate::text::Out;
+use crate::vm::position;
+use crate::world::{Entity, Event, World};
+
+// A property's value in the syntax that commands accept.
+pub fn value(w: &World, out: &mut Out, kind: u8, v: i64) {
+    if kind == COLOR {
+        out.s(b"0x");
+        out.hex((v >> 16) as u64, 6);
+    } else if kind == BODY {
+        out.s(BODIES[((v >> 16) & 3) as usize]);
+    } else if kind == SHAPE {
+        out.s(SHAPES[((v >> 16) & 3) as usize]);
+    } else if kind == REF && v != 0 {
+        w.label(out, v >> 16);
+    } else if kind == MESH && w.meshes.len() > 0 {
+        out.s(&w.meshes[(v >> 16) as usize].name);
+    } else {
+        out.num(v);
+    }
+}
+
+fn is_base(name: &[u8]) -> bool {
+    let n = name.len();
+    n > 2 && name[n - 2] == 46 && name[n - 1] == 120
+}
+
+// ` prop=value` for each row that differs from `base`. Vectors print whole.
+pub fn changes(w: &World, out: &mut Out, table: &[Prop], now: &Vec<i64>, base: &Vec<i64>, hidden: bool) {
+    let mut i = 0;
+    while i < table.len() {
+        let vector = is_base(table[i].name);
+        let wide = if vector { 3 } else { 1 };
+        let mut differs = false;
+        let mut k = 0;
+        while k < wide {
+            differs = differs || now[i + k] != base[i + k];
+            k += 1;
+        }
+        if differs && (hidden || !table[i].fixed) {
+            let name = table[i].name;
+            out.key(if vector { crop(name) } else { name });
+            k = 0;
+            while k < wide {
+                if k > 0 {
+                    out.c(44);
+                }
+                value(w, out, table[i].kind, now[i + k]);
+                k += 1;
+            }
+        }
+        i += wide;
+    }
+}
+
+fn crop(name: &[u8]) -> &[u8] {
+    name.split_at(name.len() - 2).0
+}
+
+pub fn var_changes(w: &World, out: &mut Out, now: &Vec<i64>, base: &Vec<i64>) {
+    let mut i = 0;
+    while i < now.len() {
+        if now[i] != base[i] {
+            out.key(&w.vars[i].name);
+            out.num(now[i]);
+        }
+        i += 1;
+    }
+}
+
+pub fn tag_list(w: &World, out: &mut Out, tags: u64) {
+    let mut i = 0;
+    while i < w.tags.len() {
+        if (tags >> i) & 1 == 1 {
+            out.s(b" #");
+            out.s(&w.tags[i]);
+        }
+        i += 1;
+    }
+}
+
+// `@player id=1 from=hero #good pos=... vel=... ground=@floor hp=3`
+pub fn entity(w: &World, out: &mut Out, i: usize) {
+    let e = &w.ents[i];
+    w.label(out, e.id);
+    out.key(b"id");
+    out.int(e.id);
+    let mut base = w.blank();
+    if e.prefab >= 0 {
+        out.key(b"from");
+        out.s(&w.prefabs[e.prefab as usize].name);
+        base = w.prefabs[e.prefab as usize].clone();
+    }
+    tag_list(w, out, e.tags);
+    // The position always shows; id and age never do.
+    base.p[POS] = i64::MIN;
+    base.p[ID] = e.p[ID];
+    base.p[AGE] = e.p[AGE];
+    changes(w, out, &PROP, &e.p, &base.p, true);
+    let mut k = 0;
+    while k < e.v.len() {
+        out.key(&w.vars[k].name);
+        out.num(e.v[k]);
+        k += 1;
+    }
+    out.nl();
+}
+
+pub fn every(w: &World, out: &mut Out, i: usize) {
+    let e = &w.ents[i];
+    let mut k = 0;
+    while k < PROP.len() {
+        out.s(PROP[k].name);
+        out.c(61);
+        value(w, out, PROP[k].kind, e.p[k]);
+        out.c(if k % 8 == 7 { 10 } else { 32 });
+        k += 1;
+    }
+    k = 0;
+    while k < e.v.len() {
+        out.s(&w.vars[k].name);
+        out.c(61);
+        out.num(e.v[k]);
+        out.c(32);
+        k += 1;
+    }
+    out.nl();
+}
+
+// `+` new, `-` gone, `~` changed. Both lists are sorted by id. Returns the number of lines.
+pub fn diff(w: &World, out: &mut Out, old: &Vec<Entity>) -> i64 {
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < old.len() || j < w.ents.len() {
+        if j == w.ents.len() || (i < old.len() && old[i].id < w.ents[j].id) {
+            out.s(b"- @");
+            out.int(old[i].id);
+            if old[i].name.len() > 0 {
+                out.key(b"name");
+                out.s(&old[i].name);
+            }
+            out.nl();
+            i += 1;
+            n += 1;
+        } else if i == old.len() || w.ents[j].id < old[i].id {
+            out.s(b"+ ");
+            entity(w, out, j);
+            j += 1;
+            n += 1;
+        } else {
+            let mut line = Out::new();
+            let e = &w.ents[j];
+            let mut base = old[i].p.clone();
+            base[AGE] = e.p[AGE];
+            changes(w, &mut line, &PROP, &e.p, &base, true);
+            // Vars may have been added since.
+            let mut v = old[i].v.clone();
+            while v.len() < e.v.len() {
+                v.push(w.vars[v.len()].value);
+            }
+            var_changes(w, &mut line, &e.v, &v);
+            if e.tags != old[i].tags {
+                line.s(b" tags:");
+                tag_list(w, &mut line, e.tags);
+            }
+            if line.b.len() > 0 {
+                out.s(b"~ ");
+                w.label(out, e.id);
+                out.s(&line.b);
+                out.nl();
+                n += 1;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    n
+}
+
+// `ev TICK KIND [@a [@b]] [text]`
+pub fn event(w: &World, out: &mut Out, e: &Event) {
+    out.s(b"ev ");
+    out.int(e.tick);
+    out.c(32);
+    out.s(EVENT[e.kind as usize].name);
+    if e.a != 0 {
+        out.c(32);
+        w.label(out, e.a);
+    }
+    if e.b != 0 {
+        out.c(32);
+        w.label(out, e.b);
+    }
+    if e.text.len() > 0 {
+        out.c(32);
+        out.s(&e.text);
+    }
+    out.nl();
+}
+
+// Prints events number `from` and later, at most `most`, oldest first. Returns how many it left out.
+// With `loud`, quiet ones are passed over and not counted.
+pub fn events(w: &World, out: &mut Out, from: i64, most: i64, loud: bool) -> i64 {
+    let first = w.event_count - w.events.len() as i64;
+    let mut i = fixed::max(from - first, 0) as usize;
+    let lost = fixed::max(first - from, 0);
+    let mut n = 0;
+    while i < w.events.len() {
+        if !loud || w.events[i].loud {
+            if n < most {
+                event(w, out, &w.events[i]);
+            }
+            n += 1;
+        }
+        i += 1;
+    }
+    lost + fixed::max(n - most, 0)
+}
+
+const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+fn letter(i: usize) -> u8 {
+    if i < LETTERS.len() { LETTERS[i] } else { 63 }
+}
+
+struct Seen {
+    id: i64,
+    cells: i64,
+    t: i64,
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+}
+
+fn note(seen: &mut Vec<Seen>, id: i64, t: i64, x: i64, y: i64) -> usize {
+    let mut i = 0;
+    while i < seen.len() && seen[i].id != id {
+        i += 1;
+    }
+    if i == seen.len() {
+        seen.push(Seen { id, cells: 0, t, left: x, top: y, right: x, bottom: y });
+    }
+    let s = &mut seen[i];
+    s.cells += 1;
+    s.t = fixed::min(s.t, t);
+    s.left = fixed::min(s.left, x);
+    s.right = fixed::max(s.right, x);
+    s.bottom = y;
+    i
+}
+
+// The camera's view, one letter per entity in order of first appearance. A cell is twice as high as wide.
+pub fn look(w: &World, out: &mut Out, width: i64, height: i64) -> i64 {
+    let all = render::items(w);
+    let c = render::camera(w, width * ONE / (height * 2));
+    let mut seen = Vec::new();
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let (o, d) = render::ray(&c, x, y, width, height);
+            let hit = render::trace(w, &all, o, d);
+            if hit.item == 0 {
+                out.c(46);
+            } else {
+                out.c(letter(note(&mut seen, all[hit.item - 1].id, hit.t, x, y)));
+            }
+            x += 1;
+        }
+        out.nl();
+        y += 1;
+    }
+    let mut i = 0;
+    while i < seen.len() {
+        let s = &seen[i];
+        out.c(letter(i));
+        out.c(32);
+        w.label(out, s.id);
+        source(w, out, s.id);
+        out.key(b"cells");
+        out.int(s.cells);
+        out.key(b"near");
+        out.num(s.t);
+        out.key(b"box");
+        out.int(s.left);
+        out.c(44);
+        out.int(s.top);
+        out.c(44);
+        out.int(s.right);
+        out.c(44);
+        out.int(s.bottom);
+        out.nl();
+        i += 1;
+    }
+    seen.len() as i64
+}
+
+fn source(w: &World, out: &mut Out, id: i64) {
+    let i = w.index(id);
+    if i >= 0 && w.ents[i as usize].prefab >= 0 {
+        out.key(b"from");
+        out.s(&w.prefabs[w.ents[i as usize].prefab as usize].name);
+    }
+}
+
+// Orthographic map. `flat` looks down on xz, else at xy from +z. The nearest entity to the viewer wins a cell.
+pub fn map(w: &World, out: &mut Out, flat: bool, at: [i64; 2], width: i64, height: i64, cell: i64) -> i64 {
+    let (down, deep) = if flat { (2, 1) } else { (1, 2) };
+    let mut legend: Vec<i64> = Vec::new();
+    let mut y = 0;
+    while y < height {
+        let rise = (2 * y + 1 - height) * cell / 2;
+        let v = if flat { at[1] + rise } else { at[1] - rise };
+        let mut x = 0;
+        while x < width {
+            let u = at[0] + (2 * x + 1 - width) * cell / 2;
+            let id = top_at(w, u, v, down, deep);
+            if id == 0 {
+                out.c(46);
+            } else {
+                let mut i = 0;
+                while i < legend.len() && legend[i] != id {
+                    i += 1;
+                }
+                if i == legend.len() {
+                    legend.push(id);
+                }
+                out.c(letter(i));
+            }
+            x += 1;
+        }
+        out.nl();
+        y += 1;
+    }
+    let mut i = 0;
+    while i < legend.len() {
+        out.c(letter(i));
+        out.c(32);
+        w.label(out, legend[i]);
+        source(w, out, legend[i]);
+        out.key(b"pos");
+        let p = position(w, w.index(legend[i]) as usize);
+        out.num(p[0]);
+        out.c(44);
+        out.num(p[1]);
+        out.c(44);
+        out.num(p[2]);
+        out.nl();
+        i += 1;
+    }
+    legend.len() as i64
+}
+
+fn top_at(w: &World, u: i64, v: i64, down: usize, deep: usize) -> i64 {
+    let mut best = i64::MIN;
+    let mut id = 0;
+    let mut i = 0;
+    while i < w.ents.len() {
+        let p = &w.ents[i].p;
+        let round = p[SHAPE_P] == 2 * ONE;
+        let half_u = p[SIZE] / 2;
+        let half_v = if round { half_u } else { p[SIZE + down] / 2 };
+        let top = p[POS + deep] + if round { half_u } else { p[SIZE + deep] / 2 };
+        let inside = fixed::abs(u - p[POS]) <= half_u && fixed::abs(v - p[POS + down]) <= half_v;
+        if inside && top > best && !w.ents[i].dead && p[SHAPE_P] != 0 && p[VISIBLE] != 0 {
+            best = top;
+            id = w.ents[i].id;
+        }
+        i += 1;
+    }
+    id
+}

@@ -1,0 +1,19 @@
+// RattleEngine core. Pure: bytes in, bytes out. No IO, no clock, no floats.
+// Read order: schema (all tables) -> world (state) -> compile/vm (rules) -> physics -> render -> engine (commands).
+#![dialect(Rust)]
+
+pub mod fixed;
+pub mod text;
+pub mod schema;
+pub mod world;
+pub mod lexer;
+pub mod compile;
+pub mod vm;
+pub mod physics;
+pub mod tick;
+pub mod nav;
+pub mod render;
+pub mod png;
+pub mod report;
+pub mod dump;
+pub mod engine;

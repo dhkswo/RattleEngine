@@ -1,0 +1,57 @@
+# Design
+
+## Files, in the order to read them
+
+| File | Owns | Change it to |
+|---|---|---|
+| `engine/src/schema.rt` | Every name the engine knows: properties, settings, functions, events, commands, errors | Add a property, setting or function |
+| `world.rt` | All state, in one `World: Clone` | Add state. Then also cover it in `hash` and in `dump.rt` |
+| `tick.rt` | Order of a tick, the trigger queue, which entities a rule runs for | Add an event |
+| `lexer.rt`, `compile.rt` | Text to bytecode in one pass | Change the syntax |
+| `vm.rt` | Runs bytecode; every function's body | Implement a function |
+| `physics.rt` | Bodies, contacts, ray casts | |
+| `nav.rt` | `sees` and `chase` | |
+| `render.rt`, `png.rt` | Ray caster, picture file | |
+| `report.rt` | `state`, `diff`, `look`, `map`, event lines | |
+| `dump.rt` | State as commands | |
+| `engine.rt` | Commands, replies, saves | Add a command |
+| `fixed.rt`, `text.rt` | Numbers and bytes | |
+| `app/src/main.rt` | The only IO | |
+
+## Recipes
+
+- **Property**: a row and an index constant in `schema.rt`, and `PROPS`. Parsing, checks, `help`, `state`, `diff`, `dump` and `hash` follow from the row. Then use it where it matters.
+- **Function**: a row in `FUNC` and its `F_` constant, a match arm in `vm.rt`. Pure ones go up to `F_RAND`, queries up to `F_TOUCHING`, and those with effects after, since `engine.rt` uses that order to know which commands need a backup.
+- **Command**: a row in `COMMAND`, a branch in `define`, `play`, `inspect` or `keep`. If it can fail after its first write, name it in `acts`.
+- **Event**: a row in `EVENT`, an `E_` constant up to `E_SIGNAL`, a `Trigger` where it happens.
+
+## Decisions
+
+| Decision | Why |
+|---|---|
+| Fixed point, never floats | The same result everywhere, and no NaN to rule out in Rattle's proofs |
+| The core does no IO. It returns `Reply { text, file }` | Contracts can speak of pure functions; `main` stays thin |
+| `enum Op` and `match`, no `dyn` | The set is closed, and `dyn` is the hardest thing to prove about |
+| Entities are owned by one `Vec` and refer to each other by id | No shared mutable objects. A dead id is detected, never dangling |
+| Rules return triggers through a queue, not callbacks | Observers without references between objects |
+| `World: Clone` is the save system | Trying a future and going back is one command |
+| Errors are values with a position and a hint | The reader repairs its command in one turn |
+| A failed command changes nothing | No partial state to reason about |
+| Tables drive the parser and the help | The documentation can't fall behind |
+
+Patterns, for a reader who knows them by name: Prototype (`Prefab`), Command and Interpreter (`Op`, `vm.rt`), Observer (`Trigger`, rules), Memento (`save`, `dump`), Strategy (collision by shape), Facade (`Engine::run`).
+
+## Rattle
+
+All modules are in Rattle's Rust dialect (`#![dialect(Rust)]`), limited to the part that rustc also accepts. That gives one source and two builds:
+
+- `tools/rattle-build.sh`: Rattle's bootstrap toolchain, which is AnTT, the reference front end and the verified small backend. It checks no contracts or borrows, an overflow there has no defined result, and it optimizes little. The first run takes about half an hour on 4 cores.
+- `host/`: rustc, with overflow checks on. It runs the tests and gives fast binaries on any OS.
+
+`BUILD.bazel` files are for the full Rattle compiler. In this dialect, overflow and bad indices panic, so memory safety needs no contract. **Nothing has been proved yet**: the prover comes with the full compiler, which takes hours to bootstrap and hasn't been built for this project. The first candidates for contracts are `fixed.rt` (bounds of each result), `World::index` and `merge_sort`.
+
+Keep out of the shared part: contracts in these files, `HashMap`, closures that capture `&mut`, trait objects, floats, and crates.
+
+## Limits
+
+4096 entities, 62 tags, 32 locals in a rule, 200000 operations in one rule run, 10000 triggers in a tick. `chase` searches 48 x 48 cells of one unit around the pair. At most 16 substeps, so a body thinner than its speed / 960 per second can still tunnel.

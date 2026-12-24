@@ -1,0 +1,9 @@
+# Builds the same .rt sources with rustc, for systems without a Rattle compiler and for overflow-checked tests.
+[package]
+name = "rattle-engine"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[profile.release]
+overflow-checks = true

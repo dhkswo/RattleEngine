@@ -1,0 +1,84 @@
+# RattleEngine
+
+A 3D game engine whose only user is an AI. No editor, no window: commands go in as text, and state, events, text views and PNGs come back. Written in [Rattle](https://github.com/anthropics/rattle).
+
+Two jobs, two reading lists:
+
+- **Make or play a game**: this page, then `help` in the engine. Don't read the source.
+- **Change the engine**: `docs/DESIGN.md`, then `engine/src/schema.rt`, then the file that the table there names. Follow `docs/REVIEW.md` before a merge.
+
+## Run
+
+```sh
+cargo build --release --manifest-path host/Cargo.toml      # any OS with Rust
+host/target/release/rattle-engine games/courtyard.rw       # runs files, then reads commands from stdin
+```
+
+`tools/rattle-build.sh` builds the same sources with Rattle's own bootstrap toolchain (x86-64 Linux).
+
+Keep one process open and write commands to its stdin. Or pass everything in one go: `printf 'step 60\nstate\n' | rattle-engine game.rw`. Exit status is 1 if any command failed.
+
+## Protocol
+
+- One command per line. An open `{` continues it over lines. `//` starts a comment.
+- A reply is zero or more data lines, then exactly one line that starts with `ok` or `err`.
+- `err CODE col=N got="..." hint="..."`. The hint is the nearest valid name or the accepted form. **A failed command changes nothing.** `help errors` lists the codes.
+- Files given as arguments print only data lines and errors.
+
+## The loop that works
+
+1. Write the game as a `.rw` file: settings, `var`, `global`, `prefab`, `spawn`, then `rule`. Tags, vars, globals and prefabs come before the rules that use them.
+2. Load it, then `check`. It warns of signals nobody handles, tags nothing has, and names that aren't alive.
+3. `save start`. Drive it: `press right`, `step 60`, `state #player`. `load start` retries from the same state, with the same result.
+4. Assert, don't eyeball: `step 600 until $score > 0`, then `expect @player.hp == 3`.
+5. Look only when layout matters: `look` (text, cheap), `map xz X Z W H CELL` (text), `shot a.png 480 270` (image).
+
+Cheapest views first: `eval` one value, `expect`, `state @e`, `diff`, `state`, `look`, `shot`.
+
+## Model
+
+- **Entity**: a fixed set of properties (`help props`), plus every `var`. Reference it as `@name`, `@12` (its id), `self`, `other` or a local. Ids are never reused. Reference 0 is nothing.
+- **Prefab**: a template. `spawn NAME from PREFAB prop=...` overrides it.
+- **Tag**: `#enemy`. Rules and queries select by tag.
+- **Rule**: `rule NAME on EVENT [when EXPR] { ... }`. The same name replaces it, also in a running game.
+- **Numbers**: 16-bit fixed point. No floats, no clock, no threads. The same commands give the same `hash`.
+- **Units**: y is up, sizes are full extents, angles are degrees, `vel` is per second, a tick is 1/60 s (`world rate`).
+
+## Rules by example
+
+```
+var hp=3 cool=0
+global score=0
+prefab ball #ball body=dynamic shape=sphere size=0.4,0.4,0.4 bounce=0.8 ttl=300
+
+rule walk on tick #player { self.vel.x = (key(right) - key(left)) * 5; }     // self = each entity with the tag
+rule jump on press jump #player when self.ground != 0 { self.vel.y = 9; }
+rule fire on tick #player when key(fire) && tick() >= self.cool {
+  self.cool = tick() + 15;
+  let b = spawn(ball, self.pos.x, self.pos.y + 1, self.pos.z);
+  b.vel = sin(self.yaw) * 12, 2, cos(self.yaw) * 12;
+}
+rule hurt on hit #ball #enemy {              // self has #ball, other has #enemy
+  other.hp -= 1;
+  destroy(self);
+  if other.hp <= 0 { $score += 1; destroy(other); emit(cleared, 0); }
+}
+rule won on signal cleared when count(#enemy) == 0 { end("win"); }
+rule lift on tick #lift { self.vel.y = cos(tick() * 3) * 2; }                // kinematic: move it by vel
+rule follow on tick { world.cam.x = @player.pos.x; world.look.x = @player.pos.x; }
+rule wave on start { after(120, wave, 0); }                                   // timer
+rule every on tick when every(60) { for e in #enemy { if sees(e, @player) { chase(e, @player, 3); } } }
+```
+
+## Facts that bite
+
+- `body` defaults to `none`: drawn, moved by `vel`, never collides. Give floors `body=static`.
+- Colliders are axis-aligned boxes and spheres. `yaw` and `pitch` turn only the picture. A mesh collides as its box.
+- `static` never moves by `vel`, but a rule may set its `pos`. Move platforms as `kinematic` with `vel`, so that riders come along.
+- Friction acts on whatever sets `vel` too. For a hero that rules steer, set `friction=0`, or add the ground's `vel` as `games/platformer.rw` does.
+- After `destroy(e)`, `count` and `for` skip it at once, but its properties stay readable until the tick ends.
+- A sensor reports `hit` and `leave` and pushes nothing. `leave` does not fire for an entity that was destroyed.
+- A rule that divides by 0 or touches a dead reference stops, and prints one `fault` event. Test with `exists(e)`.
+- `=` on `pos`, `vel`, `size` and `off` takes three values: `self.vel = 0, 5, 0;`. For one axis write `self.vel.y = 5;`.
+- After `end("...")`, `step` refuses until `load`, `reset` or `raw over 0`.
+- There is no sound, skeletal animation, texture or networking.

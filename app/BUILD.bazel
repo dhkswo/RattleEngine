@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "app",
+    o3 = True,
+    proved = False,  # Nothing here is proved yet, so say so.
+    deps = [
+        "//engine",
+        "@rattle//library/std",
+    ],
+)

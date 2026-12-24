@@ -1,0 +1,170 @@
+// Line of sight, and paths on the xz plane around static and kinematic bodies.
+
+use alloc::vec::Vec;
+
+use crate::fixed::{self, max, mul, ONE};
+use crate::physics;
+use crate::schema::*;
+use crate::vm::position;
+use crate::world::World;
+
+const SIDE: i64 = 48; // the search grid is SIDE x SIDE cells of one unit, centered between the two ends
+const CELLS: usize = 2304;
+
+pub fn sees(w: &World, i: usize, j: usize) -> bool {
+    let from = position(w, i);
+    let way = fixed::sub(position(w, j), from);
+    let reach = fixed::length(way);
+    if reach == 0 {
+        return true;
+    }
+    match physics::cast(w, from, fixed::normal(way), reach, true, [i, j]) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+// Marks the cells where a body of e's size would overlap an obstacle.
+fn block(w: &World, e: usize, target: usize, left: i64, back: i64) -> Vec<bool> {
+    let mut grid = Vec::new();
+    let mut n = 0;
+    while n < CELLS {
+        grid.push(false);
+        n += 1;
+    }
+    let me = &w.ents[e].p;
+    let wide = max(me[SIZE], me[SIZE + 2]) / 2 - ONE / 16;
+    let mut i = 0;
+    while i < w.ents.len() {
+        let p = &w.ents[i].p;
+        let kind = p[BODY_P] >> 16;
+        let level = p[SIZE + 1] / 2 + me[SIZE + 1] / 2 - ONE / 16 > fixed::abs(p[POS + 1] - me[POS + 1]);
+        if i != e && i != target && !w.ents[i].dead && (kind == 1 || kind == 3) && p[SENSOR] == 0 && level {
+            let (hx, hz) = (p[SIZE] / 2 + wide, p[SIZE + 2] / 2 + wide);
+            // Cells whose centers fall inside.
+            let x0 = max(0, (p[POS] - hx - left - ONE / 2 + ONE - 1) >> 16);
+            let x1 = fixed::min(SIDE - 1, (p[POS] + hx - left - ONE / 2) >> 16);
+            let z1 = fixed::min(SIDE - 1, (p[POS + 2] + hz - back - ONE / 2) >> 16);
+            let mut z = max(0, (p[POS + 2] - hz - back - ONE / 2 + ONE - 1) >> 16);
+            while z <= z1 {
+                let mut x = x0;
+                while x <= x1 {
+                    grid[(z * SIDE + x) as usize] = true;
+                    x += 1;
+                }
+                z += 1;
+            }
+        }
+        i += 1;
+    }
+    grid
+}
+
+// Steps from the target outward; 0 = not reached.
+fn flood(grid: &Vec<bool>, goal: usize, start: usize) -> Vec<i64> {
+    let mut far = Vec::new();
+    let mut n = 0;
+    while n < CELLS {
+        far.push(0);
+        n += 1;
+    }
+    let mut queue = Vec::new();
+    queue.push(goal);
+    far[goal] = 1;
+    let mut head = 0;
+    while head < queue.len() && far[start] == 0 {
+        let c = queue[head];
+        head += 1;
+        let (x, z) = (c as i64 % SIDE, c as i64 / SIDE);
+        let mut d = 0;
+        while d < 4 {
+            let nx = x + if d == 0 { 1 } else if d == 1 { -1 } else { 0 };
+            let nz = z + if d == 2 { 1 } else if d == 3 { -1 } else { 0 };
+            if nx >= 0 && nx < SIDE && nz >= 0 && nz < SIDE {
+                let next = (nz * SIDE + nx) as usize;
+                // The start may lie in a blocked cell.
+                if far[next] == 0 && (!grid[next] || next == start) {
+                    far[next] = far[c] + 1;
+                    queue.push(next);
+                }
+            }
+            d += 1;
+        }
+    }
+    far
+}
+
+fn clear_line(grid: &Vec<bool>, x0: i64, z0: i64, x1: i64, z1: i64) -> bool {
+    let steps = max(max(fixed::abs(x1 - x0), fixed::abs(z1 - z0)) / (ONE / 4), 1);
+    let mut s = 1;
+    while s < steps {
+        let x = (x0 + (x1 - x0) * s / steps) >> 16;
+        let z = (z0 + (z1 - z0) * s / steps) >> 16;
+        if x < 0 || z < 0 || x >= SIDE || z >= SIDE || grid[(z * SIDE + x) as usize] {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+fn aim(w: &mut World, e: usize, dx: i64, dz: i64, speed: i64) {
+    let n = fixed::normal([dx, 0, dz]);
+    w.ents[e].p[VEL] = fixed::clamp(mul(n[0], speed), -1000 * ONE, 1000 * ONE);
+    w.ents[e].p[VEL + 2] = fixed::clamp(mul(n[2], speed), -1000 * ONE, 1000 * ONE);
+}
+
+// Points e's velocity at the farthest cell of the path that it can walk to in a straight line.
+pub fn chase(w: &mut World, e: usize, target: usize, speed: i64) -> bool {
+    let (a, b) = (position(w, e), position(w, target));
+    let left = fixed::floor((a[0] + b[0]) / 2) - SIDE / 2 * ONE;
+    let back = fixed::floor((a[2] + b[2]) / 2) - SIDE / 2 * ONE;
+    let (ax, az, bx, bz) = (a[0] - left, a[2] - back, b[0] - left, b[2] - back);
+    let edge = SIDE * ONE;
+    if ax < 0 || az < 0 || bx < 0 || bz < 0 || ax >= edge || az >= edge || bx >= edge || bz >= edge {
+        aim(w, e, 0, 0, 0);
+        return false;
+    }
+    let grid = block(w, e, target, left, back);
+    if clear_line(&grid, ax, az, bx, bz) {
+        aim(w, e, bx - ax, bz - az, speed);
+        return true;
+    }
+    let start = ((az >> 16) * SIDE + (ax >> 16)) as usize;
+    let goal = ((bz >> 16) * SIDE + (bx >> 16)) as usize;
+    let far = flood(&grid, goal, start);
+    if far[start] == 0 {
+        aim(w, e, 0, 0, 0);
+        return false;
+    }
+    let mut at = start;
+    let (mut tx, mut tz) = (bx, bz);
+    let mut n = 0;
+    while at != goal && n < 12 {
+        at = closer(&far, at);
+        let cx = (at as i64 % SIDE) * ONE + ONE / 2;
+        let cz = (at as i64 / SIDE) * ONE + ONE / 2;
+        if n > 0 && !clear_line(&grid, ax, az, cx, cz) {
+            break;
+        }
+        tx = cx;
+        tz = cz;
+        n += 1;
+    }
+    aim(w, e, tx - ax, tz - az, speed);
+    true
+}
+
+fn closer(far: &Vec<i64>, at: usize) -> usize {
+    let (x, z) = (at as i64 % SIDE, at as i64 / SIDE);
+    let want = far[at] - 1;
+    if x + 1 < SIDE && far[at + 1] == want {
+        at + 1
+    } else if x > 0 && far[at - 1] == want {
+        at - 1
+    } else if z + 1 < SIDE && far[at + SIDE as usize] == want {
+        at + SIDE as usize
+    } else {
+        at - SIDE as usize
+    }
+}

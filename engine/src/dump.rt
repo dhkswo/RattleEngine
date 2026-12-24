@@ -1,0 +1,188 @@
+// The whole state as commands. Feeding a dump to a fresh engine gives the same hash and the same future.
+
+use crate::compile::Rule;
+use crate::fixed::ONE;
+use crate::report::{changes, tag_list, value, var_changes};
+use crate::schema::*;
+use crate::text::Out;
+use crate::world::{defaults, World};
+
+use alloc::vec::Vec;
+
+pub fn dump(w: &World, rules: &Vec<Rule>, out: &mut Out) {
+    declare(w, out);
+    meshes(w, out);
+    let blank = w.blank();
+    let mut i = 0;
+    while i < w.prefabs.len() {
+        let f = &w.prefabs[i];
+        out.s(b"prefab ");
+        out.s(&f.name);
+        tag_list(w, out, f.tags);
+        changes(w, out, &PROP, &f.p, &blank.p, false);
+        var_changes(w, out, &f.v, &blank.v);
+        out.nl();
+        i += 1;
+    }
+    i = 0;
+    while i < w.ents.len() {
+        entity(w, out, i);
+        i += 1;
+    }
+    i = 0;
+    while i < rules.len() {
+        out.s(&rules[i].source);
+        out.nl();
+        i += 1;
+    }
+    moment(w, out);
+}
+
+fn declare(w: &World, out: &mut Out) {
+    let mut line = Out::new();
+    changes(w, &mut line, &SETTING, &w.settings, &defaults(&SETTING), true);
+    if line.b.len() > 0 {
+        out.s(b"world");
+        out.s(&line.b);
+        out.nl();
+    }
+    words(out, b"tags", &w.tags);
+    let mut i = 0;
+    while i < w.vars.len() {
+        out.s(b"var");
+        out.key(&w.vars[i].name);
+        out.num(w.vars[i].value);
+        out.nl();
+        i += 1;
+    }
+    i = 0;
+    while i < w.globals.len() {
+        out.s(b"global");
+        out.key(&w.globals[i].name);
+        out.num(w.globals[i].value);
+        out.nl();
+        i += 1;
+    }
+    // Before the rules, so that keys keep their order.
+    i = 0;
+    while i < w.keys.len() {
+        out.s(b"raw key ");
+        out.s(&w.keys[i].name);
+        out.s(if w.keys[i].down { b" 1 " } else { b" 0 " });
+        out.int(w.keys[i].until);
+        out.nl();
+        i += 1;
+    }
+}
+
+fn words(out: &mut Out, first: &[u8], list: &Vec<Vec<u8>>) {
+    if list.len() == 0 {
+        return;
+    }
+    out.s(first);
+    let mut i = 0;
+    while i < list.len() {
+        out.c(32);
+        out.s(&list[i]);
+        i += 1;
+    }
+    out.nl();
+}
+
+fn meshes(w: &World, out: &mut Out) {
+    let mut i = 0;
+    while i < w.meshes.len() {
+        let m = &w.meshes[i];
+        out.s(b"mesh ");
+        out.s(&m.name);
+        out.s(b" v");
+        let mut j = 0;
+        while j < m.v.len() {
+            let mut k = 0;
+            while k < 3 {
+                out.c(32);
+                out.num(m.v[j][k]);
+                k += 1;
+            }
+            j += 1;
+        }
+        out.s(b" f");
+        j = 0;
+        while j < m.f.len() {
+            let mut k = 0;
+            while k < 3 {
+                out.c(32);
+                out.int(m.f[j][k] as i64);
+                k += 1;
+            }
+            j += 1;
+        }
+        out.nl();
+        i += 1;
+    }
+}
+
+// `raw spawn` fires no event, takes read-only properties and allows references to later entities.
+fn entity(w: &World, out: &mut Out, i: usize) {
+    let e = &w.ents[i];
+    out.s(b"raw spawn");
+    if e.name.len() > 0 {
+        out.c(32);
+        out.s(&e.name);
+    }
+    if e.prefab >= 0 {
+        out.s(b" from ");
+        out.s(&w.prefabs[e.prefab as usize].name);
+    }
+    // All values are relative to a blank entity, so a redefined prefab does no harm.
+    out.s(b" bits=0x");
+    out.hex(e.tags, 16);
+    let blank = w.blank();
+    let mut k = 0;
+    while k < PROPS {
+        if e.p[k] != blank.p[k] {
+            out.key(PROP[k].name);
+            if PROP[k].kind == REF {
+                out.c(64);
+                out.int(e.p[k] / ONE);
+            } else {
+                value(w, out, PROP[k].kind, e.p[k]);
+            }
+        }
+        k += 1;
+    }
+    var_changes(w, out, &e.v, &blank.v);
+    out.nl();
+}
+
+fn moment(w: &World, out: &mut Out) {
+    let mut i = 0;
+    while i < w.contacts.len() {
+        out.s(b"raw contact ");
+        out.int(w.contacts[i][0]);
+        out.c(32);
+        out.int(w.contacts[i][1]);
+        out.nl();
+        i += 1;
+    }
+    i = 0;
+    while i < w.due.len() {
+        out.s(b"raw due ");
+        out.int(w.due[i].tick);
+        out.c(32);
+        out.s(&w.signals[w.due[i].signal]);
+        out.c(32);
+        out.int(w.due[i].target);
+        out.nl();
+        i += 1;
+    }
+    out.s(b"raw rng 0x");
+    out.hex(w.rng, 16);
+    out.s(b"\nraw next ");
+    out.int(w.next_id);
+    out.s(if w.started { b"\nraw started 1" } else { b"\nraw started 0" });
+    out.s(if w.over { b"\nraw over 1" } else { b"\nraw over 0" });
+    out.s(b"\nraw tick ");
+    out.int(w.tick);
+    out.nl();
+}

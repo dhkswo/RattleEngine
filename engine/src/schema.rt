@@ -17,6 +17,8 @@ pub const MESH: u8 = 7; // mesh name
 pub const TEXTURE: u8 = 8; // texture name; assets are kept as their index + 1, so 0 is none
 pub const MODEL: u8 = 9;
 pub const CLIP: u8 = 10;
+pub const SOUND: u8 = 11;
+pub const TUNE: u8 = 12;
 
 pub struct Prop {
     pub name: &'static [u8],
@@ -209,7 +211,7 @@ const fn r(name: &'static [u8], args: u8, form: &'static [u8], doc: &'static [u8
     Row { name, args, form, doc }
 }
 
-// Argument letters in `form`: n number, e entity, #t tag, k key, s signal, f prefab. compile.rt reads them.
+// Argument letters in `form`: a sound or tune, n number, e entity, #t tag, k key, s signal, f prefab. compile.rt reads them.
 pub const F_MIN: usize = 0;
 pub const F_MAX: usize = 1;
 pub const F_ABS: usize = 2;
@@ -230,26 +232,35 @@ pub const F_CELLS: usize = 16;
 pub const F_RGB: usize = 17;
 pub const F_BLEND: usize = 18;
 pub const F_RAND: usize = 19; // up to here: no entity, and all but rand can be used in asset programs
-pub const F_DIST: usize = 20;
-pub const F_COUNT: usize = 21;
-pub const F_FIRST: usize = 22;
-pub const F_NEAREST: usize = 23;
-pub const F_HAS: usize = 24;
-pub const F_EXISTS: usize = 25;
-pub const F_KEY: usize = 26;
-pub const F_SEES: usize = 27;
-pub const F_TOUCHING: usize = 28;
-pub const F_SPAWN: usize = 29;
-pub const F_DESTROY: usize = 30;
-pub const F_EMIT: usize = 31;
-pub const F_AFTER: usize = 32;
-pub const F_TAG: usize = 33;
-pub const F_UNTAG: usize = 34;
-pub const F_CHASE: usize = 35;
-pub const F_TICK: usize = 36;
-pub const F_EVERY: usize = 37;
+pub const F_SINE: usize = 20;
+pub const F_SAW: usize = 21;
+pub const F_SQUARE: usize = 22;
+pub const F_TRI: usize = 23;
+pub const F_WHITE: usize = 24;
+pub const F_LOW: usize = 25; // from sine to here: only in sounds
+pub const F_DIST: usize = 26;
+pub const F_COUNT: usize = 27;
+pub const F_FIRST: usize = 28;
+pub const F_NEAREST: usize = 29;
+pub const F_HAS: usize = 30;
+pub const F_EXISTS: usize = 31;
+pub const F_KEY: usize = 32;
+pub const F_SEES: usize = 33;
+pub const F_TOUCHING: usize = 34;
+pub const F_SPAWN: usize = 35;
+pub const F_DESTROY: usize = 36;
+pub const F_EMIT: usize = 37;
+pub const F_AFTER: usize = 38;
+pub const F_TAG: usize = 39;
+pub const F_UNTAG: usize = 40;
+pub const F_CHASE: usize = 41;
+pub const F_TICK: usize = 42;
+pub const F_EVERY: usize = 43;
+pub const F_PLAY: usize = 44;
+pub const F_MUSIC: usize = 45;
+pub const F_STOP: usize = 46;
 
-pub static FUNC: [Row; 38] = [
+pub static FUNC: [Row; 47] = [
     r(b"min", 2, b"nn", b"smaller"),
     r(b"max", 2, b"nn", b"larger"),
     r(b"abs", 1, b"n", b"magnitude"),
@@ -270,6 +281,12 @@ pub static FUNC: [Row; 38] = [
     r(b"rgb", 3, b"nnn", b"(r, g, b) each 0..1, as a color"),
     r(b"blend", 3, b"nnn", b"(color, color, t) mixes two colors; t is kept in 0..1"),
     r(b"rand", 2, b"nn", b"(lo, hi), hi excluded; from the world's seed"),
+    r(b"sine", 1, b"n", b"(hz) a wave from -1 to 1, only in a sound; hz may change as it plays"),
+    r(b"saw", 1, b"n", b"(hz) as sine, but bright and buzzing"),
+    r(b"square", 1, b"n", b"(hz) as sine, but hollow"),
+    r(b"tri", 1, b"n", b"(hz) as sine, but soft"),
+    r(b"white", 0, b"", b"noise from -1 to 1, only in a sound"),
+    r(b"low", 2, b"nn", b"(x, hz) x without what is above hz, only in a sound; x - low(x, hz) keeps the rest"),
     r(b"dist", 2, b"ee", b"between centers"),
     r(b"count", 1, b"#", b"live entities with the tag"),
     r(b"first", 1, b"#", b"oldest with the tag, or 0"),
@@ -288,6 +305,9 @@ pub static FUNC: [Row; 38] = [
     r(b"chase", 3, b"een", b"(e, target, speed) sets vel.x and vel.z along a path around statics; 0 if no path"),
     r(b"tick", 0, b"", b"ticks since the start"),
     r(b"every", 1, b"n", b"1 on each n-th tick"),
+    r(b"play", 3, b"ane", b"(sound or tune, volume, e) once, from where e is; e = 0 is everywhere"),
+    r(b"music", 2, b"an", b"(sound or tune, volume) loops it and ends other music; no effect if it is on already"),
+    r(b"stop", 1, b"a", b"(sound or tune) ends its loop"),
 ];
 
 pub const E_START: u8 = 0;
@@ -319,7 +339,7 @@ pub static EVENT: [Row; 12] = [
     r(b"end", 9, b"", b"end() ran; step refuses until load or `raw over 0`"),
 ];
 
-pub static COMMAND: [Row; 35] = [
+pub static COMMAND: [Row; 38] = [
     r(b"help", 0, b"help [commands|props|world|funcs|events|syntax|parts|assets|errors|NAME]", b"these tables"),
     r(b"world", 0, b"world SETTING=EXPR...", b"changes settings; with no argument prints them"),
     r(b"seed", 0, b"seed N", b"restarts rand()"),
@@ -330,6 +350,9 @@ pub static COMMAND: [Row; 35] = [
     r(b"texture", 0, b"texture NAME SIZE { STATEMENTS }", b"runs once per pixel of a SIZE x SIZE picture; help assets"),
     r(b"model", 0, b"model NAME { PART [of PART] PROP=E...; ... }", b"shapes on a skeleton; help parts, help assets"),
     r(b"anim", 0, b"anim NAME SECONDS { STATEMENTS }", b"runs for each pose of a model; help assets"),
+    r(b"sound", 0, b"sound NAME SECONDS { STATEMENTS }", b"runs once per sample, 22050 a second; help assets"),
+    r(b"tune", 0, b"tune NAME BPM SOUND [VOLUME] \"NOTES\" [SOUND [VOLUME] \"NOTES\"]...", b"music from notes; help assets"),
+    r(b"mix", 0, b"mix [FILE.wav]", b"all that has played since the start, as text or as a file"),
     r(b"asset", 0, b"asset [NAME [FILE]]", b"lists what is made; checks one in text; writes it as a file"),
     r(b"prefab", 0, b"prefab NAME [from PREFAB] [#tag...] [PROP=EXPR...]", b"template; redefining does not change living entities"),
     r(b"spawn", 0, b"spawn [NAME] [from PREFAB] [#tag...] [PROP=EXPR...]", b"creates an entity"),
@@ -384,6 +407,13 @@ pub static ASSETS: &[&[u8]] = &[
     b"ANIM reads p (0..1 through the clip) and t (seconds). Sets PART.x y z pitch yaw roll scale, on top of the rest pose. Pitch swings a hanging limb back.",
     b"ANIM anim walk 0.6 { leg_l.pitch = sin(p * 360) * 35; leg_r.pitch = -leg_l.pitch; body.y = abs(sin(p * 360)) * 0.04; }",
     b"ANIM loops if p = 0 and p = 1 give the same pose. It fits every model that has the parts it names.",
+    b"SOUND reads t (seconds), hz and len (of the note; 440 and SECONDS if played alone). Sets out, -1..1. sine saw square tri white low work only here.",
+    b"SOUND sound jump 0.25 { out = square(300 + t * 1600) * (1 - t * 4) * 0.4; }",
+    b"SOUND sound pluck 0.6 { out = low(saw(hz), 3000 * exp2(-t * 6) + 300) * exp2(-t * 7) * min((0.6 - t) * 20, 1); }",
+    b"SOUND sound hit 0.3 { out = low(white(), 1200) * exp2(-t * 20) + sine(120 * exp2(-t * 9)) * exp2(-t * 14) * 0.7; }",
+    b"TUNE each word lasts a quarter beat: c4 d#4 eb3 a note, x the sound at 440 Hz, . silence, - holds the last note, | nothing. The tune loops.",
+    b"TUNE tune theme 120 pluck 0.5 \"c4 . e4 . g4 . e4 . | a3 . c4 . e4 . c4 .\" hit 0.4 \"x . . . x . . . x . . . x . . .\"",
+    b"USE in rules: play(jump, 1, self); music(theme, 0.5); stop(theme); mix FILE.wav writes what was heard",
     b"USE spawn hero shape=model model=hero anim=walk size=0.6,1.4,0.6; in rules: self.anim = walk; self.pace = 2;",
     b"USE spawn wall size=8,3,1 tex=brick tile=2 color=0xffffff",
     b"CHECK asset NAME, then asset NAME FILE.png and look at it",

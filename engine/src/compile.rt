@@ -84,6 +84,7 @@ pub struct Parser<'a> {
     locals: Vec<Vec<u8>>,
     pub emitted: Vec<usize>, // signals that this code emits, for `check`
     pub posing: bool, // PART.CHANNEL is a name
+    pub sounding: bool, // sine and its like work
     pub channels: Vec<Channel>,
 }
 
@@ -121,7 +122,7 @@ impl<'a> Parser<'a> {
     pub fn new(text: &'a [u8]) -> Result<Parser<'a>, Fail> {
         let tokens = lex(text)?;
         let code = Code { ops: Vec::new(), texts: Vec::new() };
-        Ok(Parser { text, tokens, i: 0, code, locals: Vec::new(), emitted: Vec::new(), posing: false, channels: Vec::new() })
+        Ok(Parser { text, tokens, i: 0, code, locals: Vec::new(), emitted: Vec::new(), posing: false, sounding: false, channels: Vec::new() })
     }
 
     pub fn now(&self) -> Token {
@@ -595,6 +596,9 @@ impl<'a> Parser<'a> {
             return Err(self.error_at(b"bad_name", t, &near_row(&FUNC, &name)));
         }
         let row = &FUNC[f as usize];
+        if f >= F_SINE as i64 && f <= F_LOW as i64 && !self.sounding {
+            return Err(self.error_at(b"bad_name", t, b"works only in a sound"));
+        }
         self.want(40)?;
         let mut i = 0;
         while i < row.form.len() {
@@ -622,6 +626,8 @@ impl<'a> Parser<'a> {
             let s = w.signal(&name);
             self.emitted.push(s);
             s
+        } else if letter == 97 {
+            self.audio(w)? + 1
         } else if letter == 102 {
             self.prefab(w)?
         } else {
@@ -629,6 +635,28 @@ impl<'a> Parser<'a> {
         };
         self.op(Op::Num(n as i64 * ONE));
         Ok(())
+    }
+
+    // A sound or tune, as its index in World.assets.
+    pub fn audio(&mut self, w: &World) -> Result<usize, Fail> {
+        let t = self.now();
+        let name = self.name(b"a sound or tune")?;
+        let at = w.find_asset(&name);
+        if at < 0 || w.assets[at as usize].kind < SOUND {
+            let mut near = Nearest::new();
+            let mut i = 0;
+            while i < w.assets.len() {
+                if w.assets[i].kind >= SOUND {
+                    near.offer(&name, &w.assets[i].name);
+                }
+                i += 1;
+            }
+            if near.best.len() == 0 {
+                near.best = copy(b"define it first: sound NAME SECONDS { }");
+            }
+            return Err(self.error_at(b"bad_name", t, &near.best));
+        }
+        Ok(at as usize)
     }
 
     pub fn prefab(&mut self, w: &World) -> Result<usize, Fail> {
@@ -1011,7 +1039,7 @@ fn pure(op: Op) -> bool {
         Op::Prop(_) | Op::SetProp(_) | Op::Var(_) | Op::SetVar(_) | Op::Name(_) => false,
         Op::Own | Op::Other | Op::NextTagged(_) => false,
         Op::LogText(_) | Op::LogValue | Op::LogEnd | Op::End(_) => false,
-        Op::Call(f) => f < F_RAND,
+        Op::Call(f) => f < F_RAND || (f >= F_SINE && f <= F_LOW),
         _ => true,
     }
 }

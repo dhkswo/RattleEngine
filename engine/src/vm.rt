@@ -7,6 +7,7 @@ use crate::fixed::{self, ONE};
 use crate::nav;
 use crate::noise;
 use crate::schema::*;
+use crate::sound::{self, Synth};
 use crate::text::{fail, Fail, Out};
 use crate::world::{check_value, Due, Trigger, World, MAX_ENTITIES};
 
@@ -24,12 +25,13 @@ pub struct Machine {
     pub locals: [i64; 32],
     line: Out,
     pub pose: Vec<i64>, // an anim's channels
+    pub synth: Option<Synth>, // a sound's oscillators
     pub spent: i64, // operations over all runs
 }
 
 impl Machine {
     pub fn new() -> Machine {
-        Machine { stack: Vec::new(), locals: [0; 32], line: Out::new(), pose: Vec::new(), spent: 0 }
+        Machine { stack: Vec::new(), locals: [0; 32], line: Out::new(), pose: Vec::new(), synth: None, spent: 0 }
     }
 
     fn pop(&mut self) -> i64 {
@@ -100,6 +102,7 @@ pub fn resume(w: &mut World, m: &mut Machine, code: &Code, ctx: Ctx) -> Result<(
                 }
             }
             Op::Return => break,
+            Op::Call(f) if f >= F_SINE && f <= F_LOW => wave(m, f, at - 1),
             Op::Call(f) => left -= call(w, m, f)?,
             Op::Keys(n) => keys(m, n),
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => arithmetic(m, op)?,
@@ -110,6 +113,18 @@ pub fn resume(w: &mut World, m: &mut Machine, code: &Code, ctx: Ctx) -> Result<(
     }
     m.spent += BUDGET - left;
     Ok(())
+}
+
+fn wave(m: &mut Machine, f: usize, place: usize) {
+    let b = if f == F_LOW { m.pop() } else { 0 };
+    let a = if f == F_WHITE { 0 } else { m.pop() };
+    let v = match &mut m.synth {
+        Some(s) => {
+            if f == F_LOW { s.low(place, a, b) } else { s.wave(f, place, a) }
+        }
+        None => 0,
+    };
+    m.push(v);
 }
 
 // Linear between even steps.
@@ -468,6 +483,23 @@ fn act(w: &mut World, m: &mut Machine, f: usize) -> Result<i64, Fail> {
             let j = need(w, b)?;
             m.flag(nav::chase(w, i, j, c));
             return Ok(500);
+        }
+        F_PLAY => {
+            let from = if c != 0 { Some(position(w, need(w, c)?)) } else { None };
+            sound::play(w, (a >> 16) as usize - 1, b, from, false);
+            m.push(0);
+        }
+        F_MUSIC => {
+            let asset = (a >> 16) as usize - 1;
+            sound::stop(w, asset, true);
+            if !sound::is_on(w, asset) {
+                sound::play(w, asset, b, None, true);
+            }
+            m.push(0);
+        }
+        F_STOP => {
+            sound::stop(w, (a >> 16) as usize - 1, false);
+            m.push(0);
         }
         F_TICK => m.push(w.tick * ONE),
         _ => {

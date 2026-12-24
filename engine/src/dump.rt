@@ -182,6 +182,22 @@ fn moment(w: &World, out: &mut Out) {
         out.nl();
         i += 1;
     }
+    i = 0;
+    while i < w.plays.len() {
+        let p = w.plays[i];
+        out.s(b"raw play ");
+        out.int(p.tick);
+        out.c(32);
+        out.s(&w.assets[p.asset].name);
+        out.c(32);
+        out.num(p.left);
+        out.c(32);
+        out.num(p.right);
+        out.c(32);
+        out.int(p.end);
+        out.nl();
+        i += 1;
+    }
     out.s(b"raw rng 0x");
     out.hex(w.rng, 16);
     out.s(b"\nraw next ");

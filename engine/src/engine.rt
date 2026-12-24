@@ -13,6 +13,7 @@ use crate::render;
 use crate::report;
 use crate::rig::{self, Clip, Model, Part};
 use crate::schema::*;
+use crate::sound::{self, Play, Sound};
 use crate::text::{copy, eq, fail, is_name, parse_hex, part, Fail, Nearest, Out};
 use crate::tick::{press, release, settle, tick};
 use crate::vm::{is_comparison, run, Ctx};
@@ -100,6 +101,9 @@ impl Engine {
         if eq(&word, b"asset") {
             return self.asset(text, rest, d);
         }
+        if eq(&word, b"mix") {
+            return self.mix(text, rest, d);
+        }
         let mut p = Parser::new(text)?;
         if p.at_end() {
             return Ok(());
@@ -148,6 +152,10 @@ impl Engine {
             self.make(p, MODEL, d)?;
         } else if eq(name, b"anim") {
             self.make(p, CLIP, d)?;
+        } else if eq(name, b"sound") {
+            self.make(p, SOUND, d)?;
+        } else if eq(name, b"tune") {
+            self.make(p, TUNE, d)?;
         } else if eq(name, b"prefab") {
             self.prefab(p)?;
         } else if eq(name, b"spawn") {
@@ -319,6 +327,20 @@ impl Engine {
             warnings = rig::describe_model(w, &made, false, &mut d.out)?;
             slot = self.bank.models.len();
             self.bank.models.push(made);
+        } else if kind == SOUND {
+            span = seconds(p, 60)?;
+            p.sounding = true;
+            let code = p.program(w, &sound::SOUND_NAMES)?;
+            let (raw, _) = sound::render(w, &code, span, 440 * ONE, span, 0)?;
+            let made = sound::finish(raw, Some(code));
+            warnings = sound::describe(&made, false, &mut d.out);
+            slot = self.bank.sounds.len();
+            self.bank.sounds.push(made);
+        } else if kind == TUNE {
+            let made = tune(w, &self.bank, p)?;
+            warnings = sound::describe(&made, false, &mut d.out);
+            slot = self.bank.sounds.len();
+            self.bank.sounds.push(made);
         } else {
             span = seconds(p, 60)?;
             p.posing = true;
@@ -331,10 +353,34 @@ impl Engine {
         d.tail.key(b"warnings");
         d.tail.int(warnings);
         let new = Asset { name, kind, span, slot, source: copy(p.text) };
-        if at >= 0 {
-            self.world.assets[at as usize] = new;
-        } else {
+        if at < 0 {
             self.world.assets.push(new);
+            return Ok(());
+        }
+        let old = self.world.assets.clone();
+        self.world.assets[at as usize] = new;
+        if kind == SOUND {
+            if let Err(f) = self.replay() {
+                self.world.assets = old;
+                return Err(f);
+            }
+        }
+        Ok(())
+    }
+
+    // Makes all tunes again, since a sound has changed.
+    fn replay(&mut self) -> Result<(), Fail> {
+        let mut i = 0;
+        while i < self.world.assets.len() {
+            if self.world.assets[i].kind == TUNE {
+                let source = copy(&self.world.assets[i].source);
+                let mut p = Parser::new(&source)?;
+                p.i = 2;
+                let made = tune(&mut self.world, &self.bank, &mut p)?;
+                self.world.assets[i].slot = self.bank.sounds.len();
+                self.bank.sounds.push(made);
+            }
+            i += 1;
         }
         Ok(())
     }
@@ -365,6 +411,20 @@ impl Engine {
             return Err(fail(b"bad_name", from + 1, &name, &near.best));
         }
         let (kind, slot) = (self.world.assets[at as usize].kind, self.world.assets[at as usize].slot);
+        if path.len() > 0 && kind >= SOUND {
+            let s = &self.bank.sounds[slot].samples;
+            let mut wide = Vec::with_capacity(s.len());
+            let mut i = 0;
+            while i < s.len() {
+                wide.push(s[i] as i64);
+                i += 1;
+            }
+            d.file = sound::wav(&wide, 1);
+            d.tail.key(b"file");
+            d.tail.s(&path);
+            d.path = path;
+            return Ok(());
+        }
         if path.len() > 0 {
             let (rgb, width, height) = if kind == TEXTURE {
                 let t = &self.bank.textures[slot];
@@ -381,6 +441,8 @@ impl Engine {
         let w = &mut self.world;
         let n = if kind == TEXTURE {
             make::describe(&self.bank.textures[slot], true, &mut d.out)
+        } else if kind >= SOUND {
+            sound::describe(&self.bank.sounds[slot], true, &mut d.out)
         } else if kind == MODEL {
             rig::describe_model(w, &self.bank.models[slot], true, &mut d.out)?
         } else {
@@ -388,6 +450,61 @@ impl Engine {
         };
         d.tail.key(b"warnings");
         d.tail.int(n);
+        Ok(())
+    }
+
+    // `mix [FILE]`
+    fn mix(&mut self, text: &[u8], from: usize, d: &mut Done) -> Result<(), Fail> {
+        let (path, _) = first_word(text, from);
+        let w = &self.world;
+        let rate = w.settings[RATE] >> 16;
+        if path.len() == 0 {
+            let mut i = 0;
+            while i < w.plays.len() {
+                let p = w.plays[i];
+                d.out.s(b"play tick=");
+                d.out.int(p.tick);
+                d.out.key(b"name");
+                d.out.s(&w.assets[p.asset].name);
+                d.out.key(b"left");
+                d.out.num(p.left);
+                d.out.key(b"right");
+                d.out.num(p.right);
+                if p.end < 0 {
+                    d.out.s(b" loops");
+                } else if p.end > 0 {
+                    d.out.key(b"until");
+                    d.out.int(p.end);
+                }
+                d.out.nl();
+                i += 1;
+            }
+            d.tail.key(b"plays");
+            d.tail.int(w.plays.len() as i64);
+            return Ok(());
+        }
+        // The last ten minutes at most.
+        let end = w.tick * sound::PER_SECOND / rate;
+        let n = fixed::min(end, 600 * sound::PER_SECOND);
+        let mut both = Vec::with_capacity(n as usize * 2);
+        while (both.len() as i64) < n * 2 {
+            both.push(0);
+        }
+        sound::mix(w, &self.bank.sounds, end - n, n, &mut both);
+        let mut over = 0;
+        let mut i = 0;
+        while i < both.len() {
+            over += (fixed::abs(both[i]) > 32767) as i64;
+            i += 1;
+        }
+        d.file = sound::wav(&both, 2);
+        d.tail.key(b"file");
+        d.tail.s(&path);
+        d.tail.key(b"seconds");
+        d.tail.num(n * ONE / sound::PER_SECOND);
+        d.tail.key(b"clipped");
+        d.tail.int(over);
+        d.path = path;
         Ok(())
     }
 
@@ -972,9 +1089,18 @@ impl Engine {
             self.spawn(p, true)?;
             return Ok(());
         }
-        let what = p.name(b"spawn, contact, due, key, rng, next, started, over or tick")?;
+        let what = p.name(b"spawn, contact, due, key, play, rng, next, started, over or tick")?;
         let w = &mut self.world;
-        if eq(&what, b"contact") {
+        if eq(&what, b"play") {
+            let tick = literal(p)? >> 16;
+            let asset = p.audio(w)?;
+            let (left, right) = (literal(p)?, literal(p)?);
+            let end = literal(p)? >> 16;
+            if tick < 0 || fixed::max(fixed::abs(left), fixed::abs(right)) > 4 * ONE || w.plays.len() >= 4096 {
+                return Err(fail(b"bad_value", 0, b"play", b"TICK NAME LEFT RIGHT END"));
+            }
+            w.plays.push(Play { tick, asset, left, right, end });
+        } else if eq(&what, b"contact") {
             w.contacts.push([literal(p)? >> 16, literal(p)? >> 16]);
         } else if eq(&what, b"due") {
             let tick = literal(p)? >> 16;
@@ -1003,7 +1129,7 @@ impl Engine {
             } else if eq(&what, b"tick") {
                 w.tick = n;
             } else {
-                return Err(fail(b"bad_name", 0, &what, b"spawn, contact, due, key, rng, next, started, over or tick"));
+                return Err(fail(b"bad_name", 0, &what, b"spawn, contact, due, key, play, rng, next, started, over or tick"));
             }
         }
         p.finish()
@@ -1164,6 +1290,38 @@ fn model(w: &mut World, p: &mut Parser) -> Result<Model, Fail> {
     Ok(m)
 }
 
+// `BPM SOUND [VOLUME] "NOTES" ...`
+fn tune(w: &mut World, bank: &Bank, p: &mut Parser) -> Result<Sound, Fail> {
+    let t = p.now();
+    let bpm = literal(p)? >> 16;
+    if bpm < 20 || bpm > 400 {
+        return Err(p.error_at(b"bad_value", t, b"beats per minute, 20 to 400"));
+    }
+    let mut all = Vec::new();
+    let mut steps = 0;
+    loop {
+        let t = p.now();
+        let at = p.audio(w)?;
+        if w.assets[at].kind != SOUND {
+            return Err(p.error_at(b"bad_value", t, b"a sound, not a tune"));
+        }
+        let volume = if p.now().kind == T_NUM { literal(p)? } else { ONE };
+        let t = p.next();
+        if t.kind != T_TEXT {
+            return Err(p.error_at(b"bad_syntax", t, b"\"NOTES\""));
+        }
+        let n = sound::notes(&p.word(t), t.a, w.assets[at].slot, w.assets[at].span, fixed::min(volume, 16 * ONE), &mut all)?;
+        steps = fixed::max(steps, n);
+        if p.at_end() {
+            break;
+        }
+    }
+    if steps == 0 || steps > 4 * bpm * 3 {
+        return Err(fail(b"bad_value", 0, b"notes", b"at least one step, and at most three minutes"));
+    }
+    sound::tune(w, &bank.sounds, &all, steps, bpm)
+}
+
 // A length above 0.
 fn seconds(p: &mut Parser, most: i64) -> Result<i64, Fail> {
     let t = p.now();
@@ -1268,6 +1426,8 @@ fn signature(r: &Row, out: &mut Out) {
             out.s(b"SIGNAL");
         } else if c == 102 {
             out.s(b"PREFAB");
+        } else if c == 97 {
+            out.s(b"SOUND");
         } else {
             out.c(c);
         }

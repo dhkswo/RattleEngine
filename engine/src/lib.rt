@@ -15,6 +15,7 @@ pub mod tick;
 pub mod nav;
 pub mod make;
 pub mod rig;
+pub mod sound;
 pub mod render;
 pub mod png;
 pub mod report;

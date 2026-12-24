@@ -18,6 +18,7 @@ Each feature gets a branch `feature/NAME`. It merges to `main` only after a repo
 | 10 | Errors | Each new way to fail has a code, a hint and a test |
 | 11 | Picture | If drawing changed, someone looked at a `shot` |
 | 12 | Honesty | The report lists what was not checked, and claims no proof that hasn't run |
+| 13 | Proofs | If `engine/src` or a proof changed: `tools/prove.sh --custom examples/Custom` says PROVED twice, and `tools/prove.sh --refuses` refuses every bug |
 
 ## Report form
 

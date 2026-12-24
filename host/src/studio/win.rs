@@ -11,6 +11,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Media::Audio::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFTNOWORDWRAP};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -19,23 +20,36 @@ use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BROWSEINFOW, SHBrowseFor
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::chat::{self, Agent, Chat, Settings};
-use crate::data::{self, Field};
+use crate::data;
 use crate::pack;
 use crate::play::{self, Input, Shared, lock};
 use crate::session::App;
+
+#[path = "panels.rs"]
+mod panels;
+use panels::*;
 
 const OPEN: usize = 1;
 const RUN: usize = 2;
 const STEP: usize = 3;
 const RESTART: usize = 4;
 const SHIP: usize = 5;
-const DATA: usize = 6;
+const PLAY: usize = 6;
 const CHAT: usize = 7;
 const SETTINGS: usize = 8;
 const EXPORT: usize = 9;
+const SELECT: usize = 10;
+const MOVE: usize = 11;
+const TURN: usize = 12;
+const SIZE: usize = 13;
+const SNAP: usize = 14;
+const GAME_VIEW: usize = 15;
+const THINGS: usize = 16;
+const UNDO: usize = 17;
+const REDO: usize = 18;
 const LIST: usize = 20;
-const APPLY: usize = 21;
-const UNDO: usize = 22;
+const PROPS: usize = 21;
+const VALUE: usize = 22;
 const SEND: usize = 30;
 const STOP: usize = 31;
 const FRESH: usize = 32;
@@ -61,15 +75,8 @@ struct Ui {
     status: HWND,
     log: HWND,
     command: HWND,
-    data: HWND,
-    list: HWND,
-    meaning: HWND,
-    value: HWND,
-    apply: HWND,
-    undo: HWND,
-    fields: Vec<Field>,
-    path: String,             // of the file in the data window
-    history: Vec<(String, Vec<u8>)>, // files as they were before each change
+    docks: Docks,
+    mouse: (f64, f64), // where it was over the picture
     talk: HWND,
     told: HWND,
     ask: HWND,
@@ -155,21 +162,21 @@ struct Maker {
 impl Maker {
     fn control(&self, parent: HWND, class: &str, text: &str, style: u32, id: usize) -> HWND {
         unsafe {
-            let edge = if class == "EDIT" || class == "SysListView32" { WS_EX_CLIENTEDGE } else { 0 };
             let style = WS_CHILD | WS_VISIBLE | style;
-            let w = CreateWindowExW(edge, wide(class).as_ptr(), wide(text).as_ptr(), style, 0, 0, 10, 10, parent, id as HMENU, self.instance, null());
+            let w = CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(), style, 0, 0, 10, 10, parent, id as HMENU, self.instance, null());
             SendMessageW(w, WM_SETFONT, self.font as usize, 1);
             w
         }
     }
 
     fn button(&self, parent: HWND, text: &str, id: usize) -> HWND {
-        self.control(parent, "BUTTON", text, WS_TABSTOP, id)
+        self.control(parent, "BUTTON", text, WS_TABSTOP | BS_OWNERDRAW as u32, id)
     }
 
     fn many_lines(&self, parent: HWND, read_only: bool) -> HWND {
         let only = if read_only { ES_READONLY as u32 } else { WS_TABSTOP };
         let w = self.control(parent, "EDIT", "", WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | only, 0);
+        dark(w);
         unsafe { SendMessageW(w, EM_SETLIMITTEXT, 1_000_000, 0) };
         w
     }
@@ -180,10 +187,12 @@ impl Maker {
 
     fn window(&self, class: &str, title: &str, width: i32, height: i32) -> HWND {
         unsafe {
-            CreateWindowExW(
+            let w = CreateWindowExW(
                 0, wide(class).as_ptr(), wide(title).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, width, height,
                 null_mut(), null_mut(), self.instance, null(),
-            )
+            );
+            dark(w);
+            w
         }
     }
 }
@@ -205,14 +214,14 @@ pub fn main(game: Option<String>) {
         InitCommonControlsEx(&controls);
         for (name, procedure) in [
             ("RattleMain", main_window as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
-            ("RattleView", view_window), ("RattleData", data_window), ("RattleChat", chat_window), ("RattleSettings", settings_window),
+            ("RattleView", view_window), ("RattleChat", chat_window), ("RattleSettings", settings_window),
         ] {
             let name = wide(name);
             let mut class: WNDCLASSW = zeroed();
             class.lpfnWndProc = Some(procedure);
             class.hInstance = instance;
             class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-            class.hbrBackground = (COLOR_BTNFACE + 1) as usize as HBRUSH;
+            class.hbrBackground = CreateSolidBrush(rgb(BACK));
             class.lpszClassName = name.as_ptr();
             RegisterClassW(&class);
         }
@@ -221,35 +230,23 @@ pub fn main(game: Option<String>) {
         let (ui_font, mono) = (font("Malgun Gothic"), font("Consolas"));
         let make = Maker { instance, font: ui_font };
         let s = |n: i32| n * dpi / 96;
-        let main = make.window("RattleMain", "RattleStudio", s(1280), s(760));
+        let main = make.window("RattleMain", "RattleStudio", s(1360), s(840));
         let view = make.control(main, "RattleView", "", 0, 0);
         let names = [
-            ("게임 열기", OPEN), ("정지", RUN), ("한 틱", STEP), ("다시 시작", RESTART), ("쉬핑으로 보기", SHIP), ("데이터", DATA), ("AI 대화", CHAT),
-            ("설정", SETTINGS), ("exe로 내보내기", EXPORT),
+            ("열기", OPEN), ("▶ 실행", PLAY), ("일시정지", RUN), ("한 틱", STEP), ("선택", SELECT), ("이동", MOVE), ("회전", TURN), ("크기", SIZE),
+            ("맞춤", SNAP), ("게임 카메라", GAME_VIEW), ("+ 추가", THINGS), ("되돌리기", UNDO), ("다시", REDO), ("AI 대화", CHAT), ("쉬핑으로 보기", SHIP),
+            ("exe로 내보내기", EXPORT), ("설정", SETTINGS),
         ];
         let buttons = names.iter().map(|(t, id)| make.button(main, t, *id)).collect();
-        let status = make.control(main, "STATIC", "", 0, 0);
+        let status = make.control(main, "STATIC", "", SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 0);
         let log = make.many_lines(main, true);
         let command = make.one_line(main);
         SendMessageW(log, WM_SETFONT, mono as usize, 1);
         SendMessageW(command, WM_SETFONT, mono as usize, 1);
         SendMessageW(command, EM_SETCUEBANNER, 1, wide("엔진 명령을 적고 Enter (예: help)").as_ptr() as LPARAM);
 
-        let data = make.window("RattleData", "게임 데이터", s(760), s(620));
-        let list = make.control(data, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, LIST);
-        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as isize);
-        for (i, (title, width)) in [("종류", 90), ("대상", 130), ("이름", 130), ("값", 340)].iter().enumerate() {
-            let mut title = wide(title);
-            let mut column: LVCOLUMNW = zeroed();
-            column.mask = LVCF_TEXT | LVCF_WIDTH;
-            column.cx = s(*width);
-            column.pszText = title.as_mut_ptr();
-            SendMessageW(list, LVM_INSERTCOLUMNW, i, &column as *const _ as LPARAM);
-        }
-        let meaning = make.control(data, "STATIC", "바꿀 줄을 고르세요.", 0, 0);
-        let value = make.one_line(data);
-        let apply = make.button(data, "저장", APPLY);
-        let undo = make.button(data, "되돌리기", UNDO);
+        let docks = make_docks(&make, main, dpi);
+        SendMessageW(docks.editor, WM_SETFONT, mono as usize, 1);
 
         let talk = make.window("RattleChat", "AI 대화", s(820), s(720));
         let told = make.many_lines(talk, true);
@@ -289,7 +286,7 @@ pub fn main(game: Option<String>) {
         let chat = if is_packed { None } else { Chat::new(shared.clone(), settings).ok() };
         UI.set(Some(Ui {
             shared: shared.clone(), chat, dpi, packed: is_packed, shipping: is_packed, old_place: zeroed(), main, view, buttons,
-            status, log, command, data, list, meaning, value, apply, undo, fields: Vec::new(), path: String::new(), history: Vec::new(), talk, told, ask,
+            status, log, command, docks, mouse: (0.0, 0.0), talk, told, ask,
             talk_buttons, who, name, role, talks: Vec::new(), listed: Vec::new(), shown: usize::MAX, board: (-1, Vec::new()), settings: options, instructions, custom, claude, fps, settings_rest,
         }));
         choose_ai(1);
@@ -308,11 +305,18 @@ pub fn main(game: Option<String>) {
         arrange_main();
         ShowWindow(main, SW_SHOW);
         SetFocus(view);
-        SetTimer(main, 1, 200, None);
+        SetTimer(main, 1, 100, None);
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            let forms = with(|u| (u.data, u.settings)).unwrap_or((null_mut(), null_mut()));
-            if !typed(&m) && IsDialogMessageW(forms.0, &m) == 0 && IsDialogMessageW(forms.1, &m) == 0 {
+            // The wheel is for what is under the mouse, whatever has the focus.
+            if m.message == WM_MOUSEWHEEL {
+                let under = WindowFromPoint(m.pt);
+                if GetWindowThreadProcessId(under, null_mut()) == GetWindowThreadProcessId(main, null_mut()) {
+                    m.hwnd = under;
+                }
+            }
+            let form = with(|u| u.settings).unwrap_or(null_mut());
+            if !typed(&m) && IsDialogMessageW(form, &m) == 0 {
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
@@ -344,10 +348,20 @@ fn prepare(exe: &std::path::Path, settings: &Settings, app: &mut App, game: Opti
 
 // Enter in the command line and in the chat's box.
 fn typed(m: &MSG) -> bool {
-    if m.message != WM_KEYDOWN || m.wParam != VK_RETURN as usize {
+    if m.message != WM_KEYDOWN {
         return false;
     }
-    let Some((command, ask, value, shared)) = with(|u| (u.command, u.ask, u.value, u.shared.clone())) else { return false };
+    let Some((command, ask, value, shared, main)) = with(|u| (u.command, u.ask, u.docks.editor, u.shared.clone(), u.main)) else { return false };
+    if m.hwnd == value && m.wParam == VK_ESCAPE as usize {
+        close_editor(false);
+        return true;
+    }
+    if m.wParam != VK_RETURN as usize {
+        let mut class = [0u16; 16];
+        unsafe { GetClassNameW(m.hwnd, class.as_mut_ptr(), 16) };
+        let ours = unsafe { GetAncestor(m.hwnd, GA_ROOT) } == main;
+        return ours && shortcut(m.wParam, narrow(&class).eq_ignore_ascii_case("edit"));
+    }
     if m.hwnd == command {
         let text = text_of(command);
         if !text.trim().is_empty() {
@@ -357,7 +371,7 @@ fn typed(m: &MSG) -> bool {
         return true;
     }
     if m.hwnd == value {
-        apply();
+        close_editor(true);
         return true;
     }
     if m.hwnd == ask && unsafe { GetKeyState(VK_SHIFT as i32) } >= 0 {
@@ -383,33 +397,54 @@ fn physical(code: usize) -> Option<&'static str> {
 // ---- the test window ----
 
 fn arrange_main() {
-    let Some((main, view, buttons, status, log, command, dpi, bare)) =
-        with(|u| (u.main, u.view, u.buttons.clone(), u.status, u.log, u.command, u.dpi, u.shipping))
-    else {
+    close_editor(true);
+    let Some((main, view, buttons, status, log, command, dpi, bare, docks)) = with(|u| {
+        let d = &u.docks;
+        (u.main, u.view, u.buttons.clone(), u.status, u.log, u.command, u.dpi, u.shipping, [d.search, d.list, d.title, d.props_list, d.meaning])
+    }) else {
         return;
     };
     unsafe {
         let mut r: RECT = zeroed();
         GetClientRect(main, &mut r);
         let s = |n: i32| n * dpi / 96;
-        for w in buttons.iter().chain([&status, &log, &command]) {
+        for w in buttons.iter().chain([&status, &log, &command]).chain(&docks) {
             ShowWindow(*w, if bare { SW_HIDE } else { SW_SHOWNA });
         }
         if bare {
             place(view, 0, 0, r.right, r.bottom);
         } else {
-            let (mut x, gap) = (s(8), s(6));
-            for (b, width) in buttons.iter().zip([84, 66, 60, 78, 104, 66, 70, 56, 112]) {
-                place(*b, x, s(8), s(width), s(28));
-                x += s(width) + gap;
+            // Files and playing at the left, tools next to them, and what opens other windows at the right.
+            let widths = [52, 92, 76, 56, 50, 50, 50, 50, 50, 88, 64, 72, 48, 72, 100, 108, 52];
+            let gaps = [14, 3, 3, 14, 3, 3, 3, 14, 3, 14, 3, 3, 0, 3, 3, 3, 0];
+            let mut x = s(8);
+            for (i, b) in buttons.iter().enumerate() {
+                if i == 13 {
+                    let rest: i32 = (13..17).map(|k| widths[k] + gaps[k]).sum();
+                    x = (r.right - s(rest + 8)).max(x + s(14));
+                }
+                place(*b, x, s(7), s(widths[i]), s(28));
+                x += s(widths[i] + gaps[i]);
             }
-            let (top, side) = (s(44), s(380).min(r.right / 2));
-            place(view, 0, top, r.right - side, r.bottom - top);
-            let x = r.right - side + gap;
-            let width = side - gap * 2;
-            place(status, x, top, width, s(150));
-            place(log, x, top + s(154), width, r.bottom - top - s(154) - s(40));
-            place(command, x, r.bottom - s(34), width, s(26));
+            let (top, gap) = (s(42), s(4));
+            let (left, right, low) = (s(230).min(r.right / 4), s(310).min(r.right / 3), s(190).min(r.bottom / 3));
+            let high = r.bottom - top - gap;
+            place(docks[0], gap, top, left - gap, s(24));
+            place(docks[1], gap, top + s(28), left - gap, high - s(28));
+            let x = left + gap;
+            let width = r.right - left - right - gap * 2;
+            place(view, x, top, width, r.bottom - top - low);
+            let y = r.bottom - low;
+            place(status, x + s(4), y + s(5), width - s(8), s(20));
+            place(log, x, y + s(27), width, low - s(27) - s(32));
+            place(command, x, r.bottom - s(28), width, s(24));
+            let x = r.right - right;
+            place(docks[2], x + s(6), top + s(4), right - s(10), s(20));
+            place(docks[3], x, top + s(28), right - gap, high - s(28) - s(44));
+            place(docks[4], x + s(6), r.bottom - s(42), right - s(10), s(38));
+            for (list, column, width) in [(docks[1], 0, left - gap - s(20)), (docks[3], 0, s(110)), (docks[3], 1, right - gap - s(130))] {
+                SendMessageW(list, LVM_SETCOLUMNWIDTH, column, width as isize);
+            }
         }
         GetClientRect(view, &mut r);
         with(|u| *lock(&u.shared.size) = (r.right.max(0) as usize, r.bottom.max(0) as usize));
@@ -448,7 +483,7 @@ fn ship(on: bool) {
 
 fn refresh_status() {
     let Some((shared, chat, status, log, run, main, packed)) = with(|u| {
-        (u.shared.clone(), u.chat.clone(), u.status, u.log, u.buttons[1], u.main, u.packed)
+        (u.shared.clone(), u.chat.clone(), u.status, u.log, u.buttons[2], u.main, u.packed)
     }) else {
         return;
     };
@@ -456,14 +491,22 @@ fn refresh_status() {
     if packed {
         return;
     }
-    let state = if s.over { "끝남" } else if s.ai { "AI가 작업 중이라 잠시 멈춤" } else if s.running { "실행 중" } else { "멈춤" };
-    let text = format!(
-        "{state}   틱 {}   {}프레임/초   그리기 {}ms   물체 {}개\n\n값  {}\n\n키  {}\n(그림을 한 번 누르면 키가 게임으로 갑니다)",
-        s.tick, s.fps, s.draw_ms, s.entities, s.globals, s.keys
-    );
-    set_text(status, &lines(&text));
-    set_text(run, if s.running && !s.over { "정지" } else { "실행" });
-    set_text(main, &if s.game.is_empty() { "RattleStudio".to_string() } else { format!("RattleStudio - {} (디버그)", s.game) });
+    refresh_docks(&shared);
+    let (playing, note) = with(|u| (u.docks.scene.playing, u.docks.scene.note.lines().next().unwrap_or("").to_string())).unwrap_or_default();
+    let state = if s.over { "끝남" } else if s.ai { "AI가 작업 중이라 잠시 멈춤" } else if s.running { "실행 중" } else if playing { "일시정지" } else { "편집 중" };
+    let mut text = format!("{state}   틱 {}   물체 {}개", s.tick, s.entities);
+    if playing {
+        text += &format!("   {}프레임/초   그리기 {}ms", s.fps, s.draw_ms);
+    }
+    if !note.is_empty() {
+        text += &format!("   |   {note}");
+    }
+    if playing && !s.keys.is_empty() {
+        text += &format!("   |   키 {}", s.keys);
+    }
+    set_text(status, &text);
+    set_text(run, if playing && !s.running && !s.over { "계속" } else { "일시정지" });
+    set_text(main, &if s.game.is_empty() { "RattleStudio".to_string() } else { format!("RattleStudio - {}", s.game) });
     let news = std::mem::take(&mut *lock(&shared.log));
     append(log, &news);
     if let Some(chat) = chat {
@@ -472,6 +515,9 @@ fn refresh_status() {
 }
 
 unsafe extern "system" fn main_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    if let Some(done) = painted(m, a, b) {
+        return done;
+    }
     unsafe {
         match m {
             WM_SIZE => arrange_main(),
@@ -481,6 +527,8 @@ unsafe extern "system" fn main_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
                 }
             }
             WM_TIMER => refresh_status(),
+            WM_NOTIFY => return notified(b),
+            WM_COMMAND if a & 0xffff == VALUE && a >> 16 == EN_KILLFOCUS as usize => close_editor(true),
             WM_COMMAND if a >> 16 == 0 && b != 0 => press(a & 0xffff),
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(w, m, a, b),
@@ -490,7 +538,10 @@ unsafe extern "system" fn main_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
 }
 
 fn press(id: usize) {
-    let Some((shared, main, view, data, talk, settings, ask)) = with(|u| (u.shared.clone(), u.main, u.view, u.data, u.talk, u.settings, u.ask)) else { return };
+    let Some((shared, main, view, talk, settings, ask)) = with(|u| (u.shared.clone(), u.main, u.view, u.talk, u.settings, u.ask)) else { return };
+    if pressed(&shared, main, id) {
+        return;
+    }
     unsafe {
         match id {
             OPEN => {
@@ -505,10 +556,6 @@ fn press(id: usize) {
             STEP => shared.send(Input::Step),
             RESTART => shared.send(Input::Restart),
             SHIP => return ship(true),
-            DATA => {
-                fill(true);
-                return front(data);
-            }
             CHAT => {
                 front(talk);
                 SetFocus(ask);
@@ -605,11 +652,12 @@ unsafe extern "system" fn view_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
                         StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, from.0, from.1, bits, &info, DIB_RGB_COLORS, SRCCOPY);
                     }
                 }
+                edge(dc, &r);
                 EndPaint(w, &p);
             }
             WM_ERASEBKGND => return 1,
-            WM_LBUTTONDOWN => {
-                SetFocus(w);
+            WM_LBUTTONDOWN..=WM_MOUSEWHEEL | WM_MOUSEMOVE => {
+                if with(|u| u.shipping) == Some(true) { SetFocus(w); } else { mouse(w, m, a, b) }
             }
             WM_KEYDOWN | WM_KEYUP => {
                 if a == VK_ESCAPE as usize && m == WM_KEYDOWN {
@@ -626,129 +674,6 @@ unsafe extern "system" fn view_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
             // Keys let go elsewhere would stay down for ever.
             WM_KILLFOCUS => {
                 with(|u| play::KEYS.iter().for_each(|k| u.shared.send(Input::Key(k, false))));
-            }
-            _ => return DefWindowProcW(w, m, a, b),
-        }
-        0
-    }
-}
-
-// ---- the data window ----
-
-// Reads the values of the game's file again. `always` also if the file is the same as before.
-fn fill(always: bool) {
-    let Some((shared, list, old, before)) = with(|u| (u.shared.clone(), u.list, u.fields.clone(), u.path.clone())) else { return };
-    let path = lock(&shared.status).game.clone();
-    let bytes = std::fs::read(&path).unwrap_or_default();
-    let fields = data::fields(&bytes);
-    if fields == old && path == before && !always {
-        return;
-    }
-    unsafe {
-        let chosen = SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-        let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0);
-        with(|u| (u.fields, u.path) = (fields.clone(), path.clone()));
-        SendMessageW(list, WM_SETREDRAW, 0, 0);
-        SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-        for (i, f) in fields.iter().enumerate() {
-            // Things without a name are told apart by where they stand.
-            let line = bytes[..f.start].iter().filter(|b| **b == b'\n').count() + 1;
-            let owner = if f.owner.starts_with('#') { format!("{} ({line}줄)", f.owner) } else { f.owner.clone() };
-            for (k, text) in [f.kind, &owner, &f.name, &f.value].iter().enumerate() {
-                let mut text = wide(text);
-                let mut item: LVITEMW = zeroed();
-                item.mask = LVIF_TEXT;
-                item.iItem = i as i32;
-                item.iSubItem = k as i32;
-                item.pszText = text.as_mut_ptr();
-                SendMessageW(list, if k == 0 { LVM_INSERTITEMW } else { LVM_SETITEMW }, 0, &item as *const _ as LPARAM);
-            }
-        }
-        SendMessageW(list, WM_SETREDRAW, 1, 0);
-        if path == before && chosen >= 0 && (chosen as usize) < fields.len() {
-            let mut item: LVITEMW = zeroed();
-            item.state = LVIS_SELECTED | LVIS_FOCUSED;
-            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-            let last = fields.len() as isize - 1;
-            SendMessageW(list, LVM_ENSUREVISIBLE, last as usize, 0);
-            SendMessageW(list, LVM_ENSUREVISIBLE, top as usize, 0);
-            SendMessageW(list, LVM_SETITEMSTATE, chosen as usize, &item as *const _ as LPARAM);
-        }
-        InvalidateRect(list, null(), 1);
-    }
-}
-
-fn chosen() -> Option<Field> {
-    let list = with(|u| u.list)?;
-    let i = unsafe { SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
-    with(|u| u.fields.get(usize::try_from(i).ok()?).cloned()).flatten()
-}
-
-fn apply() {
-    let Some((shared, value, meaning, path)) = with(|u| (u.shared.clone(), u.value, u.meaning, u.path.clone())) else { return };
-    let Some(field) = chosen() else { return set_text(meaning, "먼저 바꿀 줄을 고르세요.") };
-    let custom = lock(&shared.server).games[0].app.custom.clone();
-    let before = std::fs::read(&path).unwrap_or_default();
-    match data::save(&path, &custom, &field, &text_of(value)) {
-        Ok(()) => {
-            lock(&shared.server).team.has_written(crate::team::PERSON, path.as_bytes());
-            with(|u| u.history.push((path, before)));
-            fill(true);
-            shared.send(Input::Restart);
-            set_text(meaning, "저장했습니다. 게임을 다시 시작해 바로 적용했습니다.");
-        }
-        Err(why) => {
-            set_text(meaning, &why);
-            fill(false);
-        }
-    }
-}
-
-fn undo() {
-    let Some((shared, meaning, last)) = with(|u| (u.shared.clone(), u.meaning, u.history.pop())) else { return };
-    match last {
-        Some((path, bytes)) if std::fs::write(&path, &bytes).is_ok() => {
-            lock(&shared.server).team.has_written(crate::team::PERSON, path.as_bytes());
-            fill(true);
-            shared.send(Input::Restart);
-            set_text(meaning, "마지막으로 저장한 것을 되돌렸습니다.");
-        }
-        _ => set_text(meaning, "되돌릴 것이 없습니다."),
-    }
-}
-
-unsafe extern "system" fn data_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
-    unsafe {
-        match m {
-            WM_SIZE => {
-                if let Some((list, meaning, value, apply, undo, dpi)) = with(|u| (u.list, u.meaning, u.value, u.apply, u.undo, u.dpi)) {
-                    let (wide, high) = ((b & 0xffff) as i32, (b >> 16 & 0xffff) as i32);
-                    let s = |n: i32| n * dpi / 96;
-                    place(list, s(8), s(8), wide - s(16), high - s(128));
-                    place(meaning, s(8), high - s(112), wide - s(16), s(66));
-                    place(value, s(8), high - s(38), wide - s(196), s(28));
-                    place(apply, wide - s(180), high - s(38), s(80), s(28));
-                    place(undo, wide - s(94), high - s(38), s(86), s(28));
-                }
-            }
-            WM_NOTIFY => {
-                let n = &*(b as *const NMLISTVIEW);
-                if n.hdr.idFrom == LIST && n.hdr.code == LVN_ITEMCHANGED && n.uNewState & LVIS_SELECTED != 0 {
-                    if let Some(f) = chosen() {
-                        if let Some((value, meaning)) = with(|u| (u.value, u.meaning)) {
-                            set_text(value, &f.value);
-                            let about = data::meaning(&f.name);
-                            set_text(meaning, &format!("{} {} {}   {about}", f.kind, f.owner, f.name));
-                        }
-                    }
-                }
-            }
-            WM_COMMAND if a & 0xffff == APPLY => apply(),
-            WM_COMMAND if a & 0xffff == UNDO => undo(),
-            // The AI may have changed the file.
-            WM_ACTIVATE if a & 0xffff != 0 => fill(false),
-            WM_CLOSE => {
-                ShowWindow(w, SW_HIDE);
             }
             _ => return DefWindowProcW(w, m, a, b),
         }
@@ -876,6 +801,9 @@ fn send() {
 }
 
 unsafe extern "system" fn chat_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    if let Some(done) = painted(m, a, b) {
+        return done;
+    }
     unsafe {
         match m {
             WM_SIZE => {
@@ -965,6 +893,9 @@ unsafe extern "system" fn chat_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
 // ---- settings ----
 
 unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    if let Some(done) = painted(m, a, b) {
+        return done;
+    }
     unsafe {
         match m {
             WM_SIZE => {

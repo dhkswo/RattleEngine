@@ -94,30 +94,16 @@ fn trouble(text: &[u8], path: &str, custom: &str) -> (i64, String) {
     (failed, String::from_utf8_lossy(&out).into_owned())
 }
 
-// Puts a value into the file, unless the game would then have more errors than before.
-pub fn save(path: &str, custom: &str, field: &Field, value: &str) -> Result<(), String> {
-    let old = std::fs::read(path).map_err(|e| format!("파일을 읽지 못했습니다: {e}"))?;
-    if !fields(&old).contains(field) {
-        return Err("그사이 파일이 바뀌었습니다. 다시 골라 주세요.".into());
-    }
-    if value.trim().is_empty() || value.contains(['\n', '\r']) || value.contains("//") {
-        return Err("값을 한 줄로 적어 주세요.".into());
-    }
-    let new = replaced(&old, field, value);
-    // The value must stay one value: `1 b=2` or a comment would change what follows.
-    let same = |a: &Field, b: &Field| a.name == b.name && a.owner == b.owner && a.kind == b.kind;
-    let (before, after) = (fields(&old), fields(&new));
-    if before.len() != after.len() || !before.iter().zip(&after).all(|(a, b)| same(a, b)) {
-        return Err("값으로 쓸 수 없는 글자가 있습니다.".into());
-    }
-    let (was, is) = (trouble(&old, path, custom), trouble(&new, path, custom));
+// Whether a new text loads with no more errors than the old one.
+pub fn check(path: &str, custom: &str, old: &[u8], new: &[u8]) -> Result<(), String> {
+    let (was, is) = (trouble(old, path, custom), trouble(new, path, custom));
     if is.0 > was.0 {
-        return Err(format!("엔진이 받아들이지 않는 값이라 저장하지 않았습니다.\r\n{}", is.1.trim().replace('\n', "\r\n")));
+        return Err(format!("엔진이 받아들이지 않아 저장하지 않았습니다.\r\n{}", is.1.trim().replace('\n', "\r\n")));
     }
-    std::fs::write(path, new).map_err(|e| format!("파일에 쓰지 못했습니다: {e}"))
+    Ok(())
 }
 
-// What a property means, for the line under the table.
+// What a property means, for the line under the inspector.
 pub fn meaning(name: &str) -> &'static str {
     let base = name.split('.').next().unwrap_or(name);
     match base {
@@ -181,23 +167,5 @@ mod tests {
             let text = std::fs::read(format!("../games/{game}.rw")).unwrap();
             assert!(fields(&text).len() > 10, "{game}");
         }
-    }
-
-    #[test]
-    fn saves_only_what_the_engine_takes() {
-        let path = std::env::temp_dir().join(format!("rattle-data-{}.rw", std::process::id()));
-        let path = path.to_str().unwrap();
-        std::fs::write(path, "global lives=3 // three\nspawn b size=1,1,1 bounce=0.5\n").unwrap();
-        let all = || fields(&std::fs::read(path).unwrap());
-        save(path, "", &all()[0], "5").unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "global lives=5 // three\nspawn b size=1,1,1 bounce=0.5\n");
-        for bad in ["9", "abc", "1 mass=2", "1 // x", "", "1\n2", "\"", "1 }"] {
-            assert!(save(path, "", &all()[2], bad).is_err(), "{bad}");
-        }
-        assert!(save(path, "", &all()[1], "1,2").is_err());
-        let old = all()[1].clone();
-        save(path, "", &old, "2,2,2").unwrap();
-        assert!(save(path, "", &old, "3,3,3").is_err(), "it has changed since");
-        let _ = std::fs::remove_file(path);
     }
 }

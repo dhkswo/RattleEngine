@@ -1,0 +1,347 @@
+// Models and anims. A model is a tree of rigid parts. An anim is a program that offsets named parts, so it fits any
+// model that has them.
+
+use alloc::vec::Vec;
+
+use crate::compile::{Channel, Code};
+use crate::fixed::{self, abs, max, min, mul, ONE, V3};
+use crate::make::{work, Bank};
+use crate::schema::*;
+use crate::text::{eq, Fail, Out};
+use crate::vm::Machine;
+use crate::world::World;
+
+pub struct Model {
+    pub parts: Vec<Part>, // parents come first
+}
+
+pub struct Part {
+    pub name: Vec<u8>,
+    pub up: i64, // index of the parent, or -1
+    pub p: Vec<i64>, // schema::PART
+}
+
+pub struct Clip {
+    pub span: i64, // seconds
+    pub code: Code,
+    pub channels: Vec<Channel>,
+}
+
+pub const ANIM_NAMES: [&[u8]; 2] = [b"t", b"p"];
+
+// Where a part ended up. `size` has the scales of all parts above it too.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub joint: V3,
+    pub center: V3,
+    pub axes: [V3; 3],
+    pub half: V3,
+    scale: i64,
+}
+
+// Roll about z, then pitch about x, then yaw about y. Gives where the own x, y and z then point.
+pub fn axes(pitch: i64, yaw: i64, roll: i64) -> [V3; 3] {
+    let x = (fixed::sin(pitch), fixed::cos(pitch));
+    let y = (fixed::sin(yaw), fixed::cos(yaw));
+    let z = (fixed::sin(roll), fixed::cos(roll));
+    [turn(x, y, [z.1, z.0, 0]), turn(x, y, [-z.0, z.1, 0]), turn(x, y, [0, 0, ONE])]
+}
+
+fn turn(x: (i64, i64), y: (i64, i64), v: V3) -> V3 {
+    let up = mul(v[1], x.1) - mul(v[2], x.0);
+    let out = mul(v[1], x.0) + mul(v[2], x.1);
+    [mul(v[0], y.1) + mul(out, y.0), up, mul(out, y.1) - mul(v[0], y.0)]
+}
+
+pub fn from_local(axes: &[V3; 3], v: V3) -> V3 {
+    fixed::along(fixed::along(fixed::along([0, 0, 0], axes[0], v[0]), axes[1], v[1]), axes[2], v[2])
+}
+
+fn three(p: &Vec<i64>, at: usize) -> V3 {
+    [p[at], p[at + 1], p[at + 2]]
+}
+
+// Offsets of all parts at `phase`: x y z pitch yaw roll scale.
+pub fn pose(w: &mut World, model: &Model, clip: Option<&Clip>, phase: i64) -> Result<Vec<[i64; 7]>, Fail> {
+    let mut out = Vec::new();
+    while out.len() < model.parts.len() {
+        out.push([0, 0, 0, 0, 0, 0, ONE]);
+    }
+    if let Some(c) = clip {
+        let values = sample(w, c, phase)?;
+        let mut k = 0;
+        while k < values.len() {
+            let i = find_part(model, &c.channels[k].part);
+            if i >= 0 {
+                out[i as usize][c.channels[k].axis] = values[k];
+            }
+            k += 1;
+        }
+    }
+    Ok(out)
+}
+
+// The value of each channel.
+pub fn sample(w: &mut World, c: &Clip, phase: i64) -> Result<Vec<i64>, Fail> {
+    let mut m = Machine::new();
+    let mut k = 0;
+    while k < c.channels.len() {
+        m.pose.push(if c.channels[k].axis == 6 { ONE } else { 0 });
+        k += 1;
+    }
+    m.locals[0] = mul(phase, c.span);
+    m.locals[1] = phase;
+    work(w, &mut m, &c.code)?;
+    Ok(m.pose)
+}
+
+pub fn mixed(from: &Vec<[i64; 7]>, to: &Vec<[i64; 7]>, share: i64) -> Vec<[i64; 7]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < to.len() {
+        let mut v = to[i];
+        let mut k = 0;
+        while k < 7 {
+            v[k] = from[i][k] + mul(to[i][k] - from[i][k], share);
+            k += 1;
+        }
+        out.push(v);
+        i += 1;
+    }
+    out
+}
+
+pub fn find_part(model: &Model, name: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < model.parts.len() {
+        if eq(&model.parts[i].name, name) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+// Walks the tree from an entity's position, axes and scale.
+pub fn frames(model: &Model, offsets: &Vec<[i64; 7]>, at: V3, root: [V3; 3], scale: i64) -> Vec<Frame> {
+    let mut out: Vec<Frame> = Vec::new();
+    let mut i = 0;
+    while i < model.parts.len() {
+        let (part, o) = (&model.parts[i], offsets[i]);
+        let up = if part.up >= 0 {
+            out[part.up as usize]
+        } else {
+            Frame { joint: at, center: at, axes: root, half: [0, 0, 0], scale }
+        };
+        let p = &part.p;
+        let step = [p[PART_AT] + o[0], p[PART_AT + 1] + o[1], p[PART_AT + 2] + o[2]];
+        let joint = fixed::along(up.joint, from_local(&up.axes, step), up.scale);
+        let own = axes(p[PART_TURN] + o[3], p[PART_TURN + 1] + o[4], p[PART_TURN + 2] + o[5]);
+        let axes = [from_local(&up.axes, own[0]), from_local(&up.axes, own[1]), from_local(&up.axes, own[2])];
+        let scale = mul(up.scale, o[6]);
+        let center = fixed::along(joint, from_local(&axes, three(p, PART_OFF)), scale);
+        let mut half = fixed::along([0, 0, 0], three(p, PART_SIZE), scale / 2);
+        if p[PART_SHAPE] == 2 * ONE {
+            half = [half[0], half[0], half[0]];
+        }
+        out.push(Frame { joint, center, axes, half, scale });
+        i += 1;
+    }
+    out
+}
+
+// Lowest and highest corner of a part's box, in world axes.
+fn extent(f: &Frame, ball: bool) -> (V3, V3) {
+    let (mut lo, mut hi) = (f.center, f.center);
+    let mut k = 0;
+    while k < 3 {
+        let reach = if ball {
+            f.half[0]
+        } else {
+            mul(abs(f.axes[0][k]), f.half[0]) + mul(abs(f.axes[1][k]), f.half[1]) + mul(abs(f.axes[2][k]), f.half[2])
+        };
+        lo[k] -= reach;
+        hi[k] += reach;
+        k += 1;
+    }
+    (lo, hi)
+}
+
+pub fn bounds(model: &Model, all: &Vec<Frame>) -> (V3, V3) {
+    let (mut lo, mut hi) = ([i64::MAX; 3], [i64::MIN; 3]);
+    let mut i = 0;
+    while i < all.len() {
+        if model.parts[i].p[PART_SHAPE] != 0 {
+            let (a, b) = extent(&all[i], model.parts[i].p[PART_SHAPE] == 2 * ONE);
+            let mut k = 0;
+            while k < 3 {
+                lo[k] = min(lo[k], a[k]);
+                hi[k] = max(hi[k], b[k]);
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    if lo[0] == i64::MAX { ([0; 3], [0; 3]) } else { (lo, hi) }
+}
+
+const FLAT: [V3; 3] = [[ONE, 0, 0], [0, ONE, 0], [0, 0, ONE]];
+
+pub fn stand(w: &mut World, model: &Model, clip: Option<&Clip>, phase: i64) -> Result<Vec<Frame>, Fail> {
+    Ok(frames(model, &pose(w, model, clip, phase)?, [0, 0, 0], FLAT, ONE))
+}
+
+fn vector(out: &mut Out, name: &[u8], v: V3) {
+    out.key(name);
+    out.num(v[0]);
+    out.c(44);
+    out.num(v[1]);
+    out.c(44);
+    out.num(v[2]);
+}
+
+// Parts at rest, and parts that hang in the air. Returns the number of warnings.
+pub fn describe_model(w: &mut World, m: &Model, all_lines: bool, out: &mut Out) -> Result<i64, Fail> {
+    let all = stand(w, m, None, 0)?;
+    let mut warnings = 0;
+    let mut i = 0;
+    while i < all.len() {
+        let part = &m.parts[i];
+        let (lo, hi) = extent(&all[i], part.p[PART_SHAPE] == 2 * ONE);
+        if all_lines {
+            out.s(b"part ");
+            out.s(&part.name);
+            if part.up >= 0 {
+                out.s(b" of ");
+                out.s(&m.parts[part.up as usize].name);
+            }
+            vector(out, b"joint", all[i].joint);
+            vector(out, b"low", lo);
+            vector(out, b"high", hi);
+            out.nl();
+        }
+        if part.up >= 0 && part.p[PART_SHAPE] != 0 && m.parts[part.up as usize].p[PART_SHAPE] != 0 {
+            let (a, b) = extent(&all[part.up as usize], m.parts[part.up as usize].p[PART_SHAPE] == 2 * ONE);
+            let mut gap = 0;
+            let mut k = 0;
+            while k < 3 {
+                gap = max(gap, max(lo[k] - b[k], a[k] - hi[k]));
+                k += 1;
+            }
+            if gap > ONE / 50 {
+                out.s(b"warn ");
+                out.s(&part.name);
+                out.s(b" floats ");
+                out.num(gap);
+                out.s(b" away from ");
+                out.s(&m.parts[part.up as usize].name);
+                out.nl();
+                warnings += 1;
+            }
+        }
+        i += 1;
+    }
+    if all_lines {
+        let (lo, hi) = bounds(m, &all);
+        out.s(b"whole");
+        vector(out, b"low", lo);
+        vector(out, b"high", hi);
+        out.s(b" (from the entity's center; its collider reaches size / 2)\n");
+    }
+    Ok(warnings)
+}
+
+// The first model that has all parts of the clip: its name's index in World.assets, or -1.
+pub fn wearer(w: &World, bank: &Bank, c: &Clip) -> i64 {
+    let mut i = 0;
+    while i < w.assets.len() {
+        if w.assets[i].kind == MODEL {
+            let m = &bank.models[w.assets[i].slot];
+            let mut all = true;
+            let mut k = 0;
+            while k < c.channels.len() {
+                all = all && find_part(m, &c.channels[k].part) >= 0;
+                k += 1;
+            }
+            if all {
+                return i as i64;
+            }
+        }
+        i += 1;
+    }
+    -1
+}
+
+const STEPS: i64 = 32;
+
+// Range of each channel, whether the loop closes, and how low the model gets.
+pub fn describe_clip(w: &mut World, bank: &Bank, c: &Clip, all_lines: bool, out: &mut Out) -> Result<i64, Fail> {
+    let first = sample(w, c, 0)?;
+    let (mut lo, mut hi) = (first.clone(), first.clone());
+    let mut last = first.clone();
+    let mut i = 1;
+    while i <= STEPS {
+        last = sample(w, c, i * ONE / STEPS)?;
+        let mut k = 0;
+        while k < last.len() {
+            lo[k] = min(lo[k], last[k]);
+            hi[k] = max(hi[k], last[k]);
+            k += 1;
+        }
+        i += 1;
+    }
+    let mut warnings = 0;
+    let mut k = 0;
+    while k < last.len() {
+        let name = CHANNELS[c.channels[k].axis];
+        if all_lines {
+            out.s(&c.channels[k].part);
+            out.c(46);
+            out.s(name);
+            out.c(61);
+            out.num(lo[k]);
+            out.s(b"..");
+            out.num(hi[k]);
+            out.nl();
+        }
+        let jump = abs(last[k] - first[k]);
+        if jump * 20 > hi[k] - lo[k] && jump > ONE / 100 {
+            out.s(b"warn ");
+            out.s(&c.channels[k].part);
+            out.c(46);
+            out.s(name);
+            out.s(b" jumps by ");
+            out.num(jump);
+            out.s(b" where it loops; fine with once=1\n");
+            warnings += 1;
+        }
+        k += 1;
+    }
+    let at = wearer(w, bank, c);
+    if at < 0 {
+        out.s(b"warn no model has all the parts that it moves\n");
+        return Ok(warnings + 1);
+    }
+    if all_lines {
+        let m = &bank.models[w.assets[at as usize].slot];
+        out.s(b"on ");
+        out.s(&w.assets[at as usize].name);
+        let rest = bounds(m, &stand(w, m, None, 0)?);
+        let (mut low, mut high) = (i64::MAX, i64::MIN);
+        i = 0;
+        while i < STEPS {
+            let y = bounds(m, &stand(w, m, Some(c), i * ONE / STEPS)?).0[1];
+            low = min(low, y);
+            high = max(high, y);
+            i += 1;
+        }
+        out.key(b"lowest_point");
+        out.num(low);
+        out.s(b"..");
+        out.num(high);
+        out.key(b"at_rest");
+        out.num(rest.0[1]);
+        out.nl();
+    }
+    Ok(warnings)
+}

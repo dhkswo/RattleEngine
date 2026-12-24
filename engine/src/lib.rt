@@ -14,6 +14,7 @@ pub mod physics;
 pub mod tick;
 pub mod nav;
 pub mod make;
+pub mod rig;
 pub mod render;
 pub mod png;
 pub mod report;

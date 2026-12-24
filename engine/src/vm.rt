@@ -23,12 +23,13 @@ pub struct Machine {
     stack: Vec<i64>,
     pub locals: [i64; 32],
     line: Out,
+    pub pose: Vec<i64>, // an anim's channels
     pub spent: i64, // operations over all runs
 }
 
 impl Machine {
     pub fn new() -> Machine {
-        Machine { stack: Vec::new(), locals: [0; 32], line: Out::new(), spent: 0 }
+        Machine { stack: Vec::new(), locals: [0; 32], line: Out::new(), pose: Vec::new(), spent: 0 }
     }
 
     fn pop(&mut self) -> i64 {
@@ -210,6 +211,8 @@ fn simple(w: &mut World, m: &mut Machine, code: &Code, op: Op, ctx: Ctx) -> Resu
             let id = w.named(&code.texts[i]);
             m.stack.push(id * ONE);
         }
+        Op::Pose(i) => m.stack.push(m.pose[i]),
+        Op::SetPose(i) => m.pose[i] = m.pop(),
         Op::Dup => {
             let v = m.pop();
             m.stack.push(v);

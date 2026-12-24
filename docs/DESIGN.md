@@ -12,6 +12,7 @@
 | `physics.rt` | Bodies, contacts, ray casts | |
 | `nav.rt` | `sees` and `chase` | |
 | `make.rt`, `noise.rt` | Asset programs, their products (`Bank`), what `asset` says of them | Add a kind of asset |
+| `rig.rt` | Skeletons, poses, fades | |
 | `render.rt`, `png.rt` | Ray caster, picture file | |
 | `report.rt` | `state`, `diff`, `look`, `map`, event lines | |
 | `dump.rt` | State as commands | |

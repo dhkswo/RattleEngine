@@ -13,3 +13,33 @@ spawn trunk pos=4,0.7,0 size=0.4,1.4,0.4 tex=wood tile=1 color=0xffffff
 spawn ball pos=0,0.8,1 shape=sphere size=1.6,1.6,1.6 tex=beach tile=0 color=0xffffff
 spawn crate pos=-1.8,0.5,2 yaw=20 roll=0 tex=wood tile=0 color=0xffffff
 world cam=0,4,10 look=0,1,0
+
+model hero {
+  body size=0.5,0.6,0.28 at=0,0.1,0 color=0x2f6fd0;
+  head of body shape=sphere size=0.42,0.42,0.42 at=0,0.3,0 off=0,0.2,0 color=0xf0c8a0;
+  hat of head size=0.46,0.12,0.46 at=0,0.36,0 color=0xc03030;
+  nose of head size=0.08,0.08,0.1 at=0,0.2,0.22 color=0xe0a080;
+  arm_l of body size=0.14,0.5,0.14 at=0.33,0.25,0 off=0,-0.2,0;
+  arm_r of body size=0.14,0.5,0.14 at=-0.33,0.25,0 off=0,-0.2,0;
+  leg_l of body size=0.2,0.3,0.2 at=0.14,-0.3,0 off=0,-0.13,0 color=0x404858;
+  leg_r of body size=0.2,0.3,0.2 at=-0.14,-0.3,0 off=0,-0.13,0 color=0x404858;
+  shin_l of leg_l size=0.18,0.3,0.18 at=0,-0.27,0 off=0,-0.12,0 color=0x303440;
+  shin_r of leg_r size=0.18,0.3,0.18 at=0,-0.27,0 off=0,-0.12,0 color=0x303440;
+}
+anim walk 0.7 { let s = sin(p * 360); leg_l.pitch = s * 35; leg_r.pitch = -s * 35; shin_l.pitch = max(cos(p * 360), 0) * 45; shin_r.pitch = max(-cos(p * 360), 0) * 45; arm_l.pitch = -s * 30; arm_r.pitch = s * 30; body.y = abs(s) * -0.05; }
+anim wave 1 { arm_r.roll = -150 + sin(p * 720) * 20; head.roll = sin(p * 360) * 8; }
+// For once=1.
+anim jump 0.5 { body.y = keys(p, 0, 0.8, 0); arm_l.roll = keys(p, 0, 120, 0); arm_r.roll = -arm_l.roll; body.scale = keys(p, 1, 1.1, 1); }
+
+// Walks a square. Its collider is the box `size`; the model is only drawn.
+var turn=0
+prefab hero #hero shape=model model=hero anim=walk body=kinematic size=0.6,1.4,0.6 color=0x3f8f4f
+spawn guide from hero pos=-3,0.74,3.5
+rule stroll on tick #hero {
+  if every(90) { self.turn += 90; }
+  self.vel.x = sin(self.turn) * 1.5;
+  self.vel.z = cos(self.turn) * 1.5;
+  self.yaw += clamp(self.turn - self.yaw, -9, 9);
+}
+rule greet on press wave #hero { self.anim = wave; after(60, resume, self); }
+rule go_on on signal resume #hero { self.anim = walk; }

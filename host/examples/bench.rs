@@ -19,6 +19,17 @@ fn case(name: &str, limit_ms: f64, times: u32, mut f: impl FnMut()) -> bool {
     ok
 }
 
+fn load(e: &mut Engine, text: &str) {
+    let mut held = String::new();
+    for l in text.lines() {
+        held += l;
+        held.push('\n');
+        if rattle_engine::lexer::depth(held.as_bytes()) <= 0 {
+            run(e, &std::mem::take(&mut held));
+        }
+    }
+}
+
 fn crowd(n: i64) -> Engine {
     let mut e = Engine::new();
     run(&mut e, "tags a");
@@ -39,14 +50,7 @@ fn main() {
     ok &= case("tick, 1000 dynamic bodies with a rule each", 16.0, 60, || run(&mut b, "step 1"));
     let mut c = Engine::new();
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../games/courtyard.rw")).unwrap();
-    let mut held = String::new();
-    for l in text.lines() {
-        held += l;
-        held.push('\n');
-        if rattle_engine::lexer::depth(held.as_bytes()) <= 0 {
-            run(&mut c, &std::mem::take(&mut held));
-        }
-    }
+    load(&mut c, &text);
     run(&mut c, "do @player.hp = 1000000;");
     ok &= case("tick, courtyard game with 2 path searches", 1.0, 300, || run(&mut c, "step 1"));
     ok &= case("shot 320x180, courtyard, shadows on", 250.0, 5, || run(&mut c, "shot x.png 320 180"));
@@ -55,5 +59,10 @@ fn main() {
         run(&mut b, "save s");
         run(&mut b, "load s");
     });
+    let mut w = Engine::new();
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../games/workshop.rw")).unwrap();
+    load(&mut w, &text);
+    ok &= case("shot 320x180, workshop, textures and a model", 250.0, 10, || run(&mut w, "shot a.png 320 180"));
+    ok &= case("texture 128, 2 noises", 100.0, 10, || run(&mut w, "texture t 128 { light = noise(u * 8, v * 8, 8) + noise(u * 32, v * 32, 32); }"));
     std::process::exit(if ok { 0 } else { 1 });
 }

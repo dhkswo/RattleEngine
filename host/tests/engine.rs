@@ -244,6 +244,45 @@ fn textures() {
     assert_eq!(good(&mut Engine::new(), example), "ok warnings=0\n");
 }
 
+#[test]
+fn models_and_anims() {
+    let mut e = Engine::new();
+    let help = good(&mut e, "help assets");
+    let example = |word: &str| help.lines().find_map(|l| l.find(word).map(|i| l[i..].to_string())).unwrap();
+    assert_eq!(good(&mut e, &example("model hero")), "ok warnings=0\n");
+    assert_eq!(good(&mut e, &example("anim walk")), "ok warnings=0\n");
+    good(&mut e, "anim fall 0.5 { body.pitch = keys(p, 0, 90); leg_l.x = p; }");
+    good(&mut e, "spawn a shape=model model=hero anim=walk size=1,2,1\nspawn b shape=model model=hero");
+    good(&mut e, "step 19\nexpect @a.shown == walk\nexpect abs(@a.phase - 0.5) < 0.001\nexpect @a.mix == 1");
+    // A change fades, and once stops at the end.
+    good(&mut e, "do @a.anim = fall; @a.once = 1;\nstep 1\nexpect @a.back == walk\nexpect @a.mix < 1\nexpect @a.phase == 0");
+    let fading = good(&mut e, "dump");
+    good(&mut e, "step 40\nexpect @a.phase == 1\nexpect @a.mix == 1");
+    let mut f = Engine::new();
+    feed(&mut f, &fading);
+    good(&mut f, "step 40");
+    assert_eq!(e.world.hash(), f.world.hash());
+    assert!(e.run(b"shot a.png 64 64").file == f.run(b"shot a.png 64 64").file);
+    // A joint carries what hangs on it: the arm turns about the shoulder, and the hand with it.
+    good(&mut e, "reset\nmodel m { arm size=1,1,1 off=0,-2,0; hand of arm at=0,-4,0 size=1,1,1; }\nanim up 1 { arm.pitch = 90; }");
+    good(&mut e, "spawn m shape=model model=m anim=up\nworld cam=0,50,0 look=0,0,0 ortho=20");
+    let rows: Vec<String> = good(&mut e, "look 40 20").lines().take(20).map(String::from).collect();
+    let near: Vec<usize> = (0..20).filter(|y| rows[*y].contains('A')).collect();
+    assert!(near.iter().all(|y| *y < 10) && near[0] <= 6, "both point to -z, which is up in this view: {near:?}");
+    err(&mut e, "model m { a; a; }", "name_taken");
+    err(&mut e, "model m { a of b; }", "bad_name");
+    err(&mut e, "model m { }", "bad_value");
+    err(&mut e, "model m { a shape=model; }", "bad_value");
+    err(&mut e, "anim w 1 { arm.bend = 3; }", "bad_prop");
+    err(&mut e, "anim w 0 { arm.x = 3; }", "bad_value");
+    err(&mut e, "do @m.anim = m;", "bad_value");
+    err(&mut e, "do @m.shown = up;", "read_only");
+    assert!(good(&mut e, "model f { a size=1,1,1; b of a at=0,3,0; }").starts_with("warn b floats"));
+    assert!(good(&mut e, "anim j 1 { arm.pitch = p * 90; }").starts_with("warn arm.pitch jumps by 90"));
+    assert!(e.run(b"asset up a.png").file.starts_with(b"\x89PNG"));
+    err(&mut e, "asset none a.png", "bad_name");
+}
+
 // Random edits of real commands. Nothing may panic, and errors may not change state.
 #[test]
 fn fuzz() {
@@ -260,7 +299,7 @@ fn fuzz() {
         }
     }
     for l in ["step 20", "do @player.vel = 1000, -1000, 1000;", "do spawn(spark, 16000, -16000, 0);", "state", "diff", "look 20 9", "map xz 0 0 9 9 1", "press jump 2",
-        "shot a.png 16 9", "dump", "check", "help rule", "ray 0 9 0 0 -1 0", "eval 1073741824 * 1073741824 * -9, sqrt(1073741823), 1/0.00002", "world fov=5 ortho=4000", "raw tick 5", "raw spawn q id=900 mesh=9 shape=mesh", "raw next 1000", "raw contact 1 9", "raw due 9 respawn 77", "do @player.mesh = 4; @player.shape = mesh;", "get @player", "events 5", "rules"] {
+        "shot a.png 16 9", "dump", "check", "help rule", "ray 0 9 0 0 -1 0", "eval 1073741824 * 1073741824 * -9, sqrt(1073741823), 1/0.00002", "world fov=5 ortho=4000", "raw tick 5", "raw spawn q id=900 mesh=9 shape=mesh", "raw next 1000", "raw contact 1 9", "raw due 9 respawn 77", "do @player.mesh = 4; @player.shape = mesh;", "get @player", "asset", "asset brick", "asset hero a.png", "asset walk", "do @guide.anim = wave; @guide.pace = -3;", "raw spawn z shape=model model=hero shown=walk back=wave mix=0.5 id=950", "get @player", "events 5", "rules"] {
         lines.push(l.to_string());
     }
     let words: Vec<&str> = "0 1 -1 0.5 16000 -16000 1073741823 0.00001 99999999999 ( ) { } , ; = . * / % && @player @1 #hero $score self other box sphere mesh dynamic kinematic pos vel size mass bounce parent=@player ttl=1 shape=mesh rand( destroy( spawn( hero hat while if".split(' ').collect();

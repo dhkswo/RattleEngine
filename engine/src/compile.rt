@@ -54,6 +54,8 @@ pub enum Op {
     LogEnd,
     End(usize),
     Return,
+    Pose(usize), // a channel of an anim
+    SetPose(usize),
 }
 
 #[derive(Clone)]
@@ -81,6 +83,15 @@ pub struct Parser<'a> {
     pub code: Code,
     locals: Vec<Vec<u8>>,
     pub emitted: Vec<usize>, // signals that this code emits, for `check`
+    pub posing: bool, // PART.CHANNEL is a name
+    pub sounding: bool, // sine and its like work
+    pub channels: Vec<Channel>,
+}
+
+#[derive(Clone)]
+pub struct Channel {
+    pub part: Vec<u8>,
+    pub axis: usize, // in schema::CHANNELS
 }
 
 // Where an assignment goes. For Prop and Var the entity is already on the stack.
@@ -93,6 +104,7 @@ enum Place {
     Var(usize),
     Props(usize), // vector that starts here
     Settings(usize),
+    Pose(usize),
 }
 
 pub const MAX_LOCALS: usize = 32;
@@ -110,7 +122,7 @@ impl<'a> Parser<'a> {
     pub fn new(text: &'a [u8]) -> Result<Parser<'a>, Fail> {
         let tokens = lex(text)?;
         let code = Code { ops: Vec::new(), texts: Vec::new() };
-        Ok(Parser { text, tokens, i: 0, code, locals: Vec::new(), emitted: Vec::new() })
+        Ok(Parser { text, tokens, i: 0, code, locals: Vec::new(), emitted: Vec::new(), posing: false, sounding: false, channels: Vec::new() })
     }
 
     pub fn now(&self) -> Token {
@@ -439,7 +451,10 @@ impl<'a> Parser<'a> {
     // A bare word: self, other, a local, world.setting or a constant.
     fn plain(&mut self, w: &World, t: Token, name: &[u8]) -> Result<(), Fail> {
         let local = self.find_local(name);
-        if local >= 0 {
+        if self.posing && local < 0 && self.is(sign(46)) {
+            let k = self.channel(name)?;
+            self.op(Op::Pose(k));
+        } else if local >= 0 {
             self.op(Op::Local(local as usize));
         } else if eq(name, b"self") {
             self.op(Op::Own);
@@ -479,7 +494,7 @@ impl<'a> Parser<'a> {
             Place::Var(i) => (1, i, false),
             Place::Settings(i) => (2, i, true),
             Place::Setting(i) => (2, i, false),
-            Place::Local(i) | Place::Global(i) => (1, i, false),
+            Place::Local(i) | Place::Global(i) | Place::Pose(i) => (1, i, false),
         })
     }
 
@@ -490,22 +505,51 @@ impl<'a> Parser<'a> {
         Ok(core::mem::replace(&mut self.code, Code { ops: Vec::new(), texts: Vec::new() }))
     }
 
-    // After `world.`
-    fn setting(&mut self) -> Result<Place, Fail> {
-        let t = self.now();
-        let name = self.name(b"a setting")?;
-        let whole = find(&SETTING, &name);
-        if whole >= 0 {
-            return Ok(Place::Setting(whole as usize));
+    // `.CHANNEL` after a part's name.
+    fn channel(&mut self, part: &[u8]) -> Result<usize, Fail> {
+        self.want(46)?;
+        let word = self.name(b"x y z pitch yaw roll or scale")?;
+        let mut axis = 0;
+        while axis < CHANNELS.len() && !eq(CHANNELS[axis], &word) {
+            axis += 1;
         }
-        let base = find_vector(&SETTING, &name);
+        if axis == CHANNELS.len() {
+            self.i -= 1;
+            return Err(self.error(b"bad_prop", b"x y z pitch yaw roll or scale"));
+        }
+        let mut k = 0;
+        while k < self.channels.len() {
+            if self.channels[k].axis == axis && eq(&self.channels[k].part, part) {
+                return Ok(k);
+            }
+            k += 1;
+        }
+        self.channels.push(Channel { part: copy(part), axis });
+        Ok(k)
+    }
+
+    // `NAME` or `NAME.x` of a table: its row, and whether it stands for three.
+    pub fn row(&mut self, table: &[Prop]) -> Result<(usize, bool), Fail> {
+        let t = self.now();
+        let name = self.name(b"a setting or property")?;
+        let whole = find(table, &name);
+        if whole >= 0 {
+            return Ok((whole as usize, false));
+        }
+        let base = find_vector(table, &name);
         if base < 0 {
             let mut near = Nearest::new();
-            near_prop(&mut near, &SETTING, &name);
+            near_prop(&mut near, table, &name);
             return Err(self.error_at(b"bad_name", t, &near.best));
         }
         let axis = self.axis();
-        if axis < 0 { Ok(Place::Settings(base as usize)) } else { Ok(Place::Setting((base + axis) as usize)) }
+        Ok(if axis < 0 { (base as usize, true) } else { ((base + axis) as usize, false) })
+    }
+
+    // After `world.`
+    fn setting(&mut self) -> Result<Place, Fail> {
+        let (i, vector) = self.row(&SETTING)?;
+        Ok(if vector { Place::Settings(i) } else { Place::Setting(i) })
     }
 
     // `.x` `.y` `.z` as 0 1 2, or -1 with nothing taken.
@@ -552,6 +596,9 @@ impl<'a> Parser<'a> {
             return Err(self.error_at(b"bad_name", t, &near_row(&FUNC, &name)));
         }
         let row = &FUNC[f as usize];
+        if f >= F_SINE as i64 && f <= F_LOW as i64 && !self.sounding {
+            return Err(self.error_at(b"bad_name", t, b"works only in a sound"));
+        }
         self.want(40)?;
         let mut i = 0;
         while i < row.form.len() {
@@ -579,6 +626,8 @@ impl<'a> Parser<'a> {
             let s = w.signal(&name);
             self.emitted.push(s);
             s
+        } else if letter == 97 {
+            self.audio(w)? + 1
         } else if letter == 102 {
             self.prefab(w)?
         } else {
@@ -586,6 +635,28 @@ impl<'a> Parser<'a> {
         };
         self.op(Op::Num(n as i64 * ONE));
         Ok(())
+    }
+
+    // A sound or tune, as its index in World.assets.
+    pub fn audio(&mut self, w: &World) -> Result<usize, Fail> {
+        let t = self.now();
+        let name = self.name(b"a sound or tune")?;
+        let at = w.find_asset(&name);
+        if at < 0 || w.assets[at as usize].kind < SOUND {
+            let mut near = Nearest::new();
+            let mut i = 0;
+            while i < w.assets.len() {
+                if w.assets[i].kind >= SOUND {
+                    near.offer(&name, &w.assets[i].name);
+                }
+                i += 1;
+            }
+            if near.best.len() == 0 {
+                near.best = copy(b"define it first: sound NAME SECONDS { }");
+            }
+            return Err(self.error_at(b"bad_name", t, &near.best));
+        }
+        Ok(at as usize)
     }
 
     pub fn prefab(&mut self, w: &World) -> Result<usize, Fail> {
@@ -632,7 +703,20 @@ impl<'a> Parser<'a> {
         let t = self.now();
         self.block(w, 0)?;
         self.finish()?;
-        i = 0;
+        self.isolated(t)
+    }
+
+    // One expression that needs nothing from the world.
+    pub fn constant(&mut self, w: &mut World) -> Result<Code, Fail> {
+        let t = self.now();
+        self.code = Code { ops: Vec::new(), texts: Vec::new() };
+        self.expr(w, 0)?;
+        self.isolated(t)
+    }
+
+    // The code so far, if an asset may have it.
+    fn isolated(&mut self, t: Token) -> Result<Code, Fail> {
+        let mut i = 0;
         while i < self.code.ops.len() {
             if !pure(self.code.ops[i]) {
                 return Err(self.error_at(b"bad_value", t, b"only this asset's own names, let, and the functions min to blend; help assets"));
@@ -816,6 +900,10 @@ impl<'a> Parser<'a> {
         if local >= 0 && !self.is(sign(46)) {
             return self.store(w, Place::Local(local as usize));
         }
+        if self.posing && self.is(sign(46)) {
+            let k = self.channel(&name)?;
+            return self.store(w, Place::Pose(k));
+        }
         self.plain(w, t, &name)?;
         self.assign_member(w)
     }
@@ -848,6 +936,7 @@ impl<'a> Parser<'a> {
             Place::Local(i) => self.op(Op::Local(i)),
             Place::Global(i) => self.op(Op::Global(i)),
             Place::Setting(i) => self.op(Op::Setting(i)),
+            Place::Pose(i) => self.op(Op::Pose(i)),
             Place::Prop(i) => {
                 self.op(Op::Dup);
                 self.op(Op::Prop(i));
@@ -865,6 +954,7 @@ impl<'a> Parser<'a> {
             Place::Local(i) => self.op(Op::SetLocal(i)),
             Place::Global(i) => self.op(Op::SetGlobal(i)),
             Place::Setting(i) => self.op(Op::SetSetting(i)),
+            Place::Pose(i) => self.op(Op::SetPose(i)),
             Place::Prop(i) => self.op(Op::SetProp(i)),
             Place::Var(i) => self.op(Op::SetVar(i)),
             _ => {}
@@ -949,7 +1039,7 @@ fn pure(op: Op) -> bool {
         Op::Prop(_) | Op::SetProp(_) | Op::Var(_) | Op::SetVar(_) | Op::Name(_) => false,
         Op::Own | Op::Other | Op::NextTagged(_) => false,
         Op::LogText(_) | Op::LogValue | Op::LogEnd | Op::End(_) => false,
-        Op::Call(f) => f < F_RAND,
+        Op::Call(f) => f < F_RAND || (f >= F_SINE && f <= F_LOW),
         _ => true,
     }
 }
@@ -963,8 +1053,8 @@ fn constant(w: &World, name: &[u8]) -> i64 {
         return 0;
     }
     let mut i = 0;
-    while i < 4 {
-        if eq(BODIES[i], name) || eq(SHAPES[i], name) {
+    while i < SHAPES.len() {
+        if eq(SHAPES[i], name) || (i < 4 && eq(BODIES[i], name)) {
             return i as i64;
         }
         i += 1;

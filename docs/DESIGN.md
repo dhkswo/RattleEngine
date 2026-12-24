@@ -12,6 +12,8 @@
 | `physics.rt` | Bodies, contacts, ray casts | |
 | `nav.rt` | `sees` and `chase` | |
 | `make.rt`, `noise.rt` | Asset programs, their products (`Bank`), what `asset` says of them | Add a kind of asset |
+| `rig.rt` | Skeletons, poses, fades | |
+| `sound.rt` | Oscillators, tunes, what is playing, the mix | |
 | `render.rt`, `png.rt` | Ray caster, picture file | |
 | `report.rt` | `state`, `diff`, `look`, `map`, event lines | |
 | `dump.rt` | State as commands | |
@@ -22,7 +24,7 @@
 ## Recipes
 
 - **Property**: a row and an index constant in `schema.rt`, and `PROPS`. Parsing, checks, `help`, `state`, `diff`, `dump` and `hash` follow from the row. Then use it where it matters.
-- **Function**: a row in `FUNC` and its `F_` constant, a match arm in `vm.rt`. Pure ones go up to `F_RAND`, queries up to `F_TOUCHING`, and those with effects after, since `engine.rt` uses that order to know which commands need a backup.
+- **Function**: a row in `FUNC` and its `F_` constant, a match arm in `vm.rt`. Pure ones go up to `F_RAND`, those of sounds up to `F_LOW`, queries up to `F_TOUCHING`, and those with effects after, since `engine.rt` uses that order to know which commands need a backup.
 - **Command**: a row in `COMMAND`, a branch in `define`, `play`, `inspect` or `keep`. If it can fail after its first write, name it in `acts`.
 - **Event**: a row in `EVENT`, an `E_` constant up to `E_SIGNAL`, a `Trigger` where it happens.
 

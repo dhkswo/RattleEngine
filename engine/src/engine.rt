@@ -11,7 +11,9 @@ use crate::physics;
 use crate::png;
 use crate::render;
 use crate::report;
+use crate::rig::{self, Clip, Model, Part};
 use crate::schema::*;
+use crate::sound::{self, Play, Sound};
 use crate::text::{copy, eq, fail, is_name, parse_hex, part, Fail, Nearest, Out};
 use crate::tick::{press, release, settle, tick};
 use crate::vm::{is_comparison, run, Ctx};
@@ -99,6 +101,9 @@ impl Engine {
         if eq(&word, b"asset") {
             return self.asset(text, rest, d);
         }
+        if eq(&word, b"mix") {
+            return self.mix(text, rest, d);
+        }
         let mut p = Parser::new(text)?;
         if p.at_end() {
             return Ok(());
@@ -143,6 +148,14 @@ impl Engine {
             self.mesh(p)?;
         } else if eq(name, b"texture") {
             self.make(p, TEXTURE, d)?;
+        } else if eq(name, b"model") {
+            self.make(p, MODEL, d)?;
+        } else if eq(name, b"anim") {
+            self.make(p, CLIP, d)?;
+        } else if eq(name, b"sound") {
+            self.make(p, SOUND, d)?;
+        } else if eq(name, b"tune") {
+            self.make(p, TUNE, d)?;
         } else if eq(name, b"prefab") {
             self.prefab(p)?;
         } else if eq(name, b"spawn") {
@@ -294,23 +307,80 @@ impl Engine {
         if at < 0 && self.world.assets.len() >= MAX_ASSETS {
             return Err(fail(b"budget", 0, &name, b"at most 4096 assets"));
         }
-        let s = p.now();
-        let size = literal(p)? >> 16;
-        if size < 8 || size > 512 {
-            return Err(p.error_at(b"bad_value", s, b"a size of 8 to 512 pixels"));
+        let mut span = 0;
+        let warnings;
+        let slot;
+        let w = &mut self.world;
+        if kind == TEXTURE {
+            let s = p.now();
+            let size = literal(p)? >> 16;
+            if size < 8 || size > 512 {
+                return Err(p.error_at(b"bad_value", s, b"a size of 8 to 512 pixels"));
+            }
+            let code = p.program(w, &make::TEXTURE_NAMES)?;
+            let made = make::texture(w, &code, size as usize)?;
+            warnings = make::describe(&made, false, &mut d.out);
+            slot = self.bank.textures.len();
+            self.bank.textures.push(made);
+        } else if kind == MODEL {
+            let made = model(w, p)?;
+            warnings = rig::describe_model(w, &made, false, &mut d.out)?;
+            slot = self.bank.models.len();
+            self.bank.models.push(made);
+        } else if kind == SOUND {
+            span = seconds(p, 60)?;
+            p.sounding = true;
+            let code = p.program(w, &sound::SOUND_NAMES)?;
+            let (raw, _) = sound::render(w, &code, span, 440 * ONE, span, 0)?;
+            let made = sound::finish(raw, Some(code));
+            warnings = sound::describe(&made, false, &mut d.out);
+            slot = self.bank.sounds.len();
+            self.bank.sounds.push(made);
+        } else if kind == TUNE {
+            let made = tune(w, &self.bank, p)?;
+            warnings = sound::describe(&made, false, &mut d.out);
+            slot = self.bank.sounds.len();
+            self.bank.sounds.push(made);
+        } else {
+            span = seconds(p, 60)?;
+            p.posing = true;
+            let code = p.program(w, &rig::ANIM_NAMES)?;
+            let made = Clip { span, code, channels: p.channels.clone() };
+            warnings = rig::describe_clip(w, &self.bank, &made, false, &mut d.out)?;
+            slot = self.bank.clips.len();
+            self.bank.clips.push(made);
         }
-        let code = p.program(&mut self.world, &make::TEXTURE_NAMES)?;
-        let made = make::texture(&mut self.world, &code, size as usize)?;
-        let warnings = make::describe(&made, false, &mut d.out);
-        self.bank.textures.push(made);
-        let slot = self.bank.textures.len() - 1;
         d.tail.key(b"warnings");
         d.tail.int(warnings);
-        let new = Asset { name, kind, slot, source: copy(p.text) };
-        if at >= 0 {
-            self.world.assets[at as usize] = new;
-        } else {
+        let new = Asset { name, kind, span, slot, source: copy(p.text) };
+        if at < 0 {
             self.world.assets.push(new);
+            return Ok(());
+        }
+        let old = self.world.assets.clone();
+        self.world.assets[at as usize] = new;
+        if kind == SOUND {
+            if let Err(f) = self.replay() {
+                self.world.assets = old;
+                return Err(f);
+            }
+        }
+        Ok(())
+    }
+
+    // Makes all tunes again, since a sound has changed.
+    fn replay(&mut self) -> Result<(), Fail> {
+        let mut i = 0;
+        while i < self.world.assets.len() {
+            if self.world.assets[i].kind == TUNE {
+                let source = copy(&self.world.assets[i].source);
+                let mut p = Parser::new(&source)?;
+                p.i = 2;
+                let made = tune(&mut self.world, &self.bank, &mut p)?;
+                self.world.assets[i].slot = self.bank.sounds.len();
+                self.bank.sounds.push(made);
+            }
+            i += 1;
         }
         Ok(())
     }
@@ -340,19 +410,145 @@ impl Engine {
             }
             return Err(fail(b"bad_name", from + 1, &name, &near.best));
         }
-        let t = &self.bank.textures[self.world.assets[at as usize].slot];
-        if path.len() > 0 {
-            let n = t.levels[0].size;
-            d.file = png::encode(&t.rgb(), n, n);
+        let (kind, slot) = (self.world.assets[at as usize].kind, self.world.assets[at as usize].slot);
+        if path.len() > 0 && kind >= SOUND {
+            let s = &self.bank.sounds[slot].samples;
+            let mut wide = Vec::with_capacity(s.len());
+            let mut i = 0;
+            while i < s.len() {
+                wide.push(s[i] as i64);
+                i += 1;
+            }
+            d.file = sound::wav(&wide, 1);
             d.tail.key(b"file");
             d.tail.s(&path);
             d.path = path;
             return Ok(());
         }
-        let n = make::describe(t, true, &mut d.out);
+        if path.len() > 0 {
+            let (rgb, width, height) = if kind == TEXTURE {
+                let t = &self.bank.textures[slot];
+                (t.rgb(), t.levels[0].size, t.levels[0].size)
+            } else {
+                self.sheet(at, kind)?
+            };
+            d.file = png::encode(&rgb, width, height);
+            d.tail.key(b"file");
+            d.tail.s(&path);
+            d.path = path;
+            return Ok(());
+        }
+        let w = &mut self.world;
+        let n = if kind == TEXTURE {
+            make::describe(&self.bank.textures[slot], true, &mut d.out)
+        } else if kind >= SOUND {
+            sound::describe(&self.bank.sounds[slot], true, &mut d.out)
+        } else if kind == MODEL {
+            rig::describe_model(w, &self.bank.models[slot], true, &mut d.out)?
+        } else {
+            rig::describe_clip(w, &self.bank, &self.bank.clips[slot], true, &mut d.out)?
+        };
         d.tail.key(b"warnings");
         d.tail.int(n);
         Ok(())
+    }
+
+    // `mix [FILE]`
+    fn mix(&mut self, text: &[u8], from: usize, d: &mut Done) -> Result<(), Fail> {
+        let (path, _) = first_word(text, from);
+        let w = &self.world;
+        let rate = w.settings[RATE] >> 16;
+        if path.len() == 0 {
+            let mut i = 0;
+            while i < w.plays.len() {
+                let p = w.plays[i];
+                d.out.s(b"play tick=");
+                d.out.int(p.tick);
+                d.out.key(b"name");
+                d.out.s(&w.assets[p.asset].name);
+                d.out.key(b"left");
+                d.out.num(p.left);
+                d.out.key(b"right");
+                d.out.num(p.right);
+                if p.end < 0 {
+                    d.out.s(b" loops");
+                } else if p.end > 0 {
+                    d.out.key(b"until");
+                    d.out.int(p.end);
+                }
+                d.out.nl();
+                i += 1;
+            }
+            d.tail.key(b"plays");
+            d.tail.int(w.plays.len() as i64);
+            return Ok(());
+        }
+        // The last two minutes at most.
+        let end = w.tick * sound::PER_SECOND / rate;
+        let n = fixed::min(end, 120 * sound::PER_SECOND);
+        let mut both = Vec::with_capacity(n as usize * 2);
+        while (both.len() as i64) < n * 2 {
+            both.push(0);
+        }
+        sound::mix(w, &self.bank.sounds, end - n, n, &mut both);
+        let mut over = 0;
+        let mut i = 0;
+        while i < both.len() {
+            over += (fixed::abs(both[i]) > 32767) as i64;
+            i += 1;
+        }
+        d.file = sound::wav(&both, 2);
+        d.tail.key(b"file");
+        d.tail.s(&path);
+        d.tail.key(b"seconds");
+        d.tail.num(n * ONE / sound::PER_SECOND);
+        d.tail.key(b"clipped");
+        d.tail.int(over);
+        d.path = path;
+        Ok(())
+    }
+
+    // A model from four sides, or an anim's eight steps from the left, side by side.
+    fn sheet(&mut self, at: i64, kind: u8) -> Result<(Vec<u8>, usize, usize), Fail> {
+        let clip = kind == CLIP;
+        let on = if clip { rig::wearer(&self.world, &self.bank, &self.bank.clips[self.world.assets[at as usize].slot]) } else { at };
+        if on < 0 {
+            return Err(fail(b"bad_name", 0, &self.world.assets[at as usize].name, b"no model has all the parts that it moves"));
+        }
+        let m = &self.bank.models[self.world.assets[on as usize].slot];
+        let all = rig::stand(&mut self.world, m, None, 0)?;
+        let (lo, hi) = rig::bounds(m, &all);
+        let reach = fixed::max(fixed::max(-lo[0], hi[0]), fixed::max(-lo[2], hi[2]));
+        let step = fixed::max(reach * 5 / 2, ONE / 100);
+        let high = fixed::max((hi[1] - lo[1]) * 5 / 4, step);
+        let n = if clip { 8 } else { 4 };
+        let mut w = self.world.clone();
+        w.ents = Vec::new();
+        w.settings = defaults(&SETTING);
+        w.settings[ORTHO] = high;
+        w.settings[CAM] = step * (n - 1) / 2;
+        w.settings[LOOK] = w.settings[CAM];
+        w.settings[LOOK + 1] = (lo[1] + hi[1]) / 2;
+        w.settings[CAM + 1] = w.settings[LOOK + 1] + 20 * ONE;
+        w.settings[CAM + 2] = 100 * ONE;
+        w.settings[SKY] = 3158064 * ONE;
+        w.settings[AMBIENT] = ONE / 2;
+        let mut i = 0;
+        while i < n {
+            let mut f = w.blank();
+            f.p[POS] = step * i;
+            f.p[SHAPE_P] = 4 * ONE;
+            f.p[MODEL_P] = (on + 1) * ONE;
+            f.p[YAW] = if clip { 60 * ONE } else { [0, 45, 90, 180][i as usize] * ONE };
+            if clip {
+                f.p[ANIM] = (at + 1) * ONE;
+                f.p[PHASE] = i * ONE / n;
+            }
+            w.add(b"", -1, f);
+            i += 1;
+        }
+        let width = fixed::clamp(240 * step * n / high, 16, 1920);
+        Ok((render::picture(&w, &self.bank, width, 240), width as usize, 240))
     }
 
     fn prefab(&mut self, p: &mut Parser) -> Result<(), Fail> {
@@ -405,6 +601,7 @@ impl Engine {
         if id <= 0 || (self.world.ents.len() > 0 && self.world.ents[self.world.ents.len() - 1].id >= id) {
             return Err(fail(b"bad_value", 0, b"id", b"above 0 and rising"));
         }
+        self.world.next_id = fixed::max(self.world.next_id, id + 1);
         self.world.ents.push(Entity { id, name, prefab: from, tags: f.tags, p: f.p, v: f.v, dead: false });
         Ok(id)
     }
@@ -892,9 +1089,18 @@ impl Engine {
             self.spawn(p, true)?;
             return Ok(());
         }
-        let what = p.name(b"spawn, contact, due, key, rng, next, started, over or tick")?;
+        let what = p.name(b"spawn, contact, due, key, play, rng, next, started, over or tick")?;
         let w = &mut self.world;
-        if eq(&what, b"contact") {
+        if eq(&what, b"play") {
+            let tick = literal(p)? >> 16;
+            let asset = p.audio(w)?;
+            let (left, right) = (literal(p)?, literal(p)?);
+            let end = literal(p)? >> 16;
+            if tick < 0 || fixed::max(fixed::abs(left), fixed::abs(right)) > 4 * ONE || w.plays.len() >= 4096 {
+                return Err(fail(b"bad_value", 0, b"play", b"TICK NAME LEFT RIGHT END"));
+            }
+            w.plays.push(Play { tick, asset, left, right, end });
+        } else if eq(&what, b"contact") {
             w.contacts.push([literal(p)? >> 16, literal(p)? >> 16]);
         } else if eq(&what, b"due") {
             let tick = literal(p)? >> 16;
@@ -923,7 +1129,7 @@ impl Engine {
             } else if eq(&what, b"tick") {
                 w.tick = n;
             } else {
-                return Err(fail(b"bad_name", 0, &what, b"spawn, contact, due, key, rng, next, started, over or tick"));
+                return Err(fail(b"bad_name", 0, &what, b"spawn, contact, due, key, play, rng, next, started, over or tick"));
             }
         }
         p.finish()
@@ -1040,6 +1246,96 @@ fn size(p: &mut Parser, width: i64, height: i64) -> Result<(i64, i64), Fail> {
     Ok((a, b))
 }
 
+// `{ PART [of PART] PROP=E...; ... }`
+fn model(w: &mut World, p: &mut Parser) -> Result<Model, Fail> {
+    let mut m = Model { parts: Vec::new() };
+    p.want(123)?;
+    while !p.take(125) {
+        let t = p.now();
+        let name = p.name(b"a part's name, or }")?;
+        if rig::find_part(&m, &name) >= 0 || m.parts.len() == 64 {
+            return Err(p.error_at(b"name_taken", t, b"one name per part, at most 64 parts"));
+        }
+        let mut up = -1;
+        if p.take_word(b"of") {
+            let t = p.now();
+            up = rig::find_part(&m, &p.name(b"the part it hangs on")?);
+            if up < 0 {
+                return Err(p.error_at(b"bad_name", t, b"a part of this model, above this line"));
+            }
+        }
+        let mut values = defaults(&PART);
+        while !p.take(59) && !p.is(125) {
+            let t = p.now();
+            let (i, vector) = p.row(&PART)?;
+            p.want(61)?;
+            let mut k = 0;
+            while k < if vector { 3 } else { 1 } {
+                if k > 0 {
+                    p.want(44)?;
+                }
+                let code = p.constant(w)?;
+                let v = run(w, &code, NOBODY)?[0];
+                located(check_value(w, &PART[i + k], v), t)?;
+                values[i + k] = v;
+                k += 1;
+            }
+        }
+        m.parts.push(Part { name, up, p: values });
+    }
+    p.finish()?;
+    if m.parts.len() == 0 {
+        return Err(fail(b"bad_value", 0, b"{ }", b"at least one part"));
+    }
+    Ok(m)
+}
+
+// `BPM { SOUND [VOLUME] "NOTES"; ... }`
+fn tune(w: &mut World, bank: &Bank, p: &mut Parser) -> Result<Sound, Fail> {
+    let t = p.now();
+    let bpm = literal(p)? >> 16;
+    if bpm < 20 || bpm > 400 {
+        return Err(p.error_at(b"bad_value", t, b"beats per minute, 20 to 400"));
+    }
+    let mut all = Vec::new();
+    let mut steps = 0;
+    p.want(123)?;
+    while !p.take(125) {
+        let t = p.now();
+        let at = p.audio(w)?;
+        if w.assets[at].kind != SOUND {
+            return Err(p.error_at(b"bad_value", t, b"a sound, not a tune"));
+        }
+        let volume = if p.now().kind == T_NUM { literal(p)? } else { ONE };
+        let t = p.next();
+        if t.kind != T_TEXT {
+            return Err(p.error_at(b"bad_syntax", t, b"\"NOTES\""));
+        }
+        let n = sound::notes(&p.word(t), t.a, w.assets[at].slot, w.assets[at].span, fixed::min(volume, 16 * ONE), &mut all)?;
+        steps = fixed::max(steps, n);
+        if !p.is(125) {
+            p.want(59)?;
+        }
+    }
+    if steps == 0 || steps > 4 * bpm * 3 {
+        return Err(fail(b"bad_value", 0, b"notes", b"at least one step, and at most three minutes"));
+    }
+    sound::tune(w, &bank.sounds, &all, steps, bpm)
+}
+
+// A length above 0.
+fn seconds(p: &mut Parser, most: i64) -> Result<i64, Fail> {
+    let t = p.now();
+    let v = literal(p)?;
+    if v < ONE / 100 || v > most * ONE {
+        let mut hint = Out::new();
+        hint.s(b"seconds, 0.01 to ");
+        hint.int(most);
+        return Err(p.error_at(b"bad_value", t, &hint.b));
+    }
+    Ok(v)
+}
+
 // `@e` as an index into World.ents.
 fn target(w: &mut World, p: &mut Parser) -> Result<usize, Fail> {
     let t = p.now();
@@ -1055,7 +1351,7 @@ fn target(w: &mut World, p: &mut Parser) -> Result<usize, Fail> {
 fn help(p: &mut Parser, out: &mut Out) -> Result<(), Fail> {
     if p.at_end() {
         rows(&COMMAND, out, false);
-        out.s(b"help props|world|funcs|events|syntax|assets|errors for the other tables, or a NAME\n");
+        out.s(b"help props|world|funcs|events|syntax|parts|assets|errors for the other tables, or a NAME\n");
         return Ok(());
     }
     let t = p.now();
@@ -1072,6 +1368,8 @@ fn help(p: &mut Parser, out: &mut Out) -> Result<(), Fail> {
         rows(&EVENT, out, false);
     } else if eq(&what, b"syntax") {
         lines(SYNTAX, out);
+    } else if eq(&what, b"parts") {
+        props(&PART, out);
     } else if eq(&what, b"assets") {
         lines(ASSETS, out);
     } else if eq(&what, b"errors") {
@@ -1084,7 +1382,7 @@ fn help(p: &mut Parser, out: &mut Out) -> Result<(), Fail> {
         one_prop(&PROP, &what, out);
         one_prop(&SETTING, &what, out);
         if out.b.len() == before {
-            return Err(p.error(b"bad_name", b"commands, props, world, funcs, events, syntax, assets or errors"));
+            return Err(p.error(b"bad_name", b"commands, props, world, funcs, events, syntax, parts, assets or errors"));
         }
     }
     Ok(())
@@ -1129,6 +1427,8 @@ fn signature(r: &Row, out: &mut Out) {
             out.s(b"SIGNAL");
         } else if c == 102 {
             out.s(b"PREFAB");
+        } else if c == 97 {
+            out.s(b"SOUND");
         } else {
             out.c(c);
         }
@@ -1146,7 +1446,7 @@ fn rows(table: &[Row], out: &mut Out, letters: bool) {
 }
 
 fn prop(r: &Prop, out: &mut Out) {
-    let kinds: [&[u8]; 9] = [b"num", b"int", b"bool", b"body", b"shape", b"color", b"entity", b"mesh", b"texture"];
+    let kinds: [&[u8]; 11] = [b"num", b"int", b"bool", b"body", b"shape", b"color", b"entity", b"mesh", b"texture", b"model", b"anim"];
     out.s(r.name);
     out.key(b"kind");
     out.s(kinds[r.kind as usize]);
@@ -1154,7 +1454,9 @@ fn prop(r: &Prop, out: &mut Out) {
         out.s(b" read-only");
     } else {
         out.key(b"default");
-        if r.kind == COLOR {
+        if r.default < 0 && r.kind == COLOR {
+            out.s(b"entity's");
+        } else if r.kind == COLOR {
             out.s(b"0x");
             out.hex((r.default >> 16) as u64, 6);
         } else {

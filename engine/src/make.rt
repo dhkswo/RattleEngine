@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 use crate::compile::Code;
 use crate::fixed::{abs, clamp, max, min, mul, ONE};
 use crate::noise::channels;
+use crate::rig::{Clip, Model};
+use crate::sound::Sound;
 use crate::text::{fail, Fail, Out};
 use crate::vm::{resume, Ctx, Machine};
 use crate::world::World;
@@ -14,6 +16,9 @@ const MOST_WORK: i64 = 100000000;
 
 pub struct Bank {
     pub textures: Vec<Texture>,
+    pub models: Vec<Model>,
+    pub clips: Vec<Clip>,
+    pub sounds: Vec<Sound>, // and tunes
 }
 
 // Square pictures from full size down to one pixel or the last even size. Each pixel is r, g, b and a.
@@ -29,7 +34,7 @@ pub struct Level {
 
 impl Bank {
     pub fn new() -> Bank {
-        Bank { textures: Vec::new() }
+        Bank { textures: Vec::new(), models: Vec::new(), clips: Vec::new(), sounds: Vec::new() }
     }
 }
 

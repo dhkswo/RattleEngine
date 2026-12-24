@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::compile::Rule;
-use crate::fixed::ONE;
+use crate::fixed::{clamp, div, max, min, ONE};
 use crate::physics;
 use crate::schema::*;
 use crate::text::{copy, eq, Out};
@@ -35,6 +35,7 @@ pub fn tick(w: &mut World, rules: &Vec<Rule>) {
     contacts(w, now);
     drain(w, rules);
     age(w);
+    animate(w);
     settle(w, rules);
 }
 
@@ -69,6 +70,31 @@ fn due(w: &mut World) {
         } else if d.target == 0 || w.is_live(d.target) {
             w.queue.push(Trigger { kind: E_SIGNAL, a: d.target, b: 0, n: d.signal });
         }
+    }
+}
+
+// Moves each entity's anim on, and starts a fade where a rule has changed it.
+fn animate(w: &mut World) {
+    let rate = w.settings[RATE] >> 16;
+    let mut i = 0;
+    while i < w.ents.len() {
+        let (anim, shown) = (w.ents[i].p[ANIM], w.ents[i].p[SHOWN]);
+        if anim != 0 || shown != 0 {
+            let span = if anim == 0 { ONE } else { max(w.assets[(anim >> 16) as usize - 1].span, 1) };
+            let p = &mut w.ents[i].p;
+            if anim != shown {
+                p[BACK] = shown;
+                p[BACK_PHASE] = p[PHASE];
+                p[SHOWN] = anim;
+                p[PHASE] = 0;
+                p[MIX] = if shown == 0 { ONE } else { 0 };
+            } else {
+                let next = p[PHASE] + div(p[PACE], span) / rate;
+                p[PHASE] = if p[ONCE] != 0 { clamp(next, 0, ONE) } else { next & (ONE - 1) };
+            }
+            p[MIX] = min(p[MIX] + ONE * 20 / 3 / rate, ONE);
+        }
+        i += 1;
     }
 }
 

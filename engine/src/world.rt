@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use crate::fixed::{self, ONE};
 use crate::schema::*;
+use crate::sound::Play;
 use crate::text::{copy, eq, fail, Fail, Nearest, Out};
 
 pub const MAX_ENTITIES: usize = 4096;
@@ -46,7 +47,8 @@ pub struct Mesh {
 #[derive(Clone)]
 pub struct Asset {
     pub name: Vec<u8>,
-    pub kind: u8, // TEXTURE
+    pub kind: u8, // TEXTURE, MODEL, CLIP, SOUND or TUNE
+    pub span: i64, // a clip's seconds, else 0
     pub slot: usize, // index in the bank's list for this kind
     pub source: Vec<u8>,
 }
@@ -106,6 +108,7 @@ pub struct World {
     pub queue: Vec<Trigger>,
     pub events: Vec<Event>,
     pub event_count: i64,
+    pub plays: Vec<Play>, // heard, but without a part in what happens next
 }
 
 pub fn defaults(table: &[Prop]) -> Vec<i64> {
@@ -142,6 +145,7 @@ impl World {
             queue: Vec::new(),
             events: Vec::new(),
             event_count: 0,
+            plays: Vec::new(),
         }
     }
 

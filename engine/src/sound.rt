@@ -1,0 +1,456 @@
+// Sounds, tunes and the mix. A sound is a program that runs once per sample. A tune plays sounds as notes.
+
+use alloc::vec::Vec;
+
+use crate::compile::Code;
+use crate::fixed::{self, abs, clamp, max, min, mul, ONE};
+use crate::make::work;
+use crate::noise;
+use crate::schema::*;
+use crate::text::{fail, Fail, Out};
+use crate::vm::Machine;
+use crate::world::World;
+
+pub const PER_SECOND: i64 = 22050;
+const FULL: i64 = 32767;
+
+pub struct Sound {
+    pub samples: Vec<i16>,
+    pub code: Option<Code>, // None for a tune
+    pub cut: i64,           // level where the program stopped
+    pub over: i64,          // samples that went past -1..1
+}
+
+pub const SOUND_NAMES: [&[u8]; 4] = [b"t", b"hz", b"len", b"out"];
+
+// What oscillators and filters remember from one sample to the next. Each place in the program has its own 8 cells,
+// so that a loop can add up to 8 of them.
+pub struct Synth {
+    now: i64,
+    cells: Vec<i64>,
+    seen: Vec<[i64; 2]>, // per place: the sample it last ran in, and how often it did
+}
+
+impl Synth {
+    fn new(places: usize) -> Synth {
+        let mut s = Synth { now: 0, cells: Vec::new(), seen: Vec::new() };
+        while s.seen.len() < places {
+            s.seen.push([-1, 0]);
+            let mut k = 0;
+            while k < 8 {
+                s.cells.push(0);
+                k += 1;
+            }
+        }
+        s
+    }
+
+    fn cell(&mut self, place: usize) -> usize {
+        let s = &mut self.seen[place];
+        if s[0] != self.now {
+            *s = [self.now, 0];
+        }
+        let k = s[1] & 7;
+        s[1] += 1;
+        place * 8 + k as usize
+    }
+
+    pub fn wave(&mut self, f: usize, place: usize, hz: i64) -> i64 {
+        let c = self.cell(place);
+        if f == F_WHITE {
+            return noise::hash(self.now, c as i64) * 2 - ONE;
+        }
+        // The phase is a fraction of a turn with 32 bits.
+        let phase = self.cells[c];
+        self.cells[c] = (phase + clamp(hz, 0, PER_SECOND / 2 * ONE) * 65536 / PER_SECOND) & 0xffffffff;
+        let p = phase >> 16;
+        match f {
+            F_SINE => fixed::sin(p * 360),
+            F_SAW => p * 2 - ONE,
+            F_SQUARE => {
+                if p < ONE / 2 { ONE } else { -ONE }
+            }
+            _ => ONE - abs(p * 4 - 2 * ONE),
+        }
+    }
+
+    // One pole.
+    pub fn low(&mut self, place: usize, x: i64, hz: i64) -> i64 {
+        let c = self.cell(place);
+        let w = fixed::div(clamp(hz, 0, PER_SECOND / 2 * ONE), PER_SECOND * ONE * 100 / 628);
+        let y = self.cells[c];
+        self.cells[c] = y + mul((clamp(x, -64 * ONE, 64 * ONE) << 14) - y, fixed::div(w, ONE + w));
+        self.cells[c] >> 14
+    }
+}
+
+// `hz` and `len` are the note's.
+pub fn render(w: &mut World, code: &Code, span: i64, hz: i64, len: i64, spent: i64) -> Result<(Vec<i64>, i64), Fail> {
+    let n = mul(span, PER_SECOND * ONE) >> 16;
+    let mut m = Machine::new();
+    m.spent = spent;
+    m.synth = Some(Synth::new(code.ops.len()));
+    let mut out = Vec::with_capacity(n as usize);
+    let mut i = 0;
+    while i < n {
+        m.locals[0] = i * ONE / PER_SECOND;
+        m.locals[1] = hz;
+        m.locals[2] = len;
+        m.locals[3] = 0;
+        if let Some(s) = &mut m.synth {
+            s.now = i;
+        }
+        work(w, &mut m, code)?;
+        out.push(clamp(m.locals[3], -64 * ONE, 64 * ONE));
+        i += 1;
+    }
+    Ok((out, m.spent))
+}
+
+const FADE: usize = 64;
+
+// To 16 bits, with a short fade at the end so that it can't click.
+pub fn finish(raw: Vec<i64>, code: Option<Code>) -> Sound {
+    let mut samples = Vec::with_capacity(raw.len());
+    let mut over = 0;
+    let mut cut = 0;
+    let mut i = 0;
+    while i < raw.len() {
+        over += (abs(raw[i]) > ONE) as i64;
+        let left = raw.len() - i;
+        let mut v = clamp(raw[i], -ONE, ONE);
+        if code.is_some() && left <= FADE {
+            cut = max(cut, abs(v));
+            v = v * left as i64 / FADE as i64;
+        }
+        samples.push(((v * FULL) >> 16) as i16);
+        i += 1;
+    }
+    Sound { samples, code, cut, over }
+}
+
+pub struct Note {
+    pub sound: usize, // index in Bank.sounds
+    pub span: i64,    // that sound's seconds
+    pub volume: i64,
+    pub step: i64,
+    pub steps: i64, // held for so many
+    pub hz: i64,
+}
+
+// Reads `c4 . e4 - x |`: a step each. A dot rests, a dash holds the note before, x plays at 440 Hz, bars do nothing.
+// Returns the number of steps. `at` is where the text starts, for errors.
+pub fn notes(text: &[u8], at: usize, sound: usize, span: i64, volume: i64, out: &mut Vec<Note>) -> Result<i64, Fail> {
+    let first = out.len();
+    let mut step = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] <= 32 || text[i] == 124 {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i < text.len() && text[i] > 32 && text[i] != 124 {
+            i += 1;
+        }
+        let word = crate::text::part(text, from, i);
+        if word.len() == 1 && word[0] == 45 {
+            if out.len() > first {
+                let last = out.len() - 1;
+                // A rest ends the note.
+                if out[last].step + out[last].steps == step {
+                    out[last].steps += 1;
+                }
+            }
+        } else if word.len() != 1 || word[0] != 46 {
+            let hz = pitch(&word);
+            if hz == 0 {
+                return Err(fail(b"bad_syntax", at + from, &word, b"c4 d#4 eb3 (a to g, # or b, 0 to 8), x, . - or |"));
+            }
+            out.push(Note { sound, span, volume, step, steps: 1, hz });
+        }
+        step += 1;
+    }
+    Ok(step)
+}
+
+fn pitch(word: &[u8]) -> i64 {
+    if word.len() == 1 && word[0] == 120 {
+        return 440 * ONE;
+    }
+    let half: [i64; 7] = [9, 11, 0, 2, 4, 5, 7]; // a to g, above c
+    if word.len() < 2 || word.len() > 3 || word[0] < 97 || word[0] > 103 {
+        return 0;
+    }
+    let octave = word[word.len() - 1];
+    if octave < 48 || octave > 56 {
+        return 0;
+    }
+    let mut n = half[(word[0] - 97) as usize] + 12 * (octave as i64 - 48) - 57;
+    if word.len() == 3 {
+        if word[1] == 35 {
+            n += 1;
+        } else if word[1] == 98 {
+            n -= 1;
+        } else {
+            return 0;
+        }
+    }
+    mul(440 * ONE, fixed::exp2(n * ONE / 12))
+}
+
+struct Played {
+    sound: usize,
+    hz: i64,
+    steps: i64,
+    samples: Vec<i64>,
+}
+
+// Four steps to a beat. What rings past the end goes on at the start, so that a tune loops without a gap.
+pub fn tune(w: &mut World, sounds: &Vec<Sound>, all: &Vec<Note>, steps: i64, bpm: i64) -> Result<Sound, Fail> {
+    let step = 60 * PER_SECOND * ONE / (4 * bpm); // samples, fixed point
+    let n = ((steps * step) >> 16) as usize;
+    let mut mix = Vec::with_capacity(n);
+    while mix.len() < n {
+        mix.push(0i64);
+    }
+    let mut made: Vec<Played> = Vec::new();
+    let mut spent = 0;
+    let mut i = 0;
+    while i < all.len() {
+        let note = &all[i];
+        let mut k = 0;
+        while k < made.len() && !(made[k].sound == note.sound && made[k].hz == note.hz && made[k].steps == note.steps) {
+            k += 1;
+        }
+        if k == made.len() {
+            if let Some(code) = &sounds[note.sound].code {
+                let (samples, now) = render(w, code, note.span, note.hz, note.steps * step / PER_SECOND, spent)?;
+                spent = now;
+                made.push(Played { sound: note.sound, hz: note.hz, steps: note.steps, samples });
+            }
+        }
+        let s = &made[k].samples;
+        let from = ((note.step * step) >> 16) as usize;
+        let mut j = 0;
+        while j < s.len() {
+            let left = s.len() - j;
+            let v = if left < FADE { s[j] * left as i64 / FADE as i64 } else { s[j] };
+            let at = (from + j) % n;
+            mix[at] += mul(v, note.volume);
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(finish(mix, None))
+}
+
+// Level and pitch over time, since a reader can't hear. Returns the number of warnings.
+pub fn describe(s: &Sound, all_lines: bool, out: &mut Out) -> i64 {
+    let n = s.samples.len();
+    let mut peak = 0;
+    let mut i = 0;
+    while i < n {
+        peak = max(peak, abs(s.samples[i] as i64));
+        i += 1;
+    }
+    if all_lines {
+        out.s(b"seconds=");
+        out.num(n as i64 * ONE / PER_SECOND);
+        out.key(b"peak");
+        out.num(peak * ONE / FULL);
+        out.key(b"loudness");
+        out.num(level(s, 0, n));
+        out.nl();
+        let mut k = 0;
+        while k < 16 {
+            let (a, b) = (k * n / 16, (k + 1) * n / 16);
+            out.num(a as i64 * ONE / PER_SECOND / 66 * 66);
+            out.c(32);
+            let l = level(s, a, b);
+            let mut bar = mul(l, 40 * ONE) >> 16;
+            while bar >= 0 {
+                out.c(35);
+                bar -= 1;
+            }
+            out.key(b"level");
+            out.num(l);
+            out.key(b"hz");
+            out.int(crossings(s, a, b));
+            out.nl();
+            k += 1;
+        }
+    }
+    let mut warnings = 0;
+    if peak < FULL / 50 {
+        out.s(b"warn it is silent\n");
+        warnings += 1;
+    }
+    if s.over > 0 {
+        out.s(b"warn clipped samples: ");
+        out.int(s.over);
+        out.s(b"; make it quieter\n");
+        warnings += 1;
+    }
+    if s.cut > ONE / 20 {
+        out.s(b"warn still loud where it ends: let it fall to 0, or make it longer\n");
+        warnings += 1;
+    }
+    warnings
+}
+
+// Root of the mean square, 0..1.
+fn level(s: &Sound, from: usize, to: usize) -> i64 {
+    let mut sum = 0;
+    let mut i = from;
+    while i < to {
+        sum += s.samples[i] as i64 * s.samples[i] as i64;
+        i += 1;
+    }
+    fixed::isqrt(sum / max((to - from) as i64, 1)) * ONE / FULL
+}
+
+// Pitch by counting rises through 0, past a dead band. Right for one clear tone, high for noise.
+fn crossings(s: &Sound, from: usize, to: usize) -> i64 {
+    let band = level(s, from, to) * FULL / ONE / 2;
+    let mut below = false;
+    let (mut first, mut last, mut count) = (0, 0, 0i64);
+    let mut i = from;
+    while i < to {
+        let v = s.samples[i] as i64;
+        if v < -band {
+            below = true;
+        } else if below && v > band {
+            below = false;
+            if count == 0 {
+                first = i;
+            }
+            last = i;
+            count += 1;
+        }
+        i += 1;
+    }
+    if count < 2 { 0 } else { (count - 1) * PER_SECOND / (last - first) as i64 }
+}
+
+// What a rule has played. `left` and `right` are volumes.
+#[derive(Clone, Copy)]
+pub struct Play {
+    pub tick: i64,
+    pub asset: usize, // index in World.assets
+    pub left: i64,
+    pub right: i64,
+    pub end: i64, // 0 = once, -1 = loops, else the tick at which the loop stopped
+}
+
+const MOST_PLAYS: usize = 4096;
+
+pub fn play(w: &mut World, asset: usize, volume: i64, from: Option<[i64; 3]>, looped: bool) {
+    let mut left = clamp(volume, 0, 4 * ONE);
+    let mut right = left;
+    if let Some(at) = from {
+        let s = &w.settings;
+        let cam = [s[CAM], s[CAM + 1], s[CAM + 2]];
+        let to = fixed::sub(at, cam);
+        let forward = fixed::sub([s[LOOK], s[LOOK + 1], s[LOOK + 2]], cam);
+        let side = fixed::normal(fixed::cross(forward, [0, ONE, 0]));
+        // Half as loud at 10 units.
+        let far = fixed::length(to);
+        let near = mul(left, fixed::div(10 * ONE, 10 * ONE + far));
+        let pan = fixed::dot(fixed::normal(to), side);
+        left = mul(near, ONE - max(pan, 0) * 3 / 4);
+        right = mul(near, ONE - max(-pan, 0) * 3 / 4);
+    }
+    if w.plays.len() >= MOST_PLAYS {
+        let mut i = 0;
+        while i + 1 < w.plays.len() && w.plays[i].end < 0 {
+            i += 1;
+        }
+        w.plays.remove(i);
+    }
+    let tick = w.tick;
+    w.plays.push(Play { tick, asset, left, right, end: if looped { -1 } else { 0 } });
+}
+
+// Ends the loops of one asset, or of all but it.
+pub fn stop(w: &mut World, asset: usize, others: bool) {
+    let mut i = 0;
+    while i < w.plays.len() {
+        if w.plays[i].end < 0 && (w.plays[i].asset == asset) != others {
+            w.plays[i].end = max(w.tick, 1);
+        }
+        i += 1;
+    }
+}
+
+// Whether music of this asset is on.
+pub fn is_on(w: &World, asset: usize) -> bool {
+    let mut i = 0;
+    while i < w.plays.len() {
+        if w.plays[i].end < 0 && w.plays[i].asset == asset {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Adds what sounds in `n` samples after sample `from` of the game's time to `out`, as left, right, left...
+pub fn mix(w: &World, sounds: &Vec<Sound>, from: i64, n: i64, out: &mut Vec<i64>) {
+    let rate = w.settings[RATE] >> 16;
+    let mut i = 0;
+    while i < w.plays.len() {
+        let p = w.plays[i];
+        i += 1;
+        let s = &sounds[w.assets[p.asset].slot].samples;
+        let start = p.tick * PER_SECOND / rate;
+        let long = s.len() as i64;
+        let stop = if p.end == 0 {
+            start + long
+        } else if p.end < 0 {
+            i64::MAX
+        } else {
+            p.end * PER_SECOND / rate
+        };
+        let mut at = max(start, from);
+        let last = min(stop, from + n);
+        while at < last && long > 0 {
+            let v = s[((at - start) % long) as usize] as i64;
+            let k = ((at - from) * 2) as usize;
+            out[k] += (v * p.left) >> 16;
+            out[k + 1] += (v * p.right) >> 16;
+            at += 1;
+        }
+    }
+}
+
+fn little(out: &mut Vec<u8>, v: i64, bytes: usize) {
+    let mut i = 0;
+    while i < bytes {
+        out.push(((v >> (8 * i)) & 255) as u8);
+        i += 1;
+    }
+}
+
+pub fn wav(samples: &Vec<i64>, channels: i64) -> Vec<u8> {
+    let size = samples.len() as i64 * 2;
+    let mut out = Out::new();
+    out.s(b"RIFF");
+    little(&mut out.b, size + 36, 4);
+    out.s(b"WAVEfmt ");
+    little(&mut out.b, 16, 4);
+    little(&mut out.b, 1, 2);
+    little(&mut out.b, channels, 2);
+    little(&mut out.b, PER_SECOND, 4);
+    little(&mut out.b, PER_SECOND * channels * 2, 4);
+    little(&mut out.b, channels * 2, 2);
+    little(&mut out.b, 16, 2);
+    out.s(b"data");
+    little(&mut out.b, size, 4);
+    let mut i = 0;
+    while i < samples.len() {
+        little(&mut out.b, clamp(samples[i], -FULL, FULL), 2);
+        i += 1;
+    }
+    out.b
+}

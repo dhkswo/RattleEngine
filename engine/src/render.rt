@@ -6,6 +6,7 @@ use crate::fixed::{self, abs, clamp, div, max, min, mul, ONE, V3};
 use crate::physics::{hit_ball, hit_box};
 use crate::make::Bank;
 use crate::noise::channels;
+use crate::rig::{self, Model};
 use crate::schema::*;
 use crate::world::World;
 
@@ -42,52 +43,108 @@ pub struct Camera {
     ortho: bool,
 }
 
-// Roll about z, then pitch about x, then yaw about y.
-pub fn axes(pitch: i64, yaw: i64, roll: i64) -> [V3; 3] {
-    let (sx, cx) = (fixed::sin(pitch), fixed::cos(pitch));
-    let (sy, cy) = (fixed::sin(yaw), fixed::cos(yaw));
-    let (sz, cz) = (fixed::sin(roll), fixed::cos(roll));
-    let turn = |x: i64, y: i64, z: i64| {
-        let (y1, z1) = (mul(y, cx) - mul(z, sx), mul(y, sx) + mul(z, cx));
-        [mul(x, cy) + mul(z1, sy), y1, mul(z1, cy) - mul(x, sy)]
-    };
-    [turn(cz, sz, 0), turn(-sz, cz, 0), turn(0, 0, ONE)]
+fn texture(w: &World, bank: &Bank, value: i64) -> (usize, bool) {
+    match w.slot(value, TEXTURE) {
+        Some(slot) => (slot + 1, bank.textures[slot].holes),
+        None => (0, false),
+    }
 }
 
 pub fn items(w: &World, bank: &Bank) -> Vec<Item> {
     let mut out = Vec::new();
+    let mut scratch = World::new();
     let mut i = 0;
     while i < w.ents.len() {
         let p = &w.ents[i].p;
         let shape = p[SHAPE_P] >> 16;
         if p[VISIBLE] != 0 && shape != 0 && !w.ents[i].dead {
-            let mut half = [p[SIZE] / 2, p[SIZE + 1] / 2, p[SIZE + 2] / 2];
-            if shape == 2 {
-                half = [half[0], half[0], half[0]];
+            let center = [p[POS], p[POS + 1], p[POS + 2]];
+            let turned = p[YAW] != 0 || p[PITCH] != 0 || p[ROLL] != 0;
+            let axes = if turned { rig::axes(p[PITCH], p[YAW], p[ROLL]) } else { [[ONE, 0, 0], [0, ONE, 0], [0, 0, ONE]] };
+            let model = w.slot(p[MODEL_P], MODEL);
+            if let (4, Some(m)) = (shape, model) {
+                parts(w, bank, &mut scratch, &mut out, i, &bank.models[m], axes);
+            } else {
+                let mut half = [p[SIZE] / 2, p[SIZE + 1] / 2, p[SIZE + 2] / 2];
+                if shape == 2 {
+                    half = [half[0], half[0], half[0]];
+                }
+                let (skin, holes) = texture(w, bank, p[TEX]);
+                out.push(Item {
+                    id: w.ents[i].id,
+                    shape: if shape == 4 { 1 } else { shape },
+                    center,
+                    half,
+                    turned,
+                    axes,
+                    round: if shape == 2 { half[0] } else { fixed::length(half) + 66 },
+                    color: channels(p[COLOR_P]),
+                    glow: p[GLOW] != 0,
+                    mesh: (p[MESH_P] >> 16) as usize,
+                    skin,
+                    tile: p[TILE],
+                    holes,
+                });
             }
-            let skin = match w.slot(p[TEX], TEXTURE) {
-                Some(slot) => slot + 1,
-                None => 0,
-            };
-            out.push(Item {
-                id: w.ents[i].id,
-                shape,
-                center: [p[POS], p[POS + 1], p[POS + 2]],
-                half,
-                turned: p[YAW] != 0 || p[PITCH] != 0 || p[ROLL] != 0,
-                axes: axes(p[PITCH], p[YAW], p[ROLL]),
-                round: if shape == 2 { half[0] } else { fixed::length(half) + 66 },
-                color: channels(p[COLOR_P]),
-                glow: p[GLOW] != 0,
-                mesh: (p[MESH_P] >> 16) as usize,
-                skin,
-                tile: p[TILE],
-                holes: skin > 0 && bank.textures[skin - 1].holes,
-            });
         }
         i += 1;
     }
     out
+}
+
+// One item for each part of a model, posed by the entity's anim.
+fn parts(w: &World, bank: &Bank, scratch: &mut World, out: &mut Vec<Item>, i: usize, model: &Model, root: [V3; 3]) {
+    let p = &w.ents[i].p;
+    // Before its first tick, an entity shows its anim already.
+    let shown = if p[SHOWN] == 0 && w.ents[i].p[AGE] == 0 { p[ANIM] } else { p[SHOWN] };
+    let mut offsets = still(w, bank, scratch, model, shown, p[PHASE]);
+    if p[MIX] < ONE && p[BACK] != 0 {
+        let back = still(w, bank, scratch, model, p[BACK], p[BACK_PHASE]);
+        offsets = rig::mixed(&back, &offsets, p[MIX]);
+    }
+    let all = rig::frames(model, &offsets, [p[POS], p[POS + 1], p[POS + 2]], root, p[SCALE]);
+    let mut k = 0;
+    while k < all.len() {
+        let (f, q) = (&all[k], &model.parts[k].p);
+        let shape = q[PART_SHAPE] >> 16;
+        if shape != 0 {
+            let (skin, holes) = texture(w, bank, q[PART_TEX]);
+            out.push(Item {
+                id: w.ents[i].id,
+                shape,
+                center: f.center,
+                half: f.half,
+                turned: true,
+                axes: f.axes,
+                round: if shape == 2 { f.half[0] } else { fixed::length(f.half) + 66 },
+                color: channels(if q[PART_COLOR] < 0 { p[COLOR_P] } else { q[PART_COLOR] }),
+                glow: q[PART_GLOW] != 0 || p[GLOW] != 0,
+                mesh: (q[PART_MESH] >> 16) as usize,
+                skin,
+                tile: mul(q[PART_TILE], p[SCALE]),
+                holes,
+            });
+        }
+        k += 1;
+    }
+}
+
+// An anim that runs out of operations leaves the model at rest; its definition has tried 33 poses.
+fn still(w: &World, bank: &Bank, scratch: &mut World, model: &Model, anim: i64, phase: i64) -> Vec<[i64; 7]> {
+    let clip = match w.slot(anim, CLIP) {
+        Some(slot) => Some(&bank.clips[slot]),
+        None => None,
+    };
+    match rig::pose(scratch, model, clip, phase) {
+        Ok(v) => v,
+        Err(_) => {
+            let mut rest = Vec::new();
+            while rest.len() < model.parts.len() {
+                rest.push([0, 0, 0, 0, 0, 0, ONE]);
+            }
+            rest
+        }
+    }
 }
 
 // `aspect` is width over height of the picture, in equal units.
@@ -119,10 +176,6 @@ fn into_local(it: &Item, v: V3) -> V3 {
         return v;
     }
     [fixed::dot(v, it.axes[0]), fixed::dot(v, it.axes[1]), fixed::dot(v, it.axes[2])]
-}
-
-fn into_world(it: &Item, v: V3) -> V3 {
-    fixed::along(fixed::along(fixed::along([0, 0, 0], it.axes[0], v[0]), it.axes[1], v[1]), it.axes[2], v[2])
 }
 
 // The texture at a point of the surface. `at` and `n` are from the center, in the item's own axes.
@@ -207,7 +260,7 @@ fn touch(w: &World, it: &Item, from: V3, d: V3) -> Option<(i64, V3)> {
     let (lo, ld) = (into_local(it, from), into_local(it, d));
     let hit = if it.shape == 1 { hit_box(lo, ld, it.half) } else { hit_mesh(w, it, lo, ld) };
     match hit {
-        Some((t, n)) => Some((t, into_world(it, n))),
+        Some((t, n)) => Some((t, rig::from_local(&it.axes, n))),
         None => None,
     }
 }

@@ -78,10 +78,22 @@ Nothing is loaded from files. An asset is a short program in the rule language t
 texture grass 64 { let n = noise(u * 8, v * 8, 8) * 0.6 + noise(u * 32, v * 32, 32) * 0.4; color = blend(0x2f5a22, 0x7fa845, n); }
 texture leaf 32 { color = blend(0x1f5d1a, 0x69b03c, noise(u * 8, v * 8, 8)); a = cells(u * 6, v * 6, 6) < 0.45; }
 spawn floor body=static size=30,1,30 tex=grass tile=3 color=0xffffff
+model hero {                                // parts hang on each other; all draw in the entity's axes, +z = front
+  body size=0.5,0.6,0.3 at=0,0.1,0;
+  arm_l of body size=0.14,0.5,0.14 at=0.33,0.25,0 off=0,-0.2,0;      // at = shoulder, off = from there to the box
+  arm_r of body size=0.14,0.5,0.14 at=-0.33,0.25,0 off=0,-0.2,0;
+}
+anim walk 0.7 { arm_l.pitch = sin(p * 360) * 30; arm_r.pitch = -arm_l.pitch; body.y = abs(sin(p * 360)) * 0.04; }
+spawn guide shape=model model=hero anim=walk body=kinematic size=0.7,0.8,0.4   // size is the collider
+rule stop on release right #player { self.anim = none; }                       // a change of anim fades
+sound hop 0.25 { out = square(300 + t * 1600) * (1 - t * 4) * 0.4; }           // per sample; hz and len are the note's
+sound pluck 0.5 { out = low(saw(hz), 2500) * exp2(-t * 7) * min((0.5 - t) * 20, 1); }
+tune theme 120 { pluck 0.5 "c4 . e4 . g4 . e4 ."; hop 0.2 "x . . . x . . ."; } // a word is a quarter beat
+rule band on start { music(theme, 0.5); }                                      // loops; play(hop, 1, self) plays once
 ```
 
 1. Define it. The reply counts warnings, such as copies that meet at a seam.
-2. `asset NAME` describes it in text. `asset NAME a.png` writes it for you to look at.
+2. `asset NAME` describes it in text. `asset NAME a.png` writes it for you to look at: a model from four sides, an anim in eight steps. You can't hear a sound, so read `asset NAME`: level and pitch over time. `asset NAME a.wav` and `mix a.wav` are for people.
 3. Define it again to change it. Everything that uses the name changes with it, also in a running game.
 
 `games/workshop.rw` has one of each. A program can't read entities, globals, keys or `rand`; use `noise`, `hash` and `cells`.
@@ -98,4 +110,6 @@ spawn floor body=static size=30,1,30 tex=grass tile=3 color=0xffffff
 - `=` on `pos`, `vel`, `size` and `off` takes three values: `self.vel = 0, 5, 0;`. For one axis write `self.vel.y = 5;`.
 - After `end("...")`, `step` refuses until `load`, `reset` or `raw over 0`.
 - `color` multiplies `tex`. Give `color=0xffffff` to see a texture as it was made.
-- There is no sound, skeletal animation or networking.
+- An anim that stands on the ground should keep `lowest_point` in `asset NAME` near `at_rest`, or the feet sink or float.
+- Sounds don't change the game: `hash` ignores them. `mix` lists what was played.
+- There is no networking. A model's parts are rigid: joints turn, skin doesn't bend.

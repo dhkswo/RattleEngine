@@ -18,7 +18,7 @@ pub fn value(w: &World, out: &mut Out, kind: u8, v: i64) {
     } else if kind == BODY {
         out.s(BODIES[((v >> 16) & 3) as usize]);
     } else if kind == SHAPE {
-        out.s(SHAPES[((v >> 16) & 3) as usize]);
+        out.s(SHAPES[fixed::clamp(v >> 16, 0, 4) as usize]);
     } else if kind == REF && v != 0 {
         w.label(out, v >> 16);
     } else if kind == MESH && w.meshes.len() > 0 {

@@ -22,20 +22,11 @@ done
 rattle=$(realpath "${RATTLE:-../rattle}")/rattle
 [ -x "$rattle/build/rattle" ] || { echo "error: no compiler at $rattle/build/rattle. Run bootstrap.sh there first"; exit 2; }
 
-# A workspace of its own, so that your crate can be in any folder.
-work=build/prove
-mkdir -p $work
-rm -rf $work/custom
-ln -sfn "$PWD/engine" $work/engine
-cat > $work/MODULE.bazel << END
-bazel_dep(name = "rattle")
-local_path_override(module_name = "rattle", path = "$rattle")
-END
-# Its options, and those of its user.bazelrc.
-cat > $work/.bazelrc << END
-import $rattle/.bazelrc
-try-import $rattle/user.bazelrc
-END
+# Bazel looks for packages here after Rattle's own folder, so your crate can be anywhere. Rattle's own checks are shared.
+work=$PWD/build/prove
+rm -rf "$work"
+mkdir -p "$work"
+ln -s "$PWD/engine" "$work/engine"
 crates=()
 if [ "$only" != custom ]; then crates+=(engine); fi
 if [ "$only" != engine ] && [ -e "$custom/proofs/src/lib.rt" ]; then
@@ -57,7 +48,7 @@ fi
 
 failed=0
 for crate in "${crates[@]}"; do
-  if (cd $work && bazel build ${BAZEL_OPTIONS:-} "//$crate") > "build/prove-$crate.log" 2>&1; then
+  if (cd "$rattle" && bazel build "--package_path=%workspace%:$work" "//$crate") > "build/prove-$crate.log" 2>&1; then
     echo "PROVED $crate"
   else
     grep -vE '^(Loading|Analyzing|INFO|\[|$)' "build/prove-$crate.log" | head -60

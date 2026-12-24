@@ -7,16 +7,24 @@ fn read(path: &str) -> String {
     text.lines().filter(|l| !l.starts_with("#![dialect(")).map(|l| format!("{l}\n")).collect()
 }
 
-fn main() {
-    let mut out = String::from("extern crate alloc;\n");
-    for line in read("../engine/src/lib.rt").lines() {
-        match line.strip_prefix("pub mod ").and_then(|l| l.strip_suffix(';')) {
-            Some(name) => out += &format!("pub mod {name} {{\n{}}}\n", read(&format!("../engine/src/{name}.rt"))),
+// Puts each `mod name;` of a root module in its place.
+fn inline(folder: &str, root: &str) -> String {
+    let mut out = String::new();
+    for line in read(&format!("{folder}/{root}")).lines() {
+        let start = if line.starts_with("pub ") { "pub mod " } else { "mod " };
+        match line.strip_prefix(start).and_then(|l| l.strip_suffix(';')) {
+            Some(name) => out += &format!("{start}{name} {{\n{}}}\n", read(&format!("{folder}/{name}.rt"))),
             None => out += &format!("{line}\n"),
         }
     }
+    out
+}
+
+fn main() {
     let dir = env::var("OUT_DIR").unwrap();
-    fs::write(Path::new(&dir).join("engine.rs"), out).unwrap();
-    let app = read("../app/src/main.rt").replace("engine::", "rattle_engine::").replace("rattle_engine::rattle_engine::", "rattle_engine::engine::");
+    let engine = String::from("extern crate alloc;\n") + &inline("../engine/src", "lib.rt");
+    fs::write(Path::new(&dir).join("engine.rs"), engine).unwrap();
+    // The package's library is this crate's `engine`.
+    let app = inline("../app/src", "main.rt").replace("use engine::", "use rattle_engine::");
     fs::write(Path::new(&dir).join("app.rs"), app).unwrap();
 }

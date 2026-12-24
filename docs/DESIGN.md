@@ -19,7 +19,8 @@
 | `dump.rt` | State as commands | |
 | `engine.rt` | Commands, replies, saves | Add a command |
 | `fixed.rt`, `text.rt` | Numbers and bytes | |
-| `app/src/main.rt` | The only IO | |
+| `net.rt` | Text of the network messages, and moves into the world | |
+| `app/src/main.rt`, `session.rt` | The only IO: files and pipes, sockets | |
 
 ## Recipes
 
@@ -40,6 +41,7 @@
 | `World: Clone` is the save system | Trying a future and going back is one command |
 | Assets are programs in the rule language | One syntax to know, a few lines instead of a file, and they diff, dump and replay as text |
 | The world keeps an asset's source, the bank its product | Saves and backups stay small. The bank only grows, so an old save still finds its products |
+| A shared game sends key moves, not state | Every machine has the whole game, so an AI can look at all of it. It needs the same future everywhere, which fixed point gives; hashes check it |
 | Errors are values with a position and a hint | The reader repairs its command in one turn |
 | A failed command changes nothing | No partial state to reason about |
 | Tables drive the parser and the help | The documentation can't fall behind |

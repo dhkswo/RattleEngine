@@ -1,0 +1,28 @@
+// Two players, one is "it". Alone: press right 30 by 2. Over a network: help network.
+tags wall
+global it=1 score1=0 score2=0 calm=0
+prefab runner #runner body=dynamic shape=sphere size=0.9,0.9,0.9 friction=0 drag=0
+spawn floor body=static pos=0,-0.5,0 size=16,1,16 color=0x5a7a5a
+spawn #wall body=static pos=0,0.5,-8 size=16,1,0.5
+spawn #wall body=static pos=0,0.5,8 size=16,1,0.5
+spawn #wall body=static pos=-8,0.5,0 size=0.5,1,16
+spawn #wall body=static pos=8,0.5,0 size=0.5,1,16
+spawn #wall body=static pos=0,0.5,0 size=4,1,0.6 color=0x8a6a4a
+spawn red from runner player=1 pos=-5,0.5,0 color=0xe04040
+spawn blue from runner player=2 pos=5,0.5,0 color=0x4060e0
+world cam=0,14,12 look=0,0,0
+sound tagged 0.3 { out = square(keys(t * 3.3, 880, 440)) * (0.3 - t); }
+
+rule steer on tick #runner {
+  let v = 4 + ($it == self.player);
+  self.vel.x = (key(right) - key(left)) * v;
+  self.vel.z = (key(down) - key(up)) * v;
+  self.glow = $it == self.player;
+}
+rule hop on press jump #runner when self.ground != 0 { self.vel.y = 6; }
+rule caught on hit #runner #runner when tick() >= $calm {
+  $calm = tick() + 60;
+  if $it == 1 { $score1 += 1; $it = 2; } else { $score2 += 1; $it = 1; }
+  play(tagged, 0.5, self);
+  if $score1 + $score2 == 5 { end("over"); }
+}

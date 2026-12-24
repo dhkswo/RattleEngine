@@ -82,8 +82,8 @@ pub struct Due {
 #[derive(Clone)]
 pub struct Key {
     pub name: Vec<u8>,
-    pub down: bool,
-    pub until: i64, // tick at which it is let go; 0 = never
+    pub down: i64,       // a bit per player; bit 0 is for everyone
+    pub until: [i64; 9], // per player, the tick at which it is let go; 0 = never
 }
 
 #[derive(Clone)]
@@ -275,8 +275,24 @@ impl World {
             }
             i += 1;
         }
-        self.keys.push(Key { name: copy(name), down: false, until: 0 });
+        self.keys.push(Key { name: copy(name), down: 0, until: [0; 9] });
         i
+    }
+
+    pub fn has_key(&self, name: &[u8]) -> bool {
+        let mut i = 0;
+        while i < self.keys.len() {
+            if eq(&self.keys[i].name, name) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn is_down(&self, key: usize, player: i64) -> bool {
+        let bits = self.keys[key].down;
+        if player == 0 { bits != 0 } else { bits & (1 | (1 << player)) != 0 }
     }
 
     pub fn signal(&mut self, name: &[u8]) -> usize {
@@ -399,8 +415,14 @@ impl World {
         }
         i = 0;
         while i < self.keys.len() {
-            if self.keys[i].down {
-                h = mix(mix(h, i as u64 + 1), self.keys[i].until as u64);
+            if self.keys[i].down != 0 {
+                // By name, since looking can add keys.
+                let mut k = 0;
+                while k < self.keys[i].name.len() {
+                    h = mix(h, self.keys[i].name[k] as u64);
+                    k += 1;
+                }
+                h = mix_all(mix(h, self.keys[i].down as u64), &self.keys[i].until);
             }
             i += 1;
         }

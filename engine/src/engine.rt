@@ -13,6 +13,7 @@ use crate::render;
 use crate::report;
 use crate::rig::{self, Clip, Model, Part};
 use crate::schema::*;
+use crate::net;
 use crate::sound::{self, Play, Sound};
 use crate::text::{copy, eq, fail, is_name, parse_hex, part, Fail, Nearest, Out};
 use crate::tick::{press, release, settle, tick};
@@ -31,6 +32,7 @@ pub struct Engine {
     saves: Vec<Save>,
     pub bank: Bank,
     seen: Vec<Entity>, // what the last `diff` saw
+    eye: Option<(i64, [i64; 3])>, // set by `follow`: an entity and the camera's offset from it
 }
 
 // `file` asks the host to write a file. The core itself does no IO.
@@ -53,7 +55,15 @@ const MOST_LINES: i64 = 40;
 
 impl Engine {
     pub fn new() -> Engine {
-        Engine { world: World::new(), rules: Vec::new(), saves: Vec::new(), bank: Bank::new(), seen: Vec::new() }
+        Engine { world: World::new(), rules: Vec::new(), saves: Vec::new(), bank: Bank::new(), seen: Vec::new(), eye: None }
+    }
+
+    // For commands that only look: whatever they did to the world is undone.
+    pub fn peek(&mut self, text: &[u8]) -> Reply {
+        let old = self.world.clone();
+        let reply = self.run(text);
+        self.world = old;
+        reply
     }
 
     pub fn run(&mut self, text: &[u8]) -> Reply {
@@ -706,14 +716,16 @@ impl Engine {
         } else if eq(name, b"press") {
             let key = p.name(b"a key's name")?;
             let k = self.world.key(&key);
-            let ticks = if p.at_end() { 0 } else { number(&mut self.world, p)? >> 16 };
+            let ticks = if p.at_end() || p.is_word(b"by") { 0 } else { number(&mut self.world, p)? >> 16 };
             let until = if ticks > 0 { self.world.tick + ticks + 1 } else { 0 };
-            press(&mut self.world, k, until);
+            let by = player(&mut self.world, p)?;
+            press(&mut self.world, k, until, by);
             settle(&mut self.world, &self.rules);
         } else if eq(name, b"release") {
             let key = p.name(b"a key's name")?;
             let k = self.world.key(&key);
-            release(&mut self.world, k);
+            let by = player(&mut self.world, p)?;
+            release(&mut self.world, k, by);
             settle(&mut self.world, &self.rules);
         } else if eq(name, b"step") {
             self.step(p, d)?;
@@ -758,14 +770,11 @@ impl Engine {
         if self.world.over {
             return Err(fail(b"ended", 0, b"step", b"load a save, reset, or raw over 0"));
         }
-        let mut n = 1;
+        let mut n = if p.is_word(b"until") { 3600 } else { 1 };
         if !p.at_end() && !p.is_word(b"until") {
             n = fixed::clamp(number(&mut self.world, p)? >> 16, 0, 1000000);
         }
         let until = if p.take_word(b"until") {
-            if n == 1 {
-                n = 3600;
-            }
             Some(p.single(&mut self.world)?)
         } else {
             None
@@ -833,13 +842,31 @@ impl Engine {
             self.print_rules(p, d)?;
         } else if eq(name, b"look") {
             let (width, height) = size(p, 80, 24)?;
+            let old = aim(w, &self.eye);
             let n = report::look(w, &self.bank, &mut d.out, width, height);
+            w.settings = old;
             d.tail.key(b"seen");
             d.tail.int(n);
         } else if eq(name, b"map") {
             self.map(p, d)?;
         } else if eq(name, b"ray") {
             self.ray(p, d)?;
+        } else if eq(name, b"follow") {
+            if p.take_word(b"off") {
+                self.eye = None;
+            } else {
+                let t = p.now();
+                let id = number(w, p)? >> 16;
+                let i = w.index(id);
+                if i < 0 {
+                    return Err(p.error_at(b"no_entity", t, b"state lists all"));
+                }
+                let off = [literal(p)?, literal(p)?, literal(p)?];
+                p.finish()?;
+                self.eye = Some((w.ents[i as usize].id, off));
+            }
+        } else if eq(name, b"host") || eq(name, b"join") || eq(name, b"leave") {
+            return Err(fail(b"bad_net", 0, name, b"only the program rattle-engine has a network"));
         } else if eq(name, b"check") {
             self.check(d);
         } else {
@@ -940,7 +967,9 @@ impl Engine {
         let sizes = part(text, from, text.len());
         let mut p = Parser::new(&sizes)?;
         let (width, height) = size(&mut p, 320, 180)?;
+        let old = aim(&mut self.world, &self.eye);
         let rgb = render::picture(&self.world, &self.bank, width, height);
+        self.world.settings = old;
         d.file = png::encode(&rgb, width as usize, height as usize);
         d.tail.key(b"file");
         d.tail.s(&d.path);
@@ -1110,8 +1139,15 @@ impl Engine {
         } else if eq(&what, b"key") {
             let name = p.name(b"a key")?;
             let k = w.key(&name);
-            w.keys[k].down = literal(p)? != 0;
-            w.keys[k].until = literal(p)? >> 16;
+            w.keys[k].down = 0;
+            while !p.at_end() {
+                let by = literal(p)? >> 16;
+                if by < 0 || by > net::MOST_PLAYERS {
+                    return Err(fail(b"bad_value", 0, b"key", b"NAME [PLAYER UNTIL]..., players 0 to 8"));
+                }
+                w.keys[k].down |= 1 << by;
+                w.keys[k].until[by as usize] = literal(p)? >> 16;
+            }
         } else if eq(&what, b"rng") {
             let t = p.next();
             w.rng = parse_hex(&part(p.text, t.a + 2, t.b));
@@ -1290,6 +1326,39 @@ fn model(w: &mut World, p: &mut Parser) -> Result<Model, Fail> {
     Ok(m)
 }
 
+// Puts the camera where `follow` wants it. Returns the settings to put back.
+fn aim(w: &mut World, eye: &Option<(i64, [i64; 3])>) -> Vec<i64> {
+    let old = w.settings.clone();
+    if let Some((id, off)) = eye {
+        let i = w.index(*id);
+        if i >= 0 {
+            let mut k = 0;
+            while k < 3 {
+                let at = w.ents[i as usize].p[POS + k];
+                w.settings[LOOK + k] = at;
+                w.settings[CAM + k] = fixed::limit(at + off[k]);
+                k += 1;
+            }
+        }
+    }
+    old
+}
+
+// `[by PLAYER]`, the end of a command.
+fn player(w: &mut World, p: &mut Parser) -> Result<i64, Fail> {
+    if !p.take_word(b"by") {
+        p.finish()?;
+        return Ok(0);
+    }
+    let t = p.now();
+    let by = number(w, p)? >> 16;
+    if by < 1 || by > net::MOST_PLAYERS {
+        return Err(p.error_at(b"bad_value", t, b"a player, 1 to 8"));
+    }
+    p.finish()?;
+    Ok(by)
+}
+
 // `BPM { SOUND [VOLUME] "NOTES"; ... }`
 fn tune(w: &mut World, bank: &Bank, p: &mut Parser) -> Result<Sound, Fail> {
     let t = p.now();
@@ -1372,6 +1441,8 @@ fn help(p: &mut Parser, out: &mut Out) -> Result<(), Fail> {
         props(&PART, out);
     } else if eq(&what, b"assets") {
         lines(ASSETS, out);
+    } else if eq(&what, b"network") {
+        lines(NETWORK, out);
     } else if eq(&what, b"errors") {
         lines(ERRORS, out);
     } else {

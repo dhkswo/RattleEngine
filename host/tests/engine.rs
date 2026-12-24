@@ -326,11 +326,83 @@ fn sounds_and_tunes() {
     err(&mut e, "rule z on tick { play(right, 1, 0); }", "bad_name");
 }
 
+#[test]
+fn keys_have_players() {
+    let mut e = game("tag");
+    good(&mut e, "press right 30 by 2\nstep 20\nexpect @blue.vel.x > 0\nexpect @red.vel.x == 0");
+    let held = good(&mut e, "dump");
+    good(&mut e, "step 20\nexpect @blue.vel.x == 0\npress jump by 1\nstep 5\nexpect @red.pos.y > 0.6\nexpect @blue.pos.y < 0.5");
+    good(&mut e, "press jump\nstep 5\nexpect @blue.pos.y > 0.6");
+    let mut f = Engine::new();
+    feed(&mut f, &held);
+    good(&mut f, "step 20\npress jump by 1\nstep 5\npress jump\nstep 5");
+    assert_eq!(e.world.hash(), f.world.hash());
+    err(&mut e, "press jump by 9", "bad_value");
+    err(&mut e, "press jump by", "bad_syntax");
+    // A camera of one's own changes nothing.
+    let (hash, look) = (e.world.hash(), good(&mut e, "look 40 12"));
+    good(&mut e, "follow @red 0 5 5");
+    assert!(good(&mut e, "look 40 12") != look && e.world.hash() == hash);
+    good(&mut e, "follow off");
+    assert_eq!(good(&mut e, "look 40 12"), look);
+}
+
+// Two processes play one game over TCP and end in the same state.
+#[test]
+fn a_shared_game() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let start = |args: &[&str], script: String| {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_rattle-engine")).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        p
+    };
+    let port = 20000 + std::process::id() % 20000;
+    let a = start(&["../games/tag.rw"], format!("host {port} 2\npress right 60\nstep 100\ndo @red.pos.y = 5;\neval key(new)\npress up 30\nstep 100\nstate\nstep 60\n"));
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let b = start(&[], format!("join 127.0.0.1:{port}\npress left 90\nstep 50\npress jump\nstep 150\nstate\nleave\nstep 1\n"));
+    let text = |p: std::process::Child| String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap();
+    let (a, b) = (text(a), text(b));
+    let state = |t: &str| t.lines().filter(|l| l.starts_with("ok tick=200 ents")).collect::<String>();
+    assert!(a.contains("err in_session got=\"do\""), "{a}");
+    assert!(state(&a).len() > 0 && state(&a) == state(&b), "{a}\n----\n{b}");
+    assert!(a.contains("press jump player=2") && b.contains("press jump player=2"));
+    assert!(a.contains("left player=2") && a.contains("ok tick=260"), "the host goes on alone: {a}");
+}
+
+// Nothing that a stranger sends may panic, and what is written is read back.
+#[test]
+fn messages() {
+    use rattle_engine::net::{self, Message};
+    let moves = vec![net::pressed(3, b"right", 7), net::released(1, b"a"), net::left(2)];
+    let line = net::write(b'b', 42, &moves);
+    assert_eq!(line, b"b 42 3+right:7 1-a 2!\n");
+    let Message::Bundle(42, back) = net::read(&line[..line.len() - 1]) else { panic!() };
+    assert_eq!(net::write(b'b', 42, &back), line);
+    for bad in ["", "i", "i x", "i 1 2+a", "i 1 +", "i 1 !", "b 1 +a", "b 1 0+a", "b 1 9+a", "b 1 1!x", "b 1 1+a:", "i 1  +a", "h 1 12", "z 1", "i 1 +a;"] {
+        let is_bad = matches!(net::read(bad.as_bytes()), Message::Bad);
+        assert!(is_bad || bad == "b 1 1+a:", "{bad}");
+    }
+    let mut rng = Dice(5);
+    let mut w = rattle_engine::world::World::new();
+    for _ in 0..50000 {
+        let mut t = line[..line.len() - 1].to_vec();
+        for _ in 0..1 + rng.next(4) {
+            let at = rng.next(t.len());
+            t[at] = b" ib+-!:0129azAZ_\xff\n"[rng.next(18)];
+        }
+        if let Message::Bundle(_, m) | Message::Moves(_, m) = net::read(&t) {
+            net::apply(&mut w, &m);
+        }
+    }
+    assert!(w.keys.len() <= 256);
+}
+
 // Random edits of real commands. Nothing may panic, and errors may not change state.
 #[test]
 fn fuzz() {
     let mut lines: Vec<String> = Vec::new();
-    for g in ["courtyard", "platformer", "workshop"] {
+    for g in ["courtyard", "platformer", "workshop", "tag"] {
         let text = std::fs::read_to_string(format!("../games/{g}.rw")).unwrap();
         let mut held = String::new();
         for l in text.lines() {

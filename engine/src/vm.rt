@@ -103,7 +103,7 @@ pub fn resume(w: &mut World, m: &mut Machine, code: &Code, ctx: Ctx) -> Result<(
             }
             Op::Return => break,
             Op::Call(f) if f >= F_SINE && f <= F_LOW => wave(m, f, at - 1),
-            Op::Call(f) => left -= call(w, m, f)?,
+            Op::Call(f) => left -= call(w, m, f, ctx.own)?,
             Op::Keys(n) => keys(m, n),
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => arithmetic(m, op)?,
             Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => comparison(m, op),
@@ -312,7 +312,7 @@ pub fn position(w: &World, i: usize) -> [i64; 3] {
 }
 
 // Returns the call's extra cost, so that long scans count against the budget.
-fn call(w: &mut World, m: &mut Machine, f: usize) -> Result<i64, Fail> {
+fn call(w: &mut World, m: &mut Machine, f: usize, own: i64) -> Result<i64, Fail> {
     if f <= F_RAND {
         math(w, m, f);
         return Ok(0);
@@ -349,7 +349,11 @@ fn call(w: &mut World, m: &mut Machine, f: usize) -> Result<i64, Fail> {
             m.flag(w.has_tag(a >> 16, b >> 16));
         }
         F_EXISTS => m.flag(a > 0 && w.is_live(a >> 16)),
-        F_KEY => m.flag(w.keys[(a >> 16) as usize].down),
+        F_KEY => {
+            let i = w.index(own);
+            let player = if i < 0 { 0 } else { w.ents[i as usize].p[PLAYER] >> 16 };
+            m.flag(w.is_down((a >> 16) as usize, player));
+        },
         F_SEES => {
             let i = need(w, a)?;
             let j = need(w, b)?;

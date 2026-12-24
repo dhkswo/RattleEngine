@@ -98,6 +98,10 @@ rule band on start { music(theme, 0.5); }                                      /
 
 `games/workshop.rw` has one of each. A program can't read entities, globals, keys or `rand`; use `noise`, `hash` and `cells`.
 
+## Several players
+
+Give each hero `player=1`, `player=2`; `key()` and `on press` then hear only that player. `press right 30 by 2` tries it alone. `host 7777 2` on one machine and `join ADDRESS:7777` on the other share the game: both `press` and `step` as usual, and a tick runs once everyone's moves are in. `follow @red 0 5 8` is a camera of your own. `games/tag.rw` is an example, `help network` has the rest.
+
 ## Facts that bite
 
 - `body` defaults to `none`: drawn, moved by `vel`, never collides. Give floors `body=static`.
@@ -112,4 +116,5 @@ rule band on start { music(theme, 0.5); }                                      /
 - `color` multiplies `tex`. Give `color=0xffffff` to see a texture as it was made.
 - An anim that stands on the ground should keep `lowest_point` in `asset NAME` near `at_rest`, or the feet sink or float.
 - Sounds don't change the game: `hash` ignores them. `mix` lists what was played.
-- There is no networking. A model's parts are rigid: joints turn, skin doesn't bend.
+- A shared game is not encrypted and has no password. Use it on a local network or a VPN.
+- A model's parts are rigid: joints turn, skin doesn't bend.

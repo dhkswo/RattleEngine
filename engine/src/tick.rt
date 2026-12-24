@@ -20,8 +20,13 @@ pub fn tick(w: &mut World, rules: &Vec<Rule>) {
     }
     let mut i = 0;
     while i < w.keys.len() {
-        if w.keys[i].down && w.keys[i].until != 0 && w.tick >= w.keys[i].until {
-            release(w, i);
+        let mut by = 0;
+        while by <= 8 {
+            let until = w.keys[i].until[by as usize];
+            if until != 0 && w.tick >= until {
+                release(w, i, by);
+            }
+            by += 1;
         }
         i += 1;
     }
@@ -47,18 +52,20 @@ pub fn settle(w: &mut World, rules: &Vec<Rule>) {
     w.purge();
 }
 
-pub fn press(w: &mut World, key: usize, until: i64) {
-    w.keys[key].until = until;
-    if !w.keys[key].down {
-        w.keys[key].down = true;
-        w.queue.push(Trigger { kind: E_PRESS, a: 0, b: 0, n: key });
+// `by` is a player, or 0 for everyone.
+pub fn press(w: &mut World, key: usize, until: i64, by: i64) {
+    w.keys[key].until[by as usize] = until;
+    if w.keys[key].down & (1 << by) == 0 {
+        w.keys[key].down |= 1 << by;
+        w.queue.push(Trigger { kind: E_PRESS, a: 0, b: by, n: key });
     }
 }
 
-pub fn release(w: &mut World, key: usize) {
-    if w.keys[key].down {
-        w.keys[key].down = false;
-        w.queue.push(Trigger { kind: E_RELEASE, a: 0, b: 0, n: key });
+pub fn release(w: &mut World, key: usize, by: i64) {
+    if w.keys[key].down & (1 << by) != 0 {
+        w.keys[key].down &= !(1 << by);
+        w.keys[key].until[by as usize] = 0;
+        w.queue.push(Trigger { kind: E_RELEASE, a: 0, b: by, n: key });
     }
 }
 
@@ -161,11 +168,17 @@ fn fire(w: &mut World, rules: &Vec<Rule>, t: Trigger) {
         let text = if t.kind == E_SIGNAL {
             w.signals[t.n].clone()
         } else if t.kind == E_PRESS || t.kind == E_RELEASE {
-            w.keys[t.n].name.clone()
+            let mut out = Out::new();
+            out.s(&w.keys[t.n].name);
+            if t.b != 0 {
+                out.key(b"player");
+                out.int(t.b);
+            }
+            out.b
         } else {
             Vec::new()
         };
-        w.event(t.kind, t.a, t.b, text);
+        w.event(t.kind, t.a, if pair { t.b } else { 0 }, text);
     }
     let number = w.event_count;
     let mut ran = false;
@@ -208,8 +221,13 @@ fn select(w: &mut World, r: &Rule, t: Trigger) -> bool {
     let mut ran = false;
     let mut id = w.next_tagged(r.a as usize, 0);
     while id != 0 && id < last {
-        invoke(w, r, id, 0);
-        ran = true;
+        let i = w.index(id);
+        // A press is for the entities of its player.
+        let whose = if t.b == 0 || i < 0 { 0 } else { w.ents[i as usize].p[PLAYER] >> 16 };
+        if whose == 0 || whose == t.b {
+            invoke(w, r, id, 0);
+            ran = true;
+        }
         id = w.next_tagged(r.a as usize, id);
     }
     ran

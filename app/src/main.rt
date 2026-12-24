@@ -1,13 +1,15 @@
-// stdin -> engine -> stdout. All IO of the project is in this file.
+// stdin -> engine -> stdout. All IO of the project is in this folder.
 //   rattle-engine [FILE...]   runs the files, then reads commands from stdin until it closes.
 //   Exit status: 0, or 1 if any command failed.
 #![dialect(Rust)]
 
-use engine::engine::Engine;
+mod session;
+
 use engine::lexer::depth;
+use session::App;
 use std::io::{Read, Write};
 
-fn send(e: &mut Engine, command: &[u8], quiet: bool) -> bool {
+fn send(e: &mut App, command: &[u8], quiet: bool) -> bool {
     let reply = e.run(command);
     let mut ok = reply.ok;
     let mut out = std::io::stdout();
@@ -29,7 +31,7 @@ fn send(e: &mut Engine, command: &[u8], quiet: bool) -> bool {
 }
 
 // Takes whole commands off the front of `buffer`. A command ends at a line break where all braces are closed.
-fn consume(e: &mut Engine, buffer: &mut Vec<u8>, last: bool, quiet: bool) -> bool {
+fn consume(e: &mut App, buffer: &mut Vec<u8>, last: bool, quiet: bool) -> bool {
     let mut ok = true;
     let mut start = 0;
     let mut i = 0;
@@ -48,7 +50,7 @@ fn consume(e: &mut Engine, buffer: &mut Vec<u8>, last: bool, quiet: bool) -> boo
     ok
 }
 
-fn command(e: &mut Engine, text: &[u8], quiet: bool) -> bool {
+fn command(e: &mut App, text: &[u8], quiet: bool) -> bool {
     let mut i = 0;
     while i < text.len() && text[i] <= 32 {
         i += 1;
@@ -60,7 +62,7 @@ fn command(e: &mut Engine, text: &[u8], quiet: bool) -> bool {
 }
 
 fn main() -> std::process::ExitCode {
-    let mut e = Engine::new();
+    let mut e = App::new();
     let mut ok = true;
     for path in std::env::args().skip(1) {
         match std::fs::read(&path) {

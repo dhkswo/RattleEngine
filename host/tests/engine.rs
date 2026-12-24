@@ -446,12 +446,20 @@ fn mcp() {
     input += &call(4, "run", r#"{"commands":"state @b","game":"other"}"#);
     input += &call(5, "write", r#"{"path":"../a.rw","text":""}"#);
     input += &call(6, "read", r#"{"path":"AGENTS.md"}"#);
+    // Nothing outside the folder is read or written.
+    for (i, bad) in ["open ../x.rw", "open /etc/passwd", "custom ..", "shot ../a.png 16 9", "shot a.exe 16 9", "shot C:/a.png 16 9"].iter().enumerate() {
+        input += &call(20 + i as u32, "run", &format!(r#"{{"commands":"{bad}"}}"#));
+    }
+    input += &call(30, "run", r#"{"commands":"shot a.png 16 9\nopen games/a.rw"}"#);
     input += "nonsense\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x\"}\n";
     p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap();
+    assert!(folder.join("a.png").exists() && !folder.join("a.exe").exists());
     let _ = std::fs::remove_dir_all(&folder);
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 8, "{out}");
+    let (inside, lines): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.contains("\"id\":2") && !l.contains("\"id\":2,") || l.contains("\"id\":30"));
+    assert_eq!((inside.len(), lines.len()), (7, 8), "{out}");
+    assert!(inside[..6].iter().all(|l| l.contains("err bad_file") && l.contains("\"isError\":true")), "{inside:?}");
+    assert!(inside[6].contains("\"isError\":false"), "{inside:?}");
     assert!(lines.iter().all(|l| rattle_engine::json::parse(l.as_bytes()).is_some()));
     assert!(lines[0].contains("\"protocolVersion\":\"2025-06-18\""));
     assert!(lines[2].contains("shape=sphere") && lines[2].contains("\"type\":\"image\"") && lines[2].contains("\"isError\":false"));

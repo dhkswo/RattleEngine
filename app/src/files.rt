@@ -1,7 +1,7 @@
 // Commands that read files: open, custom, source. Also writes what the engine gives to be written.
 // Custom is a folder of the user's own .rw files. They are loaded on top of the engine, which itself can't be changed.
 
-use crate::system::names_in;
+use crate::system::{is_folder, names_in};
 use engine::engine::{Engine, Reply};
 use engine::lexer::depth;
 use engine::text::{eq, Out};
@@ -171,7 +171,7 @@ impl App {
                 return Some(accept(out));
             }
             let folder = text(&w[1]);
-            if w.len() > 2 || std::fs::read_dir(&folder).is_err() {
+            if w.len() > 2 || !is_folder(&folder) {
                 return Some(refuse(b"bad_file", &w[1], b"custom FOLDER, one that exists"));
             }
             self.custom = folder.clone();

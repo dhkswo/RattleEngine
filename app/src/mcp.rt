@@ -6,7 +6,7 @@ use engine::text::{eq, Out};
 
 use crate::files;
 use crate::library;
-use crate::session::App;
+use crate::session::{words, App};
 
 const NEW: &[u8] = b"2026-07-28";
 const OLD: [&[u8]; 4] = [b"2025-11-25", b"2025-06-18", b"2025-03-26", b"2024-11-05"];
@@ -85,8 +85,8 @@ fn result(id: &Json, body: &[u8]) -> Vec<u8> {
     out.b
 }
 
-// A path inside this folder, to a file that the tools may touch.
-fn is_ours(path: &[u8]) -> bool {
+// A path that stays inside the folder it starts from.
+fn is_inside(path: &[u8]) -> bool {
     let mut from = 0;
     let mut i = 0;
     while i <= path.len() {
@@ -101,6 +101,10 @@ fn is_ours(path: &[u8]) -> bool {
         }
         i += 1;
     }
+    true
+}
+
+fn is_text(path: &[u8]) -> bool {
     path.ends_with(b".rw") || path.ends_with(b".md")
 }
 
@@ -223,9 +227,9 @@ impl Server {
         Some(if eq(tool, b"run") {
             self.commands(id, arguments)
         } else if eq(tool, b"read") {
-            read(id, arguments)
+            self.read(id, arguments)
         } else if eq(tool, b"write") {
-            put(id, arguments)
+            self.put(id, arguments)
         } else {
             error(id, -32602, b"the tools are run, read and write", b"")
         })
@@ -250,6 +254,35 @@ impl Server {
         Some(i)
     }
 
+    // The files that the tools may touch: those in this folder and in Custom, and the game that a person has opened.
+    fn may_touch(&self, path: &[u8]) -> bool {
+        let custom = self.custom.as_bytes();
+        let n = custom.len();
+        if n > 0 && path.len() > n + 1 && path.starts_with(custom) && (path[n] == 47 || path[n] == 92) && is_inside(&path[n + 1..]) {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.games.len() {
+            if self.games[i].app.game.len() > 0 && eq(self.games[i].app.game.as_bytes(), path) {
+                return true;
+            }
+            i += 1;
+        }
+        is_inside(path)
+    }
+
+    // Commands that would leave those folders.
+    fn strays(&self, command: &[u8]) -> bool {
+        let w = words(command);
+        if w.len() < 2 {
+            return false;
+        }
+        if eq(&w[0], b"custom") {
+            return !eq(&w[1], self.custom.as_bytes()) && !is_inside(&w[1]);
+        }
+        eq(&w[0], b"open") && !self.may_touch(&w[1])
+    }
+
     fn commands(&mut self, id: &Json, arguments: &Json) -> Vec<u8> {
         let mut answer = Answer::new();
         let mut rest = match arguments.text(b"commands") {
@@ -270,16 +303,22 @@ impl Server {
             if files::is_empty(&one) {
                 continue;
             }
+            if self.strays(&one) {
+                lines.extend_from_slice(b"err bad_file hint=\"a path inside this folder or Custom\"\n");
+                failed = true;
+                continue;
+            }
             let mut reply = self.games[game].app.run(&one);
             if reply.path.len() > 0 {
                 let picture = reply.file.starts_with(b"\x89PNG");
                 let shown = eq(&reply.path, b"-");
                 if !shown || !picture {
                     let file = std::mem::replace(&mut reply.file, Vec::new());
-                    let bad = shown || std::fs::write(text(&reply.path), &file).is_err();
+                    let fits = is_inside(&reply.path) && (reply.path.ends_with(b".png") || reply.path.ends_with(b".wav"));
+                    let bad = shown || !fits || std::fs::write(text(&reply.path), &file).is_err();
                     if bad {
                         reply.ok = false;
-                        reply.text = b"err bad_file hint=\"it can't be written\"\n".to_vec();
+                        reply.text = b"err bad_file hint=\"NAME.png or NAME.wav inside this folder\"\n".to_vec();
                     }
                     reply.file = file;
                 }
@@ -302,57 +341,57 @@ impl Server {
         answer.text(&lines);
         answer.end(id, failed)
     }
-}
 
-fn read(id: &Json, arguments: &Json) -> Vec<u8> {
-    let mut answer = Answer::new();
-    let path = match arguments.text(b"path") {
-        Some(p) if p.len() > 0 => p.clone(),
-        _ => {
-            let mut all = Vec::new();
-            for name in library::names() {
-                all.extend_from_slice(name.as_bytes());
-                all.push(10);
+    fn read(&self, id: &Json, arguments: &Json) -> Vec<u8> {
+        let mut answer = Answer::new();
+        let path = match arguments.text(b"path") {
+            Some(p) if p.len() > 0 => p.clone(),
+            _ => {
+                let mut all = Vec::new();
+                for name in library::names() {
+                    all.extend_from_slice(name.as_bytes());
+                    all.push(10);
+                }
+                answer.text(&all);
+                return answer.end(id, false);
             }
-            answer.text(&all);
-            return answer.end(id, false);
+        };
+        // This project's files come first, so that an edited copy of an example is what is read.
+        let mut found = if self.may_touch(&path) && is_text(&path) { std::fs::read(text(&path)).ok() } else { None };
+        if found.is_none() {
+            found = library::file(&text(&path));
         }
-    };
-    // This project's files come first, so that an edited copy of an example is what is read.
-    let mut found = if is_ours(&path) { std::fs::read(text(&path)).ok() } else { None };
-    if found.is_none() {
-        found = library::file(&text(&path));
-    }
-    match found {
-        Some(t) => {
-            answer.text(&t);
-            answer.end(id, false)
-        }
-        None => {
-            answer.text(b"There is no such .rw or .md file here. read without a path lists the engine's.");
-            answer.end(id, true)
+        match found {
+            Some(t) => {
+                answer.text(&t);
+                answer.end(id, false)
+            }
+            None => {
+                answer.text(b"There is no such .rw or .md file here. read without a path lists the engine's.");
+                answer.end(id, true)
+            }
         }
     }
-}
 
-fn put(id: &Json, arguments: &Json) -> Vec<u8> {
-    let mut answer = Answer::new();
-    let (path, body) = match (arguments.text(b"path"), arguments.text(b"text")) {
-        (Some(p), Some(t)) => (p, t),
-        _ => return error(id, -32602, b"write needs path and text", b""),
-    };
-    if !is_ours(path) {
-        answer.text(b"Only .rw and .md files inside this folder can be written, by a path such as games/mine.rw.");
-        return answer.end(id, true);
+    fn put(&self, id: &Json, arguments: &Json) -> Vec<u8> {
+        let mut answer = Answer::new();
+        let (path, body) = match (arguments.text(b"path"), arguments.text(b"text")) {
+            (Some(p), Some(t)) => (p, t),
+            _ => return error(id, -32602, b"write needs path and text", b""),
+        };
+        if !self.may_touch(path) || !is_text(path) {
+            answer.text(b"Only .rw and .md files inside this folder can be written, by a path such as games/mine.rw.");
+            return answer.end(id, true);
+        }
+        let mut end = path.len();
+        while end > 0 && path[end - 1] != 47 && path[end - 1] != 92 {
+            end -= 1;
+        }
+        if end > 1 {
+            let _ = std::fs::create_dir_all(text(&path[..end - 1]));
+        }
+        let failed = std::fs::write(text(path), body).is_err();
+        answer.text(if failed { b"It can't be written." } else { b"written" });
+        answer.end(id, failed)
     }
-    let mut end = path.len();
-    while end > 0 && path[end - 1] != 47 && path[end - 1] != 92 {
-        end -= 1;
-    }
-    if end > 1 {
-        let _ = std::fs::create_dir_all(text(&path[..end - 1]));
-    }
-    let failed = std::fs::write(text(path), body).is_err();
-    answer.text(if failed { b"It can't be written." } else { b"written" });
-    answer.end(id, failed)
 }

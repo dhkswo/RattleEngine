@@ -13,6 +13,10 @@ pub fn names_in(folder: &str) -> Vec<String> {
     names
 }
 
+pub fn is_folder(path: &str) -> bool {
+    std::fs::metadata(&format!("{path}/.names")).is_ok()
+}
+
 // Addresses in numbers never come here.
 pub fn dial(_address: &str) -> Option<TcpStream> {
     None

@@ -15,6 +15,10 @@ pub fn names_in(folder: &str) -> Vec<String> {
     names
 }
 
+pub fn is_folder(path: &str) -> bool {
+    std::fs::read_dir(path).is_ok()
+}
+
 // Connects to NAME:PORT.
 pub fn dial(address: &str) -> Option<TcpStream> {
     TcpStream::connect(address).ok()

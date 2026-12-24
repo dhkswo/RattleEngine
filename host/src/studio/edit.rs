@@ -414,6 +414,7 @@ pub enum Edit {
     Remove,
     Undo,
     Redo,
+    Goto(usize), // after so many of the changes
     Down(f64, f64), // the mouse, at a place in the picture
     Drag(f64, f64),
     Up,
@@ -455,12 +456,77 @@ pub struct Scene {
     pub grid: bool,
     pub free: bool, // the view isn't the game's camera
     pub note: String, // the last thing that went wrong, or was done
+    pub past: Vec<Row>, // the changes to this file; the key is what `Goto` takes
+    pub done: usize,    // where the file is among them
+    pub news: String,   // what the last of them changed, line by line
 }
 
 struct Change {
-    path: String,
-    before: Vec<u8>,
+    what: String,
     after: Vec<u8>,
+    news: String,
+}
+
+// All that has happened to a file since it was first opened here, whoever did it.
+#[derive(Default)]
+struct Past {
+    first: Vec<u8>,
+    changes: Vec<Change>,
+    done: usize, // how many of them are in the file
+}
+
+const PAST: usize = 200;
+
+impl Past {
+    fn text(&self, at: usize) -> &[u8] {
+        if at == 0 { &self.first } else { &self.changes[at - 1].after }
+    }
+
+    fn add(&mut self, what: String, after: Vec<u8>) {
+        self.changes.truncate(self.done);
+        let news = news(self.text(self.done), &after);
+        self.changes.push(Change { what, after, news });
+        if self.changes.len() > PAST {
+            self.first = self.changes.remove(0).after;
+        }
+        self.done = self.changes.len();
+    }
+}
+
+// The lines that went and those that came.
+fn news(old: &[u8], new: &[u8]) -> String {
+    let (old, new) = (show(old), show(new));
+    let (mut a, mut b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    (a, b) = (a.split_off(same), b.split_off(same));
+    while a.last().is_some_and(|l| b.last() == Some(l)) {
+        a.pop();
+        b.pop();
+    }
+    // The longest that both have in common stays unsaid. Too much of it isn't compared, but told as it is.
+    let (n, m) = (a.len(), b.len());
+    let small = n * m <= 1_000_000;
+    let mut common = vec![vec![0u32; if small { m + 1 } else { 0 }]; if small { n + 1 } else { 0 }];
+    if small {
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                common[i][j] = if a[i] == b[j] { common[i + 1][j + 1] + 1 } else { common[i + 1][j].max(common[i][j + 1]) };
+            }
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, String::new());
+    while i < n || j < m {
+        if small && i < n && j < m && a[i] == b[j] {
+            (i, j) = (i + 1, j + 1);
+        } else if i < n && (j == m || !small || common[i + 1][j] >= common[i][j + 1]) {
+            out += &format!("- {}\n", a[i]);
+            i += 1;
+        } else {
+            out += &format!("+ {}\n", b[j]);
+            j += 1;
+        }
+    }
+    if out.is_empty() { "빈 줄이나 줄 끝만 바뀌었습니다.".into() } else { out }
 }
 
 struct Pull {
@@ -496,8 +562,9 @@ pub struct Editor {
     path: String,
     custom: String,
     spawns: Vec<Spawn>,
-    changes: Vec<Change>,
-    done: usize, // how many of them are in the file
+    past: Past,
+    shelf: Vec<(String, Past)>, // of the games that were open before
+    doing: String,              // what the change that comes is called
     pull: Option<Pull>,
     band: Option<Band>,
 }
@@ -610,7 +677,12 @@ impl Editor {
                 if !self.path.is_empty() {
                     self.view = None;
                     self.choose(String::new());
+                    self.shelf.push((self.path.clone(), std::mem::take(&mut self.past)));
                 }
+                self.past = match self.shelf.iter().position(|s| s.0 == app.game) {
+                    Some(i) => self.shelf.remove(i).1,
+                    None => Past { first: text.clone(), ..Past::default() },
+                };
             } else if !self.text.is_empty() {
                 // Someone else wrote it. An id may now be another thing.
                 self.stale = true;
@@ -619,6 +691,10 @@ impl Editor {
                 if !self.playing && !self.ids().iter().all(same) {
                     self.choose(String::new());
                 }
+            }
+            // An empty file is one that is being written.
+            if self.past.text(self.past.done) != text && !text.is_empty() {
+                self.past.add("밖에서 고침 (AI나 다른 프로그램)".into(), text.clone());
             }
             self.spawns = new;
             (self.text, self.path, self.custom) = (text, app.game.clone(), app.custom.clone());
@@ -646,32 +722,73 @@ impl Editor {
             self.note = format!("파일에 쓰지 못했습니다: {e}");
             return false;
         }
-        self.changes.truncate(self.done);
-        self.changes.push(Change { path: self.path.clone(), before: std::mem::take(&mut self.text), after: new });
-        self.done = self.changes.len();
+        self.text.clear();
+        self.past.add(self.doing.clone(), new);
         self.note = "저장했습니다.".into();
         true
     }
 
-    // Goes one change back or forth.
-    fn go(&mut self, back: bool) -> bool {
-        let Some(c) = (if back { self.done.checked_sub(1) } else { Some(self.done) }).and_then(|i| self.changes.get(i)) else {
-            self.note = if back { "되돌릴 것이 없습니다." } else { "다시 할 것이 없습니다." }.into();
-            return false;
-        };
-        let (from, to) = if back { (&c.after, &c.before) } else { (&c.before, &c.after) };
-        if c.path != self.path || std::fs::read(&c.path).ok().as_ref() != Some(from) {
-            self.note = "그 뒤로 파일이 다른 쪽에서 바뀌어 되돌릴 수 없습니다.".into();
+    // Whether the file has a change that the person can't have seen in the list yet.
+    fn unseen(&mut self, app: &App) -> bool {
+        let known = self.path == app.game && !self.path.is_empty();
+        let was = self.past.text(self.past.done).to_vec();
+        self.read(app);
+        known && was != self.past.text(self.past.done)
+    }
+
+    // Puts the file as it was after so many changes.
+    fn go(&mut self, to: usize) -> bool {
+        let from = self.past.done;
+        if to == from || to > self.past.changes.len() {
             return false;
         }
-        if std::fs::write(&c.path, to).is_err() {
+        if std::fs::read(&self.path).unwrap_or_default() != self.past.text(from) {
+            self.note = "그사이 다른 쪽에서 파일을 바꿨습니다. 다시 해 주세요.".into();
+            return false;
+        }
+        if std::fs::write(&self.path, self.past.text(to)).is_err() {
             self.note = "파일에 쓰지 못했습니다.".into();
             return false;
         }
         self.text.clear();
-        if back { self.done -= 1 } else { self.done += 1 }
-        self.note = if back { "되돌렸습니다." } else { "다시 했습니다." }.into();
+        self.past.done = to;
+        let what = &self.past.changes[from.min(to)].what;
+        self.note = match (to < from, from.abs_diff(to)) {
+            (true, 1) => format!("되돌렸습니다: {what}"),
+            (true, n) => format!("{n}단계를 되돌렸습니다."),
+            (false, 1) => format!("다시 했습니다: {what}"),
+            (false, n) => format!("{n}단계를 다시 했습니다."),
+        };
         true
+    }
+
+    // What an edit is called in the list of changes.
+    fn name_of(&self, w: &World, edit: &Edit) -> String {
+        let one = |id: i64| usize::try_from(w.index(id)).map_or(String::new(), |i| label(w, &w.ents[i]));
+        let of = |key: &str| one(key.strip_prefix('e').and_then(|n| n.parse().ok()).unwrap_or(0));
+        let all = match self.selected.as_str() {
+            "world" => "세계 설정".into(),
+            "global" => "게임 값".into(),
+            "var" => "물체마다 갖는 값".into(),
+            key if self.also.is_empty() => key.strip_prefix("p:").map_or_else(|| of(key), |p| format!("원형 {p}")),
+            key => format!("{} 외 {}개", of(key), self.also.len()),
+        };
+        match edit {
+            Edit::Set(name, value) => format!("{all}: {name} = {}", value.trim()),
+            Edit::Use(key) => format!("{all}: {key} 입히기"),
+            Edit::Add(what) => format!("추가: {what}"),
+            Edit::Drop(key, ..) => format!("끌어 놓기: {}", key.strip_prefix("p:").unwrap_or(key)),
+            Edit::Parent(child, parent) if parent.is_empty() => format!("{}: 부모에서 떼기", of(child)),
+            Edit::Parent(child, parent) => format!("{}: 부모 = {}", of(child), of(parent)),
+            Edit::Copy => format!("{all}: 복제"),
+            Edit::Remove => format!("{all}: 지우기"),
+            Edit::Up => format!("{all}: {}", match self.tool {
+                Tool::Move => "이동",
+                Tool::Size => "크기",
+                _ => "회전",
+            }),
+            _ => String::new(),
+        }
     }
 
     // Sets a property of what is selected. True if the game has to be opened again.
@@ -846,6 +963,7 @@ impl Editor {
     // Does an edit. True if the file changed and the game has to be opened again.
     pub fn edit(&mut self, app: &mut App, edit: Edit, aspect: f64) -> bool {
         let next = app.engine.world.ents.last().map_or(0, |e| e.id) + 1;
+        self.doing = self.name_of(&app.engine.world, &edit);
         match edit {
             Edit::Select(key) => {
                 self.choose(key);
@@ -892,13 +1010,22 @@ impl Editor {
             Edit::Down(x, y) => self.down(app, aspect, x, y),
             Edit::Drag(x, y) => self.drag(app, aspect, x, y),
             Edit::Up => return self.up(app),
-            Edit::Undo | Edit::Redo | Edit::Add(_) | Edit::Drop(..) | Edit::Parent(..) | Edit::Copy | Edit::Remove if self.playing => {
+            Edit::Undo | Edit::Redo | Edit::Goto(_) | Edit::Add(_) | Edit::Drop(..) | Edit::Parent(..) | Edit::Copy | Edit::Remove if self.playing => {
                 self.note = "실행 중에는 파일을 바꾸지 않습니다. 편집으로 돌아가서 해 주세요.".into();
             }
-            Edit::Undo | Edit::Redo => {
-                self.read(app);
-                return self.go(matches!(edit, Edit::Undo));
+            Edit::Undo | Edit::Redo | Edit::Goto(_) if self.unseen(app) => {
+                self.note = "그사이 다른 쪽에서 파일을 바꿨습니다. 확인하고 다시 해 주세요.".into();
             }
+            Edit::Undo | Edit::Redo => {
+                let back = matches!(edit, Edit::Undo);
+                let to = if back { self.past.done.checked_sub(1) } else { Some(self.past.done + 1).filter(|n| *n <= self.past.changes.len()) };
+                let Some(to) = to else {
+                    self.note = if back { "되돌릴 것이 없습니다." } else { "다시 할 것이 없습니다." }.into();
+                    return false;
+                };
+                return self.go(to);
+            }
+            Edit::Goto(to) => return self.go(to),
             Edit::Add(what) => {
                 self.read(app);
                 if app.game.is_empty() {
@@ -1328,8 +1455,12 @@ impl Editor {
         let title = if self.also.is_empty() { title } else { format!("{title} 외 {}개", self.also.len()) };
         let marked = if self.id() > 0 { self.ids().iter().map(|i| format!("e{i}")).collect() } else { vec![self.selected.clone()] };
         let props = self.props(app);
+        let first = Row { key: "0".into(), label: "처음".into(), depth: 0 };
+        let past = [first].into_iter().chain(self.past.changes.iter().enumerate().map(|(i, c)| Row { key: (i + 1).to_string(), label: c.what.clone(), depth: 0 })).collect();
+        let news = self.past.done.checked_sub(1).map_or(String::new(), |i| self.past.changes[i].news.clone());
         Scene {
-            rows, marked, grid: !self.no_grid, title, props, prefabs, assets: crate::assets::rows(app), selected: self.selected.clone(), playing: self.playing, undo: self.done > 0, redo: self.done < self.changes.len(),
+            rows, marked, grid: !self.no_grid, title, props, prefabs, assets: crate::assets::rows(app), selected: self.selected.clone(), playing: self.playing, undo: self.past.done > 0, redo: self.past.done < self.past.changes.len(),
+            past: if app.game.is_empty() { Vec::new() } else { past }, done: self.past.done, news,
             tool: self.tool, snap: self.snap, free: self.view.is_some() && !self.playing, note: self.note.clone(),
         }
     }
@@ -1516,7 +1647,8 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         b.go(Edit::Set("mass".into(), "9".into()));
         assert!(b.ed.stale && b.ed.selected.is_empty() && !b.text().contains("mass=9"), "{}", b.text());
         b.open();
-        assert!(b.go(Edit::Undo) == false);
+        let theirs = b.text();
+        assert!(b.go(Edit::Undo) && !b.text().contains("wall") && b.go(Edit::Redo) && b.text() == theirs);
         std::fs::write(&b.path, TEXT).unwrap();
         b.open();
         b.ed.scene(&mut b.app);
@@ -1667,6 +1799,42 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         while b.go(Edit::Undo) {}
         assert!(b.text() == TEXT);
         assert_eq!(show(&without(b"spawn a pos.x=1 off.x=2 pos.y=3 // off=1", "pos")), "spawn a off.x=2 // off=1");
+    }
+
+    #[test]
+    fn goes_back_several_steps() {
+        let mut b = Bench::new("past");
+        b.go(Edit::Select("e2".into()));
+        assert!(b.go(Edit::Set("mass".into(), "4".into())) && b.go(Edit::Copy) && b.go(Edit::Parent("e4".into(), "e2".into())));
+        let last = b.text();
+        // An AI writes it too, and that is one of the steps.
+        std::fs::write(&b.path, last.replace("hp=3", "hp=5").replace("score=0", "score=9")).unwrap();
+        let s = b.ed.scene(&mut b.app);
+        let names: Vec<&str> = s.past.iter().map(|r| &r.label[..]).collect();
+        assert_eq!(names, ["처음", "b (ball): mass = 4", "b (ball): 복제", "b1 (ball): 부모 = b (ball)", "밖에서 고침 (AI나 다른 프로그램)"]);
+        assert_eq!((s.done, &s.news[..]), (4, "- var hp=3\n- global score=0\n+ var hp=5\n+ global score=9\n"));
+        assert!(b.go(Edit::Undo) && b.text() == last);
+        assert!(b.go(Edit::Goto(0)) && b.text() == TEXT && !b.go(Edit::Goto(0)) && !b.go(Edit::Goto(9)) && !b.go(Edit::Undo));
+        assert!(b.go(Edit::Goto(4)) && b.text().contains("hp=5"));
+        assert!(b.go(Edit::Goto(1)) && b.text().contains("mass=4") && !b.text().contains("b1"));
+        // Another game has its own past, and this one keeps its.
+        let other = Bench::new("other");
+        assert!(b.app.run(format!("open {}", other.path).as_bytes()).ok);
+        let s = b.ed.scene(&mut b.app);
+        assert!(s.past.len() == 1 && !s.undo && !s.redo);
+        b.open();
+        assert_eq!((b.ed.scene(&mut b.app).past.len(), b.ed.past.done), (5, 1));
+        // Something new takes the place of what was undone.
+        b.go(Edit::Select("e3".into()));
+        assert!(b.go(Edit::Remove));
+        assert_eq!(b.ed.scene(&mut b.app).past.len(), 3);
+        for i in 0..PAST + 5 {
+            b.go(Edit::Select("e2".into()));
+            assert!(b.go(Edit::Set("mass".into(), (i + 5).to_string())));
+        }
+        assert_eq!((b.ed.past.changes.len(), b.ed.past.done), (PAST, PAST));
+        assert!(b.go(Edit::Goto(0)) && b.text().contains("mass=9\n"), "{}", b.text());
+        assert_eq!(news(b"a\nb\nc\nd\n", b"a\nx\nc\nd\ne\n"), "- b\n+ x\n+ e\n");
     }
 
     #[test]

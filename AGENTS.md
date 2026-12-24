@@ -11,7 +11,7 @@ Two jobs, two reading lists:
 
 ```sh
 cargo build --release --manifest-path host/Cargo.toml      # any OS with Rust
-host/target/release/rattle-engine games/courtyard.rw       # runs files, then reads commands from stdin
+host/target/release/rattle-engine games/courtyard.rw       # runs files, then reads commands from stdin; `open FILE` starts another
 ```
 
 `tools/rattle-build.sh` builds the same sources with Rattle's own bootstrap toolchain (x86-64 Linux).
@@ -97,6 +97,12 @@ rule band on start { music(theme, 0.5); }                                      /
 3. Define it again to change it. Everything that uses the name changes with it, also in a running game.
 
 `games/workshop.rw` has one of each. A program can't read entities, globals, keys or `rand`; use `noise`, `hash` and `cells`.
+
+## Your own additions
+
+`func ease(t) { return t * t * (3 - 2 * t); }` makes a function for rules and assets. Everything built in keeps its meaning: a func can't take a built-in name, and no command changes the engine.
+
+A folder `Custom` beside you, or `--custom FOLDER`, holds what you want in every game. `open FILE.rw` starts anew with `Custom/*.rw`, the file, then `Custom/NAME_OF_THE_FILE/*.rw`, which can replace the game's rules by name. `examples/Custom` shows both. `source` prints the engine's code and documents.
 
 ## Several players
 

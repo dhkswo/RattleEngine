@@ -173,6 +173,10 @@ impl Engine {
             settle(&mut self.world, &self.rules);
             d.tail.key(b"id");
             d.tail.int(id);
+        } else if eq(name, b"func") {
+            let start = p.i;
+            let f = compile::func(&mut self.world, p.text, start, true)?;
+            self.add_func(f)?;
         } else if eq(name, b"rule") {
             let start = p.i;
             let r = compile::rule(&mut self.world, p.text, start)?;
@@ -376,6 +380,52 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    // A func's body is copied to where it is called, so a new version is put into all of them.
+    fn add_func(&mut self, f: Func) -> Result<(), Fail> {
+        let at = self.world.find_func(&f.name);
+        if at < 0 {
+            self.world.funcs.push(f);
+            return Ok(());
+        }
+        let (old_funcs, old_assets) = (self.world.funcs.clone(), self.world.assets.clone());
+        self.world.funcs[at as usize] = f;
+        match self.rebuild() {
+            Ok(rules) => {
+                self.rules = rules;
+                Ok(())
+            }
+            Err(f) => {
+                self.world.funcs = old_funcs;
+                self.world.assets = old_assets;
+                Err(f)
+            }
+        }
+    }
+
+    fn rebuild(&mut self) -> Result<Vec<Rule>, Fail> {
+        let mut quiet = Done { out: Out::new(), tail: Out::new(), path: Vec::new(), file: Vec::new() };
+        let mut rules = Vec::new();
+        let mut i = 0;
+        while i < self.rules.len() {
+            let source = copy(&self.rules[i].source);
+            rules.push(compile::rule(&mut self.world, &source, 1)?);
+            i += 1;
+        }
+        i = 0;
+        while i < self.world.assets.len() {
+            let kind = self.world.assets[i].kind;
+            let source = copy(&self.world.assets[i].source);
+            // Models have no program, and tunes follow their sounds.
+            if kind != MODEL && kind != TUNE && calls(&source, &self.world.funcs) {
+                let mut p = Parser::new(&source)?;
+                p.i = 1;
+                self.make(&mut p, kind, &mut quiet)?;
+            }
+            i += 1;
+        }
+        Ok(rules)
     }
 
     // Makes all tunes again, since a sound has changed.
@@ -865,8 +915,8 @@ impl Engine {
                 p.finish()?;
                 self.eye = Some((w.ents[i as usize].id, off));
             }
-        } else if eq(name, b"host") || eq(name, b"join") || eq(name, b"leave") {
-            return Err(fail(b"bad_net", 0, name, b"only the program rattle-engine has a network"));
+        } else if in_app(name) {
+            return Err(fail(b"no_host", 0, name, b"only the program rattle-engine can do this"));
         } else if eq(name, b"check") {
             self.check(d);
         } else {
@@ -1120,7 +1170,15 @@ impl Engine {
         }
         let what = p.name(b"spawn, contact, due, key, play, rng, next, started, over or tick")?;
         let w = &mut self.world;
-        if eq(&what, b"play") {
+        if eq(&what, b"func") {
+            // Not tested, since what it names may come later in the dump.
+            let start = p.i;
+            let f = compile::func(w, p.text, start, false)?;
+            if w.find_func(&f.name) >= 0 {
+                return Err(fail(b"name_taken", 0, &f.name, b"raw func is for dumps"));
+            }
+            w.funcs.push(f);
+        } else if eq(&what, b"play") {
             let tick = literal(p)? >> 16;
             let asset = p.audio(w)?;
             let (left, right) = (literal(p)?, literal(p)?);
@@ -1324,6 +1382,34 @@ fn model(w: &mut World, p: &mut Parser) -> Result<Model, Fail> {
         return Err(fail(b"bad_value", 0, b"{ }", b"at least one part"));
     }
     Ok(m)
+}
+
+// Commands that need files or a network. app/ has them; they are in COMMAND for `help`.
+fn in_app(name: &[u8]) -> bool {
+    eq(name, b"open") || eq(name, b"custom") || eq(name, b"source") || eq(name, b"host") || eq(name, b"join") || eq(name, b"leave")
+}
+
+// Whether any of these names stands in the text.
+fn calls(text: &[u8], funcs: &Vec<Func>) -> bool {
+    let mut a = 0;
+    while a < text.len() {
+        let mut b = a;
+        while b < text.len() && is_name(text[b]) {
+            b += 1;
+        }
+        if b > a && b < text.len() {
+            let word = part(text, a, b);
+            let mut i = 0;
+            while i < funcs.len() {
+                if eq(&funcs[i].name, &word) {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        a = b + 1;
+    }
+    false
 }
 
 // Puts the camera where `follow` wants it. Returns the settings to put back.

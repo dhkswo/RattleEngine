@@ -35,8 +35,10 @@ struct Session {
     hashes: Vec<(i64, Vec<u8>)>,
 }
 
+// The engine with what needs files and sockets.
 pub struct App {
     pub engine: Engine,
+    pub custom: String, // folder, or empty
     session: Option<Session>,
 }
 
@@ -267,7 +269,7 @@ impl Session {
     }
 }
 
-fn refuse(code: &[u8], got: &[u8], hint: &[u8]) -> Reply {
+pub fn refuse(code: &[u8], got: &[u8], hint: &[u8]) -> Reply {
     let mut out = Out::new();
     out.s(b"err ");
     out.s(code);
@@ -279,11 +281,11 @@ fn refuse(code: &[u8], got: &[u8], hint: &[u8]) -> Reply {
     Reply { ok: false, text: out.b, path: Vec::new(), file: Vec::new() }
 }
 
-fn accept(text: Vec<u8>) -> Reply {
+pub fn accept(text: Vec<u8>) -> Reply {
     Reply { ok: true, text, path: Vec::new(), file: Vec::new() }
 }
 
-fn words(text: &[u8]) -> Vec<Vec<u8>> {
+pub fn words(text: &[u8]) -> Vec<Vec<u8>> {
     let mut all = Vec::new();
     let mut from = 0;
     let mut i = 0;
@@ -339,7 +341,7 @@ fn find(t: &[u8], what: &[u8]) -> Option<usize> {
 
 impl App {
     pub fn new() -> App {
-        App { engine: Engine::new(), session: None }
+        App { engine: Engine::new(), custom: String::new(), session: None }
     }
 
     pub fn run(&mut self, text: &[u8]) -> Reply {
@@ -355,7 +357,10 @@ impl App {
         let starts = eq(first, b"host") || eq(first, b"join");
         if self.session.is_none() {
             if !starts {
-                return self.engine.run(text);
+                return match self.on_disk(&w) {
+                    Some(reply) => reply,
+                    None => self.engine.run(text),
+                };
             }
             return if eq(first, b"host") { self.host(&w) } else { self.join(&w) };
         }
@@ -364,6 +369,9 @@ impl App {
         }
         if eq(first, b"press") || eq(first, b"release") {
             return self.act(&w);
+        }
+        if eq(first, b"source") {
+            return self.source(&w);
         }
         let looks: [&[u8]; 18] = [
             b"help", b"rules", b"asset", b"mix", b"eval", b"expect", b"state", b"get", b"diff", b"events", b"look", b"map", b"shot", b"ray",

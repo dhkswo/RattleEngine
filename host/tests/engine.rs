@@ -347,6 +347,51 @@ fn keys_have_players() {
     assert_eq!(good(&mut e, "look 40 12"), look);
 }
 
+#[test]
+fn funcs() {
+    let mut e = Engine::new();
+    good(&mut e, "tags foe\nvar hp=5\nglobal n=0\nspawn a #foe");
+    good(&mut e, "func heal(e, n) { if n < 0 { return 0; } e.hp = min(e.hp + n, 10); return e.hp; }");
+    good(&mut e, "func twice(x) { return x * 2; }\nfunc quad(x) { let y = twice(x); return twice(y) + twice(0); }");
+    good(&mut e, "func shade(a) { return blend(0xff0000, 0x00ff00, a); }\ntexture t 16 { color = shade(u); }");
+    good(&mut e, "rule r on tick #foe { let k = 7; heal(self, 1); $n = quad(3) + twice(1); if heal(self, -1) == 0 { $n += k; } }");
+    good(&mut e, "step 3\nexpect @a.hp == 8\nexpect $n == 21");
+    // A new version reaches the rules and assets that use it.
+    let old = e.run(b"asset t a.png").file;
+    good(&mut e, "func twice(x) { return x * 3; }\nstep 1\nexpect $n == 37\nfunc shade(a) { return blend(0, 0xffffff, a); }");
+    assert!(e.run(b"asset t a.png").file != old);
+    let mut f = Engine::new();
+    feed(&mut f, &good(&mut e, "dump"));
+    good(&mut e, "step 5");
+    good(&mut f, "step 5");
+    assert_eq!(e.world.hash(), f.world.hash());
+    err(&mut e, "func twice(x) { return quad(x); }", "budget");
+    err(&mut e, "func twice(x, y) { return x; }", "bad_syntax");
+    good(&mut e, "expect twice(2) == 6");
+    // What is built in stays as it is.
+    err(&mut e, "func min(a, b) { return a; }", "name_taken");
+    err(&mut e, "func if(a) { return a; }", "name_taken");
+    err(&mut e, "eval twise(2)", "bad_name");
+    err(&mut e, "open x.rw", "no_host");
+}
+
+#[test]
+fn custom_folder() {
+    let run = |args: &[&str], script: &str| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut p = Command::new(env!("CARGO_BIN_EXE_rattle-engine")).args(args).current_dir("..").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let play = "press right by 1\nstep 20\npress dash by 1\nstep 2\nexpect @red.vel.x > 10\n";
+    assert!(run(&["--custom", "examples/Custom", "games/tag.rw"], play).ends_with("ok\n"));
+    assert!(run(&["games/tag.rw"], play).contains("err expect_failed"));
+    let out = run(&[], "custom examples/Custom\ncustom\nopen games/tag.rw\nexpect ease(1) == 1\nsource engine/src/vm.rt\nsource ../secret\nopen no.rw\n");
+    assert!(out.starts_with("ok loaded=examples/Custom\nfile examples/Custom/kit.rw\nok folder=examples/Custom\nok loaded=games/tag.rw\nok\n"), "{out}");
+    assert!(out.contains("pub struct Machine") && out.contains("err bad_file got=\"../secret\"") && out.contains("err bad_file got=\"no.rw\""));
+}
+
 // Two processes play one game over TCP and end in the same state.
 #[test]
 fn a_shared_game() {

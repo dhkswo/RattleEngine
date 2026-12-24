@@ -1,0 +1,34 @@
+// The engine's own files, to read only. The rustc build has them inside the program (host/build.rs replaces this
+// module); this one reads them from the folder that holds the repository.
+
+const FOLDERS: [&str; 5] = ["engine/src", "app/src", "docs", "games", "."];
+
+fn fits(folder: &str, name: &str) -> bool {
+    if folder == "." { name == "AGENTS.md" } else { name.ends_with(".rt") || name.ends_with(".md") || name.ends_with(".rw") }
+}
+
+pub fn names() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for folder in FOLDERS {
+        if let Ok(entries) = std::fs::read_dir(folder) {
+            for entry in entries {
+                if let Ok(e) = entry {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if fits(folder, &name) {
+                        out.push(if folder == "." { name } else { format!("{folder}/{name}") });
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn file(name: &str) -> Option<Vec<u8>> {
+    // Only what `names` lists, so that no other file of the computer can be read with it.
+    if !names().contains(&String::from(name)) {
+        return None;
+    }
+    std::fs::read(name).ok()
+}

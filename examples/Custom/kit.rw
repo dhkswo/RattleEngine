@@ -1,0 +1,4 @@
+// Loaded before every game: funcs, sounds and textures of your own.
+func ease(t) { return t * t * (3 - 2 * t); }
+func push(e, x, z, force) { let d = max(sqrt((e.pos.x - x) * (e.pos.x - x) + (e.pos.z - z) * (e.pos.z - z)), 0.1); e.vel.x += (e.pos.x - x) / d * force; e.vel.z += (e.pos.z - z) / d * force; }
+sound pop 0.12 { out = sine(900 - t * 5000) * exp2(-t * 45) * 0.8; }

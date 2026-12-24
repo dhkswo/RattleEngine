@@ -86,6 +86,15 @@ pub struct Key {
     pub until: [i64; 9], // per player, the tick at which it is let go; 0 = never
 }
 
+// A function made in the game's own language.
+#[derive(Clone)]
+pub struct Func {
+    pub name: Vec<u8>,
+    pub params: Vec<Vec<u8>>,
+    pub source: Vec<u8>,
+    pub body: usize, // the token at which its block starts
+}
+
 #[derive(Clone)]
 pub struct World {
     pub tick: i64,
@@ -99,6 +108,7 @@ pub struct World {
     pub globals: Vec<Named>,
     pub meshes: Vec<Mesh>,
     pub assets: Vec<Asset>,
+    pub funcs: Vec<Func>,
     pub prefabs: Vec<Prefab>,
     pub ents: Vec<Entity>,
     pub keys: Vec<Key>,
@@ -136,6 +146,7 @@ impl World {
             globals: Vec::new(),
             meshes: Vec::new(),
             assets: Vec::new(),
+            funcs: Vec::new(),
             prefabs: Vec::new(),
             ents: Vec::new(),
             keys: Vec::new(),
@@ -264,6 +275,17 @@ impl World {
             return None;
         }
         Some(self.assets[i as usize].slot)
+    }
+
+    pub fn find_func(&self, name: &[u8]) -> i64 {
+        let mut i = 0;
+        while i < self.funcs.len() {
+            if eq(&self.funcs[i].name, name) {
+                return i as i64;
+            }
+            i += 1;
+        }
+        -1
     }
 
     // Keys and signals come into being when they are first named.

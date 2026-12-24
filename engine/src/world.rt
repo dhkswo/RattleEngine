@@ -8,6 +8,7 @@ use crate::text::{copy, eq, fail, Fail, Nearest, Out};
 
 pub const MAX_ENTITIES: usize = 4096;
 pub const MAX_TAGS: usize = 62;
+pub const MAX_ASSETS: usize = 4096;
 
 #[derive(Clone)]
 pub struct Entity {
@@ -39,6 +40,15 @@ pub struct Mesh {
     pub name: Vec<u8>,
     pub v: Vec<[i64; 3]>,
     pub f: Vec<[usize; 3]>,
+}
+
+// A made thing. The world keeps its source; the engine's bank keeps the product, so saves stay small.
+#[derive(Clone)]
+pub struct Asset {
+    pub name: Vec<u8>,
+    pub kind: u8, // TEXTURE
+    pub slot: usize, // index in the bank's list for this kind
+    pub source: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -86,6 +96,7 @@ pub struct World {
     pub vars: Vec<Named>,
     pub globals: Vec<Named>,
     pub meshes: Vec<Mesh>,
+    pub assets: Vec<Asset>,
     pub prefabs: Vec<Prefab>,
     pub ents: Vec<Entity>,
     pub keys: Vec<Key>,
@@ -121,6 +132,7 @@ impl World {
             vars: Vec::new(),
             globals: Vec::new(),
             meshes: Vec::new(),
+            assets: Vec::new(),
             prefabs: Vec::new(),
             ents: Vec::new(),
             keys: Vec::new(),
@@ -228,6 +240,26 @@ impl World {
             i += 1;
         }
         -1
+    }
+
+    pub fn find_asset(&self, name: &[u8]) -> i64 {
+        let mut i = 0;
+        while i < self.assets.len() {
+            if eq(&self.assets[i].name, name) {
+                return i as i64;
+            }
+            i += 1;
+        }
+        -1
+    }
+
+    // The bank slot behind a property's value, or None for 0 and for another kind.
+    pub fn slot(&self, value: i64, kind: u8) -> Option<usize> {
+        let i = (value >> 16) - 1;
+        if i < 0 || i >= self.assets.len() as i64 || self.assets[i as usize].kind != kind {
+            return None;
+        }
+        Some(self.assets[i as usize].slot)
     }
 
     // Keys and signals come into being when they are first named.
@@ -432,10 +464,14 @@ pub fn find_named(list: &Vec<Named>, name: &[u8]) -> i64 {
 }
 
 // Checks a value against its row. Whole kinds reject fractions.
-pub fn check_value(row: &Prop, value: i64, meshes: usize) -> Result<(), Fail> {
+pub fn check_value(w: &World, row: &Prop, value: i64) -> Result<(), Fail> {
     let whole = row.kind == NUM || value & (ONE - 1) == 0;
     let above = if eq(row.name, b"mass") { value > 0 } else { value >= row.lo };
-    let known = row.kind != MESH || (value >> 16) < fixed::max(meshes as i64, 1);
+    let known = if row.kind == MESH {
+        (value >> 16) < fixed::max(w.meshes.len() as i64, 1)
+    } else {
+        row.kind < TEXTURE || value == 0 || w.slot(value, row.kind).is_some()
+    };
     if whole && above && value <= row.hi && known {
         return Ok(());
     }
@@ -445,7 +481,8 @@ pub fn check_value(row: &Prop, value: i64, meshes: usize) -> Result<(), Fail> {
     got.num(value);
     let mut hint = Out::new();
     if !known {
-        hint.s(b"define the mesh first");
+        hint.s(b"define it first: ");
+        hint.s(row.doc);
     } else {
         if !whole {
             hint.s(b"whole number ");

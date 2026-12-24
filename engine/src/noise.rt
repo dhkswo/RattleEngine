@@ -1,0 +1,91 @@
+// Fixed random patterns and color mixing. The same arguments always give the same value, whatever the seed.
+
+use crate::fixed::{self, clamp, div, mul, ONE};
+
+// An S curve from 0 at a to 1 at b. b may be below a.
+pub fn smooth(a: i64, b: i64, x: i64) -> i64 {
+    if a == b {
+        return if x < a { 0 } else { ONE };
+    }
+    let t = clamp(div(x - a, b - a), 0, ONE);
+    mul(mul(t, t), 3 * ONE - 2 * t)
+}
+
+fn bits(x: i64, y: i64) -> u64 {
+    let mut z = (x as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (y as u64).wrapping_mul(0xc2b2ae3d27d4eb4f);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+// Whole x and y, as plain integers.
+pub fn hash(x: i64, y: i64) -> i64 {
+    (bits(x, y) >> 48) as i64
+}
+
+fn wrapped(v: i64, wrap: i64) -> i64 {
+    if wrap <= 0 {
+        return v;
+    }
+    let r = v % wrap;
+    if r < 0 { r + wrap } else { r }
+}
+
+pub fn noise(x: i64, y: i64, wrap: i64) -> i64 {
+    let (cx, cy) = (x >> 16, y >> 16);
+    let (x0, x1) = (wrapped(cx, wrap), wrapped(cx + 1, wrap));
+    let (y0, y1) = (wrapped(cy, wrap), wrapped(cy + 1, wrap));
+    let fx = smooth(0, ONE, x & (ONE - 1));
+    let fy = smooth(0, ONE, y & (ONE - 1));
+    let top = mix(hash(x0, y0), hash(x1, y0), fx);
+    let low = mix(hash(x0, y1), hash(x1, y1), fx);
+    mix(top, low, fy)
+}
+
+pub fn mix(a: i64, b: i64, t: i64) -> i64 {
+    a + mul(b - a, t)
+}
+
+pub fn cells(x: i64, y: i64, wrap: i64) -> i64 {
+    let (cx, cy) = (x >> 16, y >> 16);
+    let mut best = ONE;
+    let mut j = -1;
+    while j <= 1 {
+        let mut i = -1;
+        while i <= 1 {
+            let r = bits(wrapped(cx + i, wrap), wrapped(cy + j, wrap));
+            let dx = (cx + i) * ONE + (r & 65535) as i64 - x;
+            let dy = (cy + j) * ONE + ((r >> 16) & 65535) as i64 - y;
+            best = fixed::min(best, fixed::sqrt(mul(dx, dx) + mul(dy, dy)));
+            i += 1;
+        }
+        j += 1;
+    }
+    best
+}
+
+fn byte(v: i64) -> i64 {
+    (clamp(v, 0, ONE) * 255 + ONE / 2) >> 16
+}
+
+pub fn rgb(r: i64, g: i64, b: i64) -> i64 {
+    (byte(r) * 65536 + byte(g) * 256 + byte(b)) * ONE
+}
+
+// Red, green and blue as 0..255.
+pub fn channels(color: i64) -> [i64; 3] {
+    let c = color >> 16;
+    [(c >> 16) & 255, (c >> 8) & 255, c & 255]
+}
+
+pub fn blend(a: i64, b: i64, t: i64) -> i64 {
+    let (p, q) = (channels(a), channels(b));
+    let k = clamp(t, 0, ONE);
+    let mut out = 0;
+    let mut i = 0;
+    while i < 3 {
+        out = out * 256 + ((p[i] * (ONE - k) + q[i] * k + ONE / 2) >> 16);
+        i += 1;
+    }
+    out * ONE
+}

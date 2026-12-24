@@ -14,6 +14,7 @@ pub const SHAPE: u8 = 4; // none box sphere mesh
 pub const COLOR: u8 = 5; // 0xRRGGBB
 pub const REF: u8 = 6; // entity id, 0 = nothing
 pub const MESH: u8 = 7; // mesh name
+pub const TEXTURE: u8 = 8; // texture name; assets are kept as their index + 1, so 0 is none
 
 pub struct Prop {
     pub name: &'static [u8],
@@ -55,12 +56,15 @@ pub const TTL: usize = 24;
 pub const PARENT: usize = 25;
 pub const OFF: usize = 26;
 pub const MESH_P: usize = 29;
-pub const GROUND: usize = 30;
-pub const ID: usize = 31;
-pub const AGE: usize = 32;
-pub const PROPS: usize = 33;
+pub const ROLL: usize = 30;
+pub const TEX: usize = 31;
+pub const TILE: usize = 32;
+pub const GROUND: usize = 33;
+pub const ID: usize = 34;
+pub const AGE: usize = 35;
+pub const PROPS: usize = 36;
 
-pub static PROP: [Prop; 33] = [
+pub static PROP: [Prop; 36] = [
     p(b"pos.x", NUM, 0, -16000, 16000, b"center, world units"),
     p(b"pos.y", NUM, 0, -16000, 16000, b"center, y is up"),
     p(b"pos.z", NUM, 0, -16000, 16000, b"center, +z is toward the default camera"),
@@ -91,6 +95,9 @@ pub static PROP: [Prop; 33] = [
     p(b"off.y", NUM, 0, -16000, 16000, b"offset from parent"),
     p(b"off.z", NUM, 0, -16000, 16000, b"offset from parent"),
     p(b"mesh", MESH, 0, 0, 4095, b"mesh name, drawn if shape=mesh; collides as its box"),
+    p(b"roll", NUM, 0, -36000, 36000, b"degrees about z, applied before pitch; drawn only"),
+    p(b"tex", TEXTURE, 0, 0, 4096, b"texture name or none; color tints it, so give 0xffffff for its own colors"),
+    p(b"tile", NUM, ONE, 0, 4000, b"units that one copy of tex covers; 0 = stretched once over each side"),
     ro(b"ground", REF, b"entity it rests on, or 0"),
     ro(b"id", REF, b"never reused"),
     ro(b"age", INT, b"ticks since spawn"),
@@ -156,27 +163,35 @@ pub const F_SQRT: usize = 7;
 pub const F_SIN: usize = 8;
 pub const F_COS: usize = 9;
 pub const F_ATAN2: usize = 10;
-pub const F_RAND: usize = 11;
-pub const F_DIST: usize = 12;
-pub const F_COUNT: usize = 13;
-pub const F_FIRST: usize = 14;
-pub const F_NEAREST: usize = 15;
-pub const F_HAS: usize = 16;
-pub const F_EXISTS: usize = 17;
-pub const F_KEY: usize = 18;
-pub const F_SEES: usize = 19;
-pub const F_TOUCHING: usize = 20;
-pub const F_SPAWN: usize = 21;
-pub const F_DESTROY: usize = 22;
-pub const F_EMIT: usize = 23;
-pub const F_AFTER: usize = 24;
-pub const F_TAG: usize = 25;
-pub const F_UNTAG: usize = 26;
-pub const F_CHASE: usize = 27;
-pub const F_TICK: usize = 28;
-pub const F_EVERY: usize = 29;
+pub const F_FRACT: usize = 11;
+pub const F_SMOOTH: usize = 12;
+pub const F_EXP2: usize = 13;
+pub const F_NOISE: usize = 14;
+pub const F_HASH: usize = 15;
+pub const F_CELLS: usize = 16;
+pub const F_RGB: usize = 17;
+pub const F_BLEND: usize = 18;
+pub const F_RAND: usize = 19; // up to here: no entity, and all but rand can be used in asset programs
+pub const F_DIST: usize = 20;
+pub const F_COUNT: usize = 21;
+pub const F_FIRST: usize = 22;
+pub const F_NEAREST: usize = 23;
+pub const F_HAS: usize = 24;
+pub const F_EXISTS: usize = 25;
+pub const F_KEY: usize = 26;
+pub const F_SEES: usize = 27;
+pub const F_TOUCHING: usize = 28;
+pub const F_SPAWN: usize = 29;
+pub const F_DESTROY: usize = 30;
+pub const F_EMIT: usize = 31;
+pub const F_AFTER: usize = 32;
+pub const F_TAG: usize = 33;
+pub const F_UNTAG: usize = 34;
+pub const F_CHASE: usize = 35;
+pub const F_TICK: usize = 36;
+pub const F_EVERY: usize = 37;
 
-pub static FUNC: [Row; 30] = [
+pub static FUNC: [Row; 38] = [
     r(b"min", 2, b"nn", b"smaller"),
     r(b"max", 2, b"nn", b"larger"),
     r(b"abs", 1, b"n", b"magnitude"),
@@ -188,6 +203,14 @@ pub static FUNC: [Row; 30] = [
     r(b"sin", 1, b"n", b"of degrees"),
     r(b"cos", 1, b"n", b"of degrees"),
     r(b"atan2", 2, b"nn", b"(y, x) in degrees; yaw that faces (dx, dz) is atan2(dx, dz)"),
+    r(b"fract", 1, b"n", b"n - floor(n)"),
+    r(b"smooth", 3, b"nnn", b"(a, b, x) is 0 up to a, 1 from b, and an S curve between; swap a and b to fall"),
+    r(b"exp2", 1, b"n", b"2 to the power n; exp2(-t * 8) halves 8 times per second"),
+    r(b"noise", 3, b"nnn", b"(x, y, wrap) smooth, 0..1, one bump per unit; repeats every wrap units, 0 = never"),
+    r(b"hash", 2, b"nn", b"(x, y) random but fixed 0..1 for each whole x, y"),
+    r(b"cells", 3, b"nnn", b"(x, y, wrap) distance to the nearest of one random point per unit cell, 0..1"),
+    r(b"rgb", 3, b"nnn", b"(r, g, b) each 0..1, as a color"),
+    r(b"blend", 3, b"nnn", b"(color, color, t) mixes two colors; t is kept in 0..1"),
     r(b"rand", 2, b"nn", b"(lo, hi), hi excluded; from the world's seed"),
     r(b"dist", 2, b"ee", b"between centers"),
     r(b"count", 1, b"#", b"live entities with the tag"),
@@ -238,14 +261,16 @@ pub static EVENT: [Row; 12] = [
     r(b"end", 9, b"", b"end() ran; step refuses until load or `raw over 0`"),
 ];
 
-pub static COMMAND: [Row; 31] = [
-    r(b"help", 0, b"help [commands|props|world|funcs|events|syntax|errors|NAME]", b"these tables"),
+pub static COMMAND: [Row; 33] = [
+    r(b"help", 0, b"help [commands|props|world|funcs|events|syntax|assets|errors|NAME]", b"these tables"),
     r(b"world", 0, b"world SETTING=EXPR...", b"changes settings; with no argument prints them"),
     r(b"seed", 0, b"seed N", b"restarts rand()"),
     r(b"tags", 0, b"tags NAME...", b"declares tags (prefab and spawn also declare)"),
     r(b"var", 0, b"var NAME=DEFAULT...", b"adds a number to every entity, as e.NAME"),
     r(b"global", 0, b"global NAME=VALUE...", b"creates $NAME"),
     r(b"mesh", 0, b"mesh NAME v X Y Z ... f A B C ...", b"triangles, 0-based, counter-clockwise from outside, in -0.5..0.5"),
+    r(b"texture", 0, b"texture NAME SIZE { STATEMENTS }", b"runs once per pixel of a SIZE x SIZE picture; help assets"),
+    r(b"asset", 0, b"asset [NAME [FILE]]", b"lists what is made; checks one in text; writes it as a file"),
     r(b"prefab", 0, b"prefab NAME [from PREFAB] [#tag...] [PROP=EXPR...]", b"template; redefining does not change living entities"),
     r(b"spawn", 0, b"spawn [NAME] [from PREFAB] [#tag...] [PROP=EXPR...]", b"creates an entity"),
     r(b"rule", 0, b"rule NAME on EVENT [when EXPR] { STATEMENTS }", b"adds or replaces; may span lines"),
@@ -276,7 +301,7 @@ pub static SYNTAX: &[&[u8]] = &[
     b"INPUT one command per line; { } may span lines; // comments",
     b"REPLY zero or more data lines, then exactly one line that starts with ok or err",
     b"EXPR + - * / % == != < <= > >= && || ! ( ) numbers 1.5 0xff8800; true=1 false=0",
-    b"NAMES none static dynamic kinematic box sphere mesh, and any mesh name",
+    b"NAMES none static dynamic kinematic box sphere mesh, and the name of any mesh or asset",
     b"ENTITY @name @12 self other or a local; 0 is no entity",
     b"READ @e.prop e.pos.x e.uservar $global world.setting",
     b"VECTOR pos vel size off, and world.gravity cam look sun take 3 values: self.vel = 0, 5, 0",
@@ -287,6 +312,17 @@ pub static SYNTAX: &[&[u8]] = &[
     b"NUMBERS are fixed point with 16 fraction bits. The same input always gives the same hash.",
 ];
 
+// What asset programs read and set.
+pub static ASSETS: &[&[u8]] = &[
+    b"PROGRAM statements as in rules, with let, if, while and the functions min to blend. No entities, $globals, keys or rand.",
+    b"PROGRAM keys(p, a, b, c...) goes through its values in even steps while p goes from 0 to 1",
+    b"TEXTURE reads x y (pixel, from the top left) and u v (0..1). Sets color, light (multiplies color, 1) and a (below 0.5 = hole).",
+    b"TEXTURE tiles without a seam if every pattern repeats in 0..1: noise(u * 8, v * 8, 8), sin(u * 360)",
+    b"TEXTURE texture brick 64 { let row = floor(v * 8); let s = fract(u * 4 + row / 2); color = blend(0x8a3f2c, 0xb0a898, s < 0.05 || fract(v * 8) < 0.1); light = 0.8 + 0.3 * noise(u * 16, v * 16, 16); }",
+    b"USE spawn wall size=8,3,1 tex=brick tile=2 color=0xffffff",
+    b"CHECK asset NAME, then asset NAME FILE.png and look at it",
+];
+
 pub static ERRORS: &[&[u8]] = &[
     b"bad_command unknown first word",
     b"bad_syntax the parser wanted what hint says",
@@ -295,9 +331,9 @@ pub static ERRORS: &[&[u8]] = &[
     b"bad_value out of range or of the wrong kind",
     b"read_only ground, id and age cannot be set",
     b"no_entity the reference is 0 or dead",
-    b"name_taken a live entity has the name, or a var hides a property",
+    b"name_taken a live entity has the name, a var hides a property, or a mesh or asset of another kind has it",
     b"div_zero division or remainder by 0",
-    b"budget more than 200000 operations in one rule run, or 4096 entities, or 10000 events in one tick",
+    b"budget more than 200000 operations in one rule run or 100 million in one asset, or 4096 entities, or 10000 events in one tick",
     b"expect_failed the expression was 0",
     b"ended end() ran; load a save, reset or raw over 0",
 ];

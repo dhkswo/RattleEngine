@@ -6,6 +6,7 @@ use crate::compile::{self, Code, Op, Parser, Rule};
 use crate::dump;
 use crate::fixed::{self, ONE};
 use crate::lexer::*;
+use crate::make::{self, Bank};
 use crate::physics;
 use crate::png;
 use crate::render;
@@ -26,6 +27,7 @@ pub struct Engine {
     pub world: World,
     pub rules: Vec<Rule>,
     saves: Vec<Save>,
+    pub bank: Bank,
     seen: Vec<Entity>, // what the last `diff` saw
 }
 
@@ -49,7 +51,7 @@ const MOST_LINES: i64 = 40;
 
 impl Engine {
     pub fn new() -> Engine {
-        Engine { world: World::new(), rules: Vec::new(), saves: Vec::new(), seen: Vec::new() }
+        Engine { world: World::new(), rules: Vec::new(), saves: Vec::new(), bank: Bank::new(), seen: Vec::new() }
     }
 
     pub fn run(&mut self, text: &[u8]) -> Reply {
@@ -84,7 +86,7 @@ impl Engine {
     }
 
     fn command(&mut self, text: &[u8], d: &mut Done) -> Result<(), Fail> {
-        // File names are not tokens, so these two split by hand.
+        // File names are not tokens, so these split by hand.
         let (word, rest) = first_word(text, 0);
         if eq(&word, b"shot") || eq(&word, b"dump") {
             let (path, after) = first_word(text, rest);
@@ -93,6 +95,9 @@ impl Engine {
                 return self.dump(d);
             }
             return self.shot(text, after, d);
+        }
+        if eq(&word, b"asset") {
+            return self.asset(text, rest, d);
         }
         let mut p = Parser::new(text)?;
         if p.at_end() {
@@ -136,6 +141,8 @@ impl Engine {
             self.globals(p)?;
         } else if eq(name, b"mesh") {
             self.mesh(p)?;
+        } else if eq(name, b"texture") {
+            self.make(p, TEXTURE, d)?;
         } else if eq(name, b"prefab") {
             self.prefab(p)?;
         } else if eq(name, b"spawn") {
@@ -181,7 +188,7 @@ impl Engine {
             let values = assigned(&mut self.world, p, vector)?;
             let mut k = 0;
             while k < values.len() {
-                located(check_value(&SETTING[i + k], values[k], 0), t)?;
+                located(check_value(&self.world, &SETTING[i + k], values[k]), t)?;
                 new[i + k] = values[k];
                 k += 1;
             }
@@ -234,6 +241,9 @@ impl Engine {
 
     fn mesh(&mut self, p: &mut Parser) -> Result<(), Fail> {
         let name = p.name(b"the mesh's name")?;
+        if self.world.find_asset(&name) >= 0 {
+            return Err(fail(b"name_taken", 0, &name, b"an asset has it"));
+        }
         let mut m = Mesh { name, v: Vec::new(), f: Vec::new() };
         if !p.take_word(b"v") {
             return Err(p.error(b"bad_syntax", b"v X Y Z ..."));
@@ -269,6 +279,79 @@ impl Engine {
         } else {
             self.world.meshes.push(m);
         }
+        Ok(())
+    }
+
+    // `NAME ... { program }`, after the word for the kind.
+    fn make(&mut self, p: &mut Parser, kind: u8, d: &mut Done) -> Result<(), Fail> {
+        let t = p.now();
+        let name = p.name(b"the asset's name")?;
+        let at = self.world.find_asset(&name);
+        let other = at >= 0 && self.world.assets[at as usize].kind != kind;
+        if other || self.world.find_mesh(&name) >= 0 || eq(&name, b"none") {
+            return Err(p.error_at(b"name_taken", t, b"another kind of asset, a mesh or a constant has it"));
+        }
+        if at < 0 && self.world.assets.len() >= MAX_ASSETS {
+            return Err(fail(b"budget", 0, &name, b"at most 4096 assets"));
+        }
+        let s = p.now();
+        let size = literal(p)? >> 16;
+        if size < 8 || size > 512 {
+            return Err(p.error_at(b"bad_value", s, b"a size of 8 to 512 pixels"));
+        }
+        let code = p.program(&mut self.world, &make::TEXTURE_NAMES)?;
+        let made = make::texture(&mut self.world, &code, size as usize)?;
+        let warnings = make::describe(&made, false, &mut d.out);
+        self.bank.textures.push(made);
+        let slot = self.bank.textures.len() - 1;
+        d.tail.key(b"warnings");
+        d.tail.int(warnings);
+        let new = Asset { name, kind, slot, source: copy(p.text) };
+        if at >= 0 {
+            self.world.assets[at as usize] = new;
+        } else {
+            self.world.assets.push(new);
+        }
+        Ok(())
+    }
+
+    // `asset [NAME [FILE]]`
+    fn asset(&mut self, text: &[u8], from: usize, d: &mut Done) -> Result<(), Fail> {
+        let (name, after) = first_word(text, from);
+        let (path, _) = first_word(text, after);
+        if name.len() == 0 {
+            let mut i = 0;
+            while i < self.world.assets.len() {
+                d.out.s(&self.world.assets[i].source);
+                d.out.nl();
+                i += 1;
+            }
+            d.tail.key(b"assets");
+            d.tail.int(self.world.assets.len() as i64);
+            return Ok(());
+        }
+        let at = self.world.find_asset(&name);
+        if at < 0 {
+            let mut near = Nearest::new();
+            let mut i = 0;
+            while i < self.world.assets.len() {
+                near.offer(&name, &self.world.assets[i].name);
+                i += 1;
+            }
+            return Err(fail(b"bad_name", from + 1, &name, &near.best));
+        }
+        let t = &self.bank.textures[self.world.assets[at as usize].slot];
+        if path.len() > 0 {
+            let n = t.levels[0].size;
+            d.file = png::encode(&t.rgb(), n, n);
+            d.tail.key(b"file");
+            d.tail.s(&path);
+            d.path = path;
+            return Ok(());
+        }
+        let n = make::describe(t, true, &mut d.out);
+        d.tail.key(b"warnings");
+        d.tail.int(n);
         Ok(())
     }
 
@@ -354,7 +437,7 @@ impl Engine {
                     f.v[i] = values[k];
                 } else {
                     if !PROP[i + k].fixed {
-                        located(check_value(&PROP[i + k], values[k], self.world.meshes.len()), t)?;
+                        located(check_value(&self.world, &PROP[i + k], values[k]), t)?;
                     }
                     let gone = values[k] != 0 && !self.world.is_live(values[k] >> 16);
                     if !raw && PROP[i].kind == REF && (gone || (values[k] == 0 && first.kind == T_AT)) {
@@ -553,7 +636,7 @@ impl Engine {
             self.print_rules(p, d)?;
         } else if eq(name, b"look") {
             let (width, height) = size(p, 80, 24)?;
-            let n = report::look(w, &mut d.out, width, height);
+            let n = report::look(w, &self.bank, &mut d.out, width, height);
             d.tail.key(b"seen");
             d.tail.int(n);
         } else if eq(name, b"map") {
@@ -660,7 +743,7 @@ impl Engine {
         let sizes = part(text, from, text.len());
         let mut p = Parser::new(&sizes)?;
         let (width, height) = size(&mut p, 320, 180)?;
-        let rgb = render::picture(&self.world, width, height);
+        let rgb = render::picture(&self.world, &self.bank, width, height);
         d.file = png::encode(&rgb, width as usize, height as usize);
         d.tail.key(b"file");
         d.tail.s(&d.path);
@@ -972,7 +1055,7 @@ fn target(w: &mut World, p: &mut Parser) -> Result<usize, Fail> {
 fn help(p: &mut Parser, out: &mut Out) -> Result<(), Fail> {
     if p.at_end() {
         rows(&COMMAND, out, false);
-        out.s(b"help props|world|funcs|events|syntax|errors for the other tables, or a NAME\n");
+        out.s(b"help props|world|funcs|events|syntax|assets|errors for the other tables, or a NAME\n");
         return Ok(());
     }
     let t = p.now();
@@ -989,6 +1072,8 @@ fn help(p: &mut Parser, out: &mut Out) -> Result<(), Fail> {
         rows(&EVENT, out, false);
     } else if eq(&what, b"syntax") {
         lines(SYNTAX, out);
+    } else if eq(&what, b"assets") {
+        lines(ASSETS, out);
     } else if eq(&what, b"errors") {
         lines(ERRORS, out);
     } else {
@@ -999,7 +1084,7 @@ fn help(p: &mut Parser, out: &mut Out) -> Result<(), Fail> {
         one_prop(&PROP, &what, out);
         one_prop(&SETTING, &what, out);
         if out.b.len() == before {
-            return Err(p.error(b"bad_name", b"commands, props, world, funcs, events, syntax or errors"));
+            return Err(p.error(b"bad_name", b"commands, props, world, funcs, events, syntax, assets or errors"));
         }
     }
     Ok(())
@@ -1061,7 +1146,7 @@ fn rows(table: &[Row], out: &mut Out, letters: bool) {
 }
 
 fn prop(r: &Prop, out: &mut Out) {
-    let kinds: [&[u8]; 8] = [b"num", b"int", b"bool", b"body", b"shape", b"color", b"entity", b"mesh"];
+    let kinds: [&[u8]; 9] = [b"num", b"int", b"bool", b"body", b"shape", b"color", b"entity", b"mesh", b"texture"];
     out.s(r.name);
     out.key(b"kind");
     out.s(kinds[r.kind as usize]);

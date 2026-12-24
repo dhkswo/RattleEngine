@@ -68,6 +68,25 @@ pub fn sqrt(v: i64) -> i64 {
     if v >= LIMIT { isqrt(v) << 8 } else { isqrt(v << 16) }
 }
 
+// 2^x. Horner's rule in Q30 for the fraction, error < 2^-16 of the value.
+pub fn exp2(x: i64) -> i64 {
+    let whole = x >> 16;
+    if whole >= 30 {
+        return LIMIT;
+    }
+    if whole < -17 {
+        return 0;
+    }
+    let f = (x & (ONE - 1)) << 14;
+    let mut s = 1431680i64;
+    s = 10327387 + ((s * f) >> 30);
+    s = 59597073 + ((s * f) >> 30);
+    s = 257941248 + ((s * f) >> 30);
+    s = 744261118 + ((s * f) >> 30);
+    s = (1i64 << 30) + ((s * f) >> 30);
+    if whole >= 14 { s << (whole - 14) } else { s >> (14 - whole) }
+}
+
 // Degrees in, value out. Taylor series in Q30, error < 2^-16.
 pub fn sin(degrees: i64) -> i64 {
     let turn = 360 * ONE;

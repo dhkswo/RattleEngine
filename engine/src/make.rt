@@ -1,0 +1,224 @@
+// The asset workshop. An asset is a small program in the rule language; its product is computed once and kept here.
+// Products are only ever added, so a world that is put back still finds what it names.
+
+use alloc::vec::Vec;
+
+use crate::compile::Code;
+use crate::fixed::{abs, clamp, max, min, mul, ONE};
+use crate::noise::channels;
+use crate::text::{fail, Fail, Out};
+use crate::vm::{resume, Ctx, Machine};
+use crate::world::World;
+
+const MOST_WORK: i64 = 100000000;
+
+pub struct Bank {
+    pub textures: Vec<Texture>,
+}
+
+// Square pictures from full size down to one pixel or the last even size. Each pixel is r, g, b and a.
+pub struct Texture {
+    pub levels: Vec<Level>,
+    pub holes: bool,
+}
+
+pub struct Level {
+    pub size: usize,
+    pub px: Vec<[u8; 4]>,
+}
+
+impl Bank {
+    pub fn new() -> Bank {
+        Bank { textures: Vec::new() }
+    }
+}
+
+const NOBODY: Ctx = Ctx { own: 0, other: 0 };
+
+// Asset programs never touch the world, so any world will do.
+pub fn work(w: &mut World, m: &mut Machine, code: &Code) -> Result<(), Fail> {
+    if m.spent > MOST_WORK {
+        return Err(fail(b"budget", 0, b"asset", b"100 million operations; make it smaller or simpler"));
+    }
+    resume(w, m, code, NOBODY)
+}
+
+pub const TEXTURE_NAMES: [&[u8]; 7] = [b"x", b"y", b"u", b"v", b"color", b"light", b"a"];
+
+pub fn texture(w: &mut World, code: &Code, size: usize) -> Result<Texture, Fail> {
+    let mut px = Vec::with_capacity(size * size);
+    let mut holes = false;
+    let mut m = Machine::new();
+    let n = size as i64;
+    let mut i = 0;
+    while i < n * n {
+        let (x, y) = (i % n, i / n);
+        m.locals = [0; 32];
+        m.locals[0] = x * ONE;
+        m.locals[1] = y * ONE;
+        m.locals[2] = (2 * x + 1) * ONE / (2 * n);
+        m.locals[3] = (2 * y + 1) * ONE / (2 * n);
+        m.locals[4] = 16777215 * ONE;
+        m.locals[5] = ONE;
+        m.locals[6] = ONE;
+        work(w, &mut m, code)?;
+        let c = channels(m.locals[4]);
+        let light = clamp(m.locals[5], 0, 256 * ONE);
+        let solid = m.locals[6] >= ONE / 2;
+        holes = holes || !solid;
+        px.push([lit(c[0], light), lit(c[1], light), lit(c[2], light), if solid { 255 } else { 0 }]);
+        i += 1;
+    }
+    let mut levels = Vec::new();
+    levels.push(Level { size, px });
+    while levels[levels.len() - 1].size % 2 == 0 {
+        let half = halved(&levels[levels.len() - 1]);
+        levels.push(half);
+    }
+    Ok(Texture { levels, holes })
+}
+
+fn lit(c: i64, light: i64) -> u8 {
+    clamp((c * light + ONE / 2) >> 16, 0, 255) as u8
+}
+
+fn halved(from: &Level) -> Level {
+    let size = from.size / 2;
+    let mut px = Vec::with_capacity(size * size);
+    let mut i = 0;
+    while i < size * size {
+        let at = (i / size) * 2 * from.size + (i % size) * 2;
+        let four = [from.px[at], from.px[at + 1], from.px[at + from.size], from.px[at + from.size + 1]];
+        let mut p = [0u8; 4];
+        let mut k = 0;
+        while k < 4 {
+            p[k] = ((four[0][k] as u32 + four[1][k] as u32 + four[2][k] as u32 + four[3][k] as u32 + 2) / 4) as u8;
+            k += 1;
+        }
+        px.push(p);
+        i += 1;
+    }
+    Level { size, px }
+}
+
+impl Texture {
+    // `u` and `v` count copies. `width` is how much of a copy one pixel of the view covers.
+    pub fn at(&self, u: i64, v: i64, width: i64) -> [u8; 4] {
+        let mut k = 0;
+        while k + 1 < self.levels.len() && mul(width, self.levels[k].size as i64 * ONE) > ONE + ONE / 2 {
+            k += 1;
+        }
+        let l = &self.levels[k];
+        let x = (((u & (ONE - 1)) * l.size as i64) >> 16) as usize;
+        let y = (((v & (ONE - 1)) * l.size as i64) >> 16) as usize;
+        l.px[y * l.size + x]
+    }
+
+    pub fn rgb(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let l = &self.levels[0];
+        let mut i = 0;
+        while i < l.px.len() {
+            // Holes show as magenta.
+            let p = if l.px[i][3] == 0 { [255, 0, 255, 0] } else { l.px[i] };
+            out.push(p[0]);
+            out.push(p[1]);
+            out.push(p[2]);
+            i += 1;
+        }
+        out
+    }
+}
+
+fn gap(a: [u8; 4], b: [u8; 4]) -> i64 {
+    abs(a[0] as i64 - b[0] as i64) + abs(a[1] as i64 - b[1] as i64) + abs(a[2] as i64 - b[2] as i64)
+}
+
+const RAMP: &[u8] = b" .:-=+*#%@";
+
+// What one can tell about a texture without seeing it, or only what is wrong. Returns the number of warnings.
+pub fn describe(t: &Texture, all_lines: bool, out: &mut Out) -> i64 {
+    let l = &t.levels[0];
+    let n = l.size;
+    let mut sum = [0i64; 3];
+    let (mut lo, mut hi) = (255i64, 0i64);
+    let mut holes = 0;
+    let mut i = 0;
+    while i < n * n {
+        let p = l.px[i];
+        let mut k = 0;
+        while k < 3 {
+            sum[k] += p[k] as i64;
+            k += 1;
+        }
+        let bright = (p[0] as i64 * 3 + p[1] as i64 * 6 + p[2] as i64) / 10;
+        lo = min(lo, bright);
+        hi = max(hi, bright);
+        holes += (p[3] == 0) as i64;
+        i += 1;
+    }
+    // How much neighbors differ along each line between columns and between rows. The last line is where copies meet.
+    let (mut inner, mut seam) = (0i64, 0i64);
+    let mut j = 0;
+    while j < 2 * n {
+        let c = j / 2;
+        let mut line = 0;
+        i = 0;
+        while i < n {
+            let (a, b) = if j % 2 == 0 { (i * n + c, i * n + (c + 1) % n) } else { (c * n + i, (c + 1) % n * n + i) };
+            line += gap(l.px[a], l.px[b]);
+            i += 1;
+        }
+        if c + 1 < n {
+            inner = max(inner, line);
+        } else {
+            seam = max(seam, line);
+        }
+        j += 1;
+    }
+    let all = (n * n) as i64;
+    let mut line = Out::new();
+    line.s(b"mean=0x");
+    line.hex(((sum[0] / all) * 65536 + (sum[1] / all) * 256 + sum[2] / all) as u64, 6);
+    line.key(b"dark");
+    line.int(lo);
+    line.key(b"bright");
+    line.int(hi);
+    line.key(b"holes");
+    line.num(holes * ONE / all);
+    line.key(b"step");
+    line.int(inner / n as i64);
+    line.key(b"seam");
+    line.int(seam / n as i64);
+    line.nl();
+    if all_lines {
+        out.s(&line.b);
+    }
+    let mut warnings = 0;
+    if seam > inner * 5 / 4 + 6 * n as i64 {
+        out.s(b"warn copies meet at a visible seam: let every pattern repeat in 0..1\n");
+        warnings += 1;
+    }
+    if lo == hi {
+        out.s(b"warn one flat brightness: a plain color needs no texture\n");
+        warnings += 1;
+    }
+    if !all_lines {
+        return warnings;
+    }
+    // 32 x 16, bright = dense.
+    let mut y = 0;
+    while y < 16 {
+        let mut x = 0;
+        while x < 32 {
+            let p = l.px[(y * n / 16) * n + x * n / 32];
+            let bright = (p[0] as i64 * 3 + p[1] as i64 * 6 + p[2] as i64) / 10;
+            let k = if hi > lo { (bright - lo) * 9 / (hi - lo) } else { 5 };
+            out.c(if p[3] == 0 { 79 } else { RAMP[k as usize] });
+            x += 1;
+        }
+        out.nl();
+        y += 1;
+    }
+    warnings
+}

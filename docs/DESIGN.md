@@ -11,6 +11,7 @@
 | `vm.rt` | Runs bytecode; every function's body | Implement a function |
 | `physics.rt` | Bodies, contacts, ray casts | |
 | `nav.rt` | `sees` and `chase` | |
+| `make.rt`, `noise.rt` | Asset programs, their products (`Bank`), what `asset` says of them | Add a kind of asset |
 | `render.rt`, `png.rt` | Ray caster, picture file | |
 | `report.rt` | `state`, `diff`, `look`, `map`, event lines | |
 | `dump.rt` | State as commands | |
@@ -35,6 +36,8 @@
 | Entities are owned by one `Vec` and refer to each other by id | No shared mutable objects. A dead id is detected, never dangling |
 | Rules return triggers through a queue, not callbacks | Observers without references between objects |
 | `World: Clone` is the save system | Trying a future and going back is one command |
+| Assets are programs in the rule language | One syntax to know, a few lines instead of a file, and they diff, dump and replay as text |
+| The world keeps an asset's source, the bank its product | Saves and backups stay small. The bank only grows, so an old save still finds its products |
 | Errors are values with a position and a hint | The reader repairs its command in one turn |
 | A failed command changes nothing | No partial state to reason about |
 | Tables drive the parser and the help | The documentation can't fall behind |

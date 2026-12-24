@@ -1,4 +1,4 @@
-// PNG with stored (uncompressed) blocks.
+// PNG, deflated with the fixed code and one candidate match per position: small enough to send to a model, and short.
 
 use alloc::vec::Vec;
 
@@ -43,37 +43,133 @@ fn chunk(out: &mut Vec<u8>, table: &Vec<u32>, kind: &[u8], body: &Vec<u8>) {
     word(out, c ^ 0xffffffff);
 }
 
+struct Bits {
+    out: Vec<u8>,
+    hold: u32,
+    count: u32,
+}
+
+impl Bits {
+    // Lowest bit first. At most 16 bits.
+    fn put(&mut self, v: u32, n: u32) {
+        self.hold = self.hold | (v << self.count);
+        self.count += n;
+        while self.count >= 8 {
+            self.out.push((self.hold & 255) as u8);
+            self.hold = self.hold >> 8;
+            self.count -= 8;
+        }
+    }
+
+    // Codes go highest bit first.
+    fn code(&mut self, v: u32, n: u32) {
+        let mut turned = 0;
+        let mut i = 0;
+        while i < n {
+            turned = (turned << 1) | ((v >> i) & 1);
+            i += 1;
+        }
+        self.put(turned, n);
+    }
+
+    fn symbol(&mut self, s: u32) {
+        if s < 144 {
+            self.code(48 + s, 8);
+        } else if s < 256 {
+            self.code(400 + s - 144, 9);
+        } else if s < 280 {
+            self.code(s - 256, 7);
+        } else {
+            self.code(192 + s - 280, 8);
+        }
+    }
+
+    // `len` is 3 to 258, `back` 1 to 32768.
+    fn copy(&mut self, len: u32, back: u32) {
+        if len == 258 {
+            self.symbol(285);
+        } else {
+            let (k, extra, rest) = bucket(len - 3, 4);
+            self.symbol(257 + k);
+            self.put(rest, extra);
+        }
+        let (k, extra, rest) = bucket(back - 1, 2);
+        self.code(k, 5);
+        self.put(rest, extra);
+    }
+}
+
+// Deflate's length and distance classes: `per` classes for each number of extra bits. Returns class, extra bits, rest.
+fn bucket(v: u32, per: u32) -> (u32, u32, u32) {
+    if v < per * 2 {
+        return (v, 0, 0);
+    }
+    let mut extra = 0;
+    while (v >> extra) >= per * 2 {
+        extra += 1;
+    }
+    (extra * per + (v >> extra), extra, v & ((1 << extra) - 1))
+}
+
+fn deflate(raw: &Vec<u8>) -> Vec<u8> {
+    let mut bits = Bits { out: Vec::new(), hold: 0, count: 0 };
+    bits.put(1, 1);
+    bits.put(1, 2);
+    let mut last = Vec::with_capacity(32768); // position + 1 of the latest three bytes with this hash
+    while last.len() < 32768 {
+        last.push(0usize);
+    }
+    let mut i = 0;
+    while i < raw.len() {
+        let mut len = 0;
+        let mut back = 0;
+        if i + 3 <= raw.len() {
+            let three = raw[i] as u32 | ((raw[i + 1] as u32) << 8) | ((raw[i + 2] as u32) << 16);
+            let h = (three.wrapping_mul(0x9e3779b1) >> 17) as usize;
+            let from = last[h];
+            last[h] = i + 1;
+            if from > 0 && i + 1 - from <= 32768 {
+                back = i + 1 - from;
+                while len < 258 && i + len < raw.len() && raw[i + len] == raw[i + len - back] {
+                    len += 1;
+                }
+            }
+        }
+        if len >= 4 {
+            bits.copy(len as u32, back as u32);
+            i += len;
+        } else {
+            bits.symbol(raw[i] as u32);
+            i += 1;
+        }
+    }
+    bits.symbol(256);
+    bits.put(0, 7);
+    bits.out
+}
+
 // A zlib stream of the rows, each with a filter byte of 0.
 fn stream(rgb: &Vec<u8>, width: usize, height: usize) -> Vec<u8> {
-    let row = width * 3 + 1;
-    let total = row * height;
-    let mut out = Vec::with_capacity(total + total / 60000 * 5 + 20);
-    out.push(0x78);
-    out.push(0x01);
-    let (mut a, mut b) = (1u32, 0u32);
+    let mut raw = Vec::with_capacity((width * 3 + 1) * height);
     let mut i = 0;
-    let mut from = 0;
-    while i < total {
-        if i % 60000 == 0 {
-            let left = total - i;
-            let n = if left > 60000 { 60000 } else { left };
-            out.push(if n == left { 1 } else { 0 });
-            out.push((n & 255) as u8);
-            out.push((n >> 8) as u8);
-            out.push(((n ^ 65535) & 255) as u8);
-            out.push(((n ^ 65535) >> 8) as u8);
+    while i < width * 3 * height {
+        if i % (width * 3) == 0 {
+            raw.push(0);
         }
-        let v = if i % row == 0 {
-            0
-        } else {
-            from += 1;
-            rgb[from - 1]
-        };
-        out.push(v);
-        a = (a + v as u32) % 65521;
+        raw.push(rgb[i]);
+        i += 1;
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    i = 0;
+    while i < raw.len() {
+        a = (a + raw[i] as u32) % 65521;
         b = (b + a) % 65521;
         i += 1;
     }
+    let mut out = Vec::new();
+    out.push(0x78);
+    out.push(0x01);
+    out.append(&mut deflate(&raw));
     word(&mut out, (b << 16) | a);
     out
 }

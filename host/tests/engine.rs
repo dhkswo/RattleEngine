@@ -208,11 +208,47 @@ impl Dice {
     }
 }
 
+#[test]
+fn textures() {
+    let mut e = Engine::new();
+    assert_eq!(good(&mut e, "texture t 16 { color = rgb(u, v, 0); }"), "warn copies meet at a visible seam: let every pattern repeat in 0..1\nok warnings=1\n");
+    assert_eq!(good(&mut e, "texture t 16 { light = 0.5 + 0.5 * noise(u * 4, v * 4, 4); a = x != 3; }"), "ok warnings=0\n");
+    good(&mut e, "spawn wall pos=0,0,0 size=4,4,1 tex=t color=0xffffff\nspawn back pos=0,0,-3 size=9,9,1 glow=1\nworld cam=0,0,10 look=0,0,0 ortho=4");
+    assert!(good(&mut e, "look 64 32").contains("B @back"), "rays pass through holes");
+    good(&mut e, "do @wall.tex = none;");
+    assert!(!good(&mut e, "look 64 32").contains("@back"));
+    good(&mut e, "do @wall.tex = t;");
+    // The product follows its name, and a failed change keeps the old one.
+    let before = e.run(b"shot a.png 40 40").file;
+    err(&mut e, "texture t 16 { while true { } }", "budget");
+    err(&mut e, "texture t 1000 { }", "bad_value");
+    err(&mut e, "texture t 16 { light = rand(0, 1); }", "bad_value");
+    err(&mut e, "texture t 16 { light = $nope; }", "bad_name");
+    err(&mut e, "texture none 16 { }", "name_taken");
+    err(&mut e, "mesh t v 0 0 0 f 0 0 0", "name_taken");
+    err(&mut e, "spawn tex=5", "bad_value");
+    err(&mut e, "asset tt", "bad_name");
+    assert!(before == e.run(b"shot a.png 40 40").file);
+    good(&mut e, "save s\ntexture t 16 { color = 0xff0000; }");
+    assert!(before != e.run(b"shot a.png 40 40").file);
+    good(&mut e, "load s");
+    assert!(before == e.run(b"shot a.png 40 40").file);
+    let dump = good(&mut e, "dump");
+    let mut f = Engine::new();
+    feed(&mut f, &dump);
+    assert!(before == f.run(b"shot a.png 40 40").file);
+    assert!(e.run(b"asset t t.png").file.starts_with(b"\x89PNG"));
+    // The example that `help assets` gives has to work.
+    let help = good(&mut e, "help assets");
+    let example = help.lines().find_map(|l| l.find("texture brick").map(|i| &l[i..])).unwrap();
+    assert_eq!(good(&mut Engine::new(), example), "ok warnings=0\n");
+}
+
 // Random edits of real commands. Nothing may panic, and errors may not change state.
 #[test]
 fn fuzz() {
     let mut lines: Vec<String> = Vec::new();
-    for g in ["courtyard", "platformer"] {
+    for g in ["courtyard", "platformer", "workshop"] {
         let text = std::fs::read_to_string(format!("../games/{g}.rw")).unwrap();
         let mut held = String::new();
         for l in text.lines() {
@@ -233,7 +269,7 @@ fn fuzz() {
     let mut failed = 0;
     for round in 0..60000 {
         if round % 400 == 0 {
-            e = game(if round % 800 == 0 { "courtyard" } else { "platformer" });
+            e = game(["courtyard", "platformer", "workshop"][round / 400 % 3]);
         }
         let mut line = lines[dice.next(lines.len())].clone().into_bytes();
         for _ in 0..dice.next(4) {

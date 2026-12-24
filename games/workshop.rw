@@ -1,0 +1,15 @@
+// Every kind of asset, made from text. Look: shot a.png 640 360
+texture brick 64 { let row = floor(v * 8); let s = fract(u * 4 + row / 2); let gap = s < 0.05 || fract(v * 8) < 0.1; color = blend(blend(0x8a3f2c, 0xa85a3c, hash(floor(u * 4 + row / 2) % 4, row)), 0xb0a898, gap); light = 0.8 + 0.3 * noise(u * 16, v * 16, 16); }
+texture grass 64 { let n = noise(u*8,v*8,8)*0.6 + noise(u*32,v*32,32)*0.4; color = blend(0x2f5a22, 0x7fa845, n); }
+texture stone 64 { let c = cells(u*6, v*6, 6); color = blend(0x55585e, 0xa9a59a, smooth(0.05,0.5,c)); light = 0.85+0.3*noise(u*32,v*32,32); }
+texture leaf 32 { color = blend(0x1f5d1a, 0x69b03c, noise(u*8,v*8,8)); a = cells(u*6,v*6,6) < 0.45; }
+texture wood 64 { let r = noise(u*2, v*16, 2)*3 + v*8; color = blend(0x5c3a1e, 0xa9743f, abs(sin(r*180))); }
+texture beach 64 { color = keys(v, 0, 1); let seg = floor(u*6); color = blend(0xffffff, 0xe2402f, seg % 2); }
+spawn floor body=static pos=0,-0.5,0 size=30,1,30 tex=grass tile=3 color=0xffffff
+spawn wall body=static pos=0,1.5,-4 size=10,3,1 tex=brick tile=2 color=0xffffff
+spawn pillar pos=-4,1,0 size=1,2,1 yaw=30 tex=stone tile=1 color=0xffffff
+spawn tree pos=4,2.5,0 size=2.5,2.5,2.5 tex=leaf tile=1 color=0xffffff
+spawn trunk pos=4,0.7,0 size=0.4,1.4,0.4 tex=wood tile=1 color=0xffffff
+spawn ball pos=0,0.8,1 shape=sphere size=1.6,1.6,1.6 tex=beach tile=0 color=0xffffff
+spawn crate pos=-1.8,0.5,2 yaw=20 roll=0 tex=wood tile=0 color=0xffffff
+world cam=0,4,10 look=0,1,0

@@ -12,6 +12,12 @@ use alloc::vec::Vec;
 pub fn dump(w: &World, rules: &Vec<Rule>, out: &mut Out) {
     declare(w, out);
     meshes(w, out);
+    let mut a = 0;
+    while a < w.assets.len() {
+        out.s(&w.assets[a].source);
+        out.nl();
+        a += 1;
+    }
     let blank = w.blank();
     let mut i = 0;
     while i < w.prefabs.len() {

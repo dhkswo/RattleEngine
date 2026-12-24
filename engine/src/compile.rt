@@ -48,6 +48,7 @@ pub enum Op {
     KeepOne(usize),      // jumps with 1 left, else pops: ||
     NextTagged(usize),   // pops the last entity, pushes the next or 0
     Call(usize),         // schema::FUNC index
+    Keys(usize),         // pops that many values, then p
     LogText(usize),
     LogValue, // pops
     LogEnd,
@@ -543,6 +544,9 @@ impl<'a> Parser<'a> {
     // Arguments follow the letters of the function's form. Letters that aren't expressions become numbers.
     fn call(&mut self, w: &mut World, t: Token, deep: usize) -> Result<(), Fail> {
         let name = self.word(t);
+        if eq(&name, b"keys") {
+            return self.keys(w, deep);
+        }
         let f = find_row(&FUNC, &name);
         if f < 0 {
             return Err(self.error_at(b"bad_name", t, &near_row(&FUNC, &name)));
@@ -598,6 +602,44 @@ impl<'a> Parser<'a> {
             return Err(self.error_at(b"bad_name", t, &near.best));
         }
         Ok(at as usize)
+    }
+
+    // `keys(p, a, b, ...)`, after the name.
+    fn keys(&mut self, w: &mut World, deep: usize) -> Result<(), Fail> {
+        self.want(40)?;
+        self.expr(w, deep + 1)?;
+        let mut n = 0;
+        while self.take(sign(44)) {
+            self.expr(w, deep + 1)?;
+            n += 1;
+        }
+        if n < 2 || n > 64 || !self.take(sign(41)) {
+            return Err(self.error(b"bad_syntax", b"keys(p, a, b, ...) with 2 to 64 values"));
+        }
+        self.op(Op::Keys(n));
+        Ok(())
+    }
+
+    // Compiles `{ ... }` for an asset. `names` are its inputs and outputs, as locals 0, 1, 2 and so on.
+    pub fn program(&mut self, w: &mut World, names: &[&[u8]]) -> Result<Code, Fail> {
+        self.locals.clear();
+        let mut i = 0;
+        while i < names.len() {
+            self.locals.push(copy(names[i]));
+            i += 1;
+        }
+        self.code = Code { ops: Vec::new(), texts: Vec::new() };
+        let t = self.now();
+        self.block(w, 0)?;
+        self.finish()?;
+        i = 0;
+        while i < self.code.ops.len() {
+            if !pure(self.code.ops[i]) {
+                return Err(self.error_at(b"bad_value", t, b"only this asset's own names, let, and the functions min to blend; help assets"));
+            }
+            i += 1;
+        }
+        Ok(core::mem::replace(&mut self.code, Code { ops: Vec::new(), texts: Vec::new() }))
     }
 
     // ---- statements ----
@@ -900,6 +942,18 @@ impl<'a> Parser<'a> {
     }
 }
 
+// Whether an asset's program may use it: nothing that reads or writes the world.
+fn pure(op: Op) -> bool {
+    match op {
+        Op::Global(_) | Op::SetGlobal(_) | Op::Setting(_) | Op::SetSetting(_) => false,
+        Op::Prop(_) | Op::SetProp(_) | Op::Var(_) | Op::SetVar(_) | Op::Name(_) => false,
+        Op::Own | Op::Other | Op::NextTagged(_) => false,
+        Op::LogText(_) | Op::LogValue | Op::LogEnd | Op::End(_) => false,
+        Op::Call(f) => f < F_RAND,
+        _ => true,
+    }
+}
+
 // Value of a constant's name, or -1.
 fn constant(w: &World, name: &[u8]) -> i64 {
     if eq(name, b"true") {
@@ -915,7 +969,12 @@ fn constant(w: &World, name: &[u8]) -> i64 {
         }
         i += 1;
     }
-    w.find_mesh(name)
+    let mesh = w.find_mesh(name);
+    if mesh >= 0 {
+        return mesh;
+    }
+    let asset = w.find_asset(name);
+    if asset >= 0 { asset + 1 } else { -1 }
 }
 
 // `NAME on EVENT ... [when EXPR] { ... }`, after the word `rule`. `source` is kept for `rules` and `dump`.

@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::compile::{Code, Op, MAX_LOCALS};
 use crate::fixed::{self, ONE};
 use crate::nav;
+use crate::noise;
 use crate::schema::*;
 use crate::text::{fail, Fail, Out};
 use crate::world::{check_value, Due, Trigger, World, MAX_ENTITIES};
@@ -18,13 +19,18 @@ pub struct Ctx {
     pub other: i64,
 }
 
-struct Machine {
+pub struct Machine {
     stack: Vec<i64>,
-    locals: [i64; 32],
+    pub locals: [i64; 32],
     line: Out,
+    pub spent: i64, // operations over all runs
 }
 
 impl Machine {
+    pub fn new() -> Machine {
+        Machine { stack: Vec::new(), locals: [0; 32], line: Out::new(), spent: 0 }
+    }
+
     fn pop(&mut self) -> i64 {
         match self.stack.pop() {
             Some(v) => v,
@@ -55,7 +61,13 @@ fn need(w: &World, reference: i64) -> Result<usize, Fail> {
 
 // Returns what is left on the stack, bottom first.
 pub fn run(w: &mut World, code: &Code, ctx: Ctx) -> Result<Vec<i64>, Fail> {
-    let mut m = Machine { stack: Vec::new(), locals: [0; 32], line: Out::new() };
+    let mut m = Machine::new();
+    resume(w, &mut m, code, ctx)?;
+    Ok(m.stack)
+}
+
+// Runs from the top with the locals and stack that `m` has. Assets set locals, run, and read locals.
+pub fn resume(w: &mut World, m: &mut Machine, code: &Code, ctx: Ctx) -> Result<(), Fail> {
     let mut at = 0;
     let mut left = BUDGET;
     while at < code.ops.len() {
@@ -86,15 +98,27 @@ pub fn run(w: &mut World, code: &Code, ctx: Ctx) -> Result<Vec<i64>, Fail> {
                     at = to;
                 }
             }
-            Op::Return => return Ok(m.stack),
-            Op::Call(f) => left -= call(w, &mut m, f)?,
-            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => arithmetic(&mut m, op)?,
-            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => comparison(&mut m, op),
-            Op::LogText(_) | Op::LogValue | Op::LogEnd | Op::End(_) => speak(w, &mut m, code, op, ctx),
-            _ => simple(w, &mut m, code, op, ctx)?,
+            Op::Return => break,
+            Op::Call(f) => left -= call(w, m, f)?,
+            Op::Keys(n) => keys(m, n),
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => arithmetic(m, op)?,
+            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => comparison(m, op),
+            Op::LogText(_) | Op::LogValue | Op::LogEnd | Op::End(_) => speak(w, m, code, op, ctx),
+            _ => simple(w, m, code, op, ctx)?,
         }
     }
-    Ok(m.stack)
+    m.spent += BUDGET - left;
+    Ok(())
+}
+
+// Linear between even steps.
+fn keys(m: &mut Machine, n: usize) {
+    let base = m.stack.len() - n;
+    let p = fixed::clamp(m.stack[base - 1], 0, ONE) * (n as i64 - 1);
+    let i = fixed::min(p >> 16, n as i64 - 2) as usize;
+    let (a, b) = (m.stack[base + i], m.stack[base + i + 1]);
+    m.stack.truncate(base - 1);
+    m.push(a + fixed::mul(b - a, p - i as i64 * ONE));
 }
 
 fn arithmetic(m: &mut Machine, op: Op) -> Result<(), Fail> {
@@ -176,7 +200,7 @@ fn simple(w: &mut World, m: &mut Machine, code: &Code, op: Op, ctx: Ctx) -> Resu
         Op::Setting(i) => m.stack.push(w.settings[i]),
         Op::SetSetting(i) => {
             let v = m.pop();
-            check_value(&SETTING[i], v, 0)?;
+            check_value(w, &SETTING[i], v)?;
             w.settings[i] = v;
         }
         Op::Own => m.stack.push(ctx.own * ONE),
@@ -231,7 +255,7 @@ fn member(w: &mut World, m: &mut Machine, op: Op) -> Result<(), Fail> {
             let v = m.pop();
             let r = m.pop();
             let e = need(w, r)?;
-            check_value(&PROP[i], v, w.meshes.len())?;
+            check_value(w, &PROP[i], v)?;
             if i == PARENT && v != 0 {
                 check_parent(w, r >> 16, v >> 16)?;
             }
@@ -382,6 +406,14 @@ fn math(w: &mut World, m: &mut Machine, f: usize) {
         F_SIN => fixed::sin(a),
         F_COS => fixed::cos(a),
         F_ATAN2 => fixed::atan2(a, b),
+        F_FRACT => a - fixed::floor(a),
+        F_SMOOTH => noise::smooth(a, b, c),
+        F_EXP2 => fixed::exp2(a),
+        F_NOISE => noise::noise(a, b, c >> 16),
+        F_HASH => noise::hash(a >> 16, b >> 16),
+        F_CELLS => noise::cells(a, b, c >> 16),
+        F_RGB => noise::rgb(a, b, c),
+        F_BLEND => noise::blend(a, b, c),
         _ => w.rand(a, b),
     };
     m.push(v);
@@ -450,7 +482,7 @@ fn spawn(w: &mut World, prefab: i64, at: [i64; 3]) -> Result<i64, Fail> {
     let mut from = w.prefabs[prefab as usize].clone();
     let mut k = 0;
     while k < 3 {
-        check_value(&PROP[POS + k], at[k], 0)?;
+        check_value(w, &PROP[POS + k], at[k])?;
         from.p[POS + k] = at[k];
         k += 1;
     }

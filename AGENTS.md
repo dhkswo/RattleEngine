@@ -70,6 +70,22 @@ rule wave on start { after(120, wave, 0); }                                   //
 rule every on tick when every(60) { for e in #enemy { if sees(e, @player) { chase(e, @player, 3); } } }
 ```
 
+## Making assets
+
+Nothing is loaded from files. An asset is a short program in the rule language that the engine runs once, so text is its only source. `help assets` lists what each kind reads and sets.
+
+```
+texture grass 64 { let n = noise(u * 8, v * 8, 8) * 0.6 + noise(u * 32, v * 32, 32) * 0.4; color = blend(0x2f5a22, 0x7fa845, n); }
+texture leaf 32 { color = blend(0x1f5d1a, 0x69b03c, noise(u * 8, v * 8, 8)); a = cells(u * 6, v * 6, 6) < 0.45; }
+spawn floor body=static size=30,1,30 tex=grass tile=3 color=0xffffff
+```
+
+1. Define it. The reply counts warnings, such as copies that meet at a seam.
+2. `asset NAME` describes it in text. `asset NAME a.png` writes it for you to look at.
+3. Define it again to change it. Everything that uses the name changes with it, also in a running game.
+
+`games/workshop.rw` has one of each. A program can't read entities, globals, keys or `rand`; use `noise`, `hash` and `cells`.
+
 ## Facts that bite
 
 - `body` defaults to `none`: drawn, moved by `vel`, never collides. Give floors `body=static`.
@@ -81,4 +97,5 @@ rule every on tick when every(60) { for e in #enemy { if sees(e, @player) { chas
 - A rule that divides by 0 or touches a dead reference stops, and prints one `fault` event. Test with `exists(e)`.
 - `=` on `pos`, `vel`, `size` and `off` takes three values: `self.vel = 0, 5, 0;`. For one axis write `self.vel.y = 5;`.
 - After `end("...")`, `step` refuses until `load`, `reset` or `raw over 0`.
-- There is no sound, skeletal animation, texture or networking.
+- `color` multiplies `tex`. Give `color=0xffffff` to see a texture as it was made.
+- There is no sound, skeletal animation or networking.

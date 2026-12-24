@@ -1,6 +1,4 @@
-// app/src/system.rt for the build with Rattle's stage 0, which refuses the library's folders and host names.
-use std::net::TcpStream;
-
+// app/src/system.rt for the build with Rattle's stage 0, which has no system calls for folders, connections and time.
 // Reads the names from the file `.names` in the folder: ls FOLDER > FOLDER/.names
 pub fn names_in(folder: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -17,7 +15,41 @@ pub fn is_folder(path: &str) -> bool {
     std::fs::metadata(&format!("{path}/.names")).is_ok()
 }
 
-// Addresses in numbers never come here.
-pub fn dial(_address: &str) -> Option<TcpStream> {
+pub fn make_folders(_path: &str) {}
+
+pub enum Got {
+    Bytes(Vec<u8>),
+    Late,
+    Gone,
+}
+
+// There are no connections here, so `host` and `join` fail with `bad_net`.
+pub struct Line {}
+
+impl Line {
+    pub fn patience(&mut self, _seconds: u64) {}
+
+    pub fn send(&mut self, _bytes: &[u8]) -> bool {
+        false
+    }
+
+    pub fn receive(&mut self) -> Got {
+        Got::Gone
+    }
+}
+
+pub struct Door {}
+
+pub fn open_door(_port: i64, _seconds: u64) -> Option<Door> {
+    None
+}
+
+impl Door {
+    pub fn next(&mut self) -> Option<Line> {
+        None
+    }
+}
+
+pub fn dial(_address: &str) -> Option<Line> {
     None
 }

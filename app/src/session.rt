@@ -1,14 +1,11 @@
 // A game shared by several machines, over TCP. engine/src/net.rt has the messages.
 // The host waits until it has every player's moves for a tick, then sends them all to everyone.
 
-use crate::system::dial;
+use crate::system::{dial, open_door, Got, Line};
 use engine::engine::{Engine, Reply};
 use engine::lexer::depth;
 use engine::net::{self, Message, Move};
 use engine::text::{eq, is_name, Out};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::{Duration, Instant};
 
 const JOIN_SECONDS: u64 = 120;
 const WAIT_SECONDS: u64 = 30;
@@ -18,7 +15,7 @@ const HELLO: &[u8] = b"rattle-engine 1";
 
 struct Peer {
     player: i64,
-    stream: TcpStream,
+    wire: Line,
     held: Vec<u8>,
     open: bool,
     mourned: bool, // the others know that it has left
@@ -51,35 +48,26 @@ enum Wait {
 }
 
 impl Peer {
-    fn new(player: i64, stream: TcpStream) -> Peer {
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(WAIT_SECONDS)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(WAIT_SECONDS)));
-        Peer { player, stream, held: Vec::new(), open: true, mourned: false, moves: Vec::new() }
+    fn new(player: i64, line: Line) -> Peer {
+        let mut peer = Peer { player, wire: line, held: Vec::new(), open: true, mourned: false, moves: Vec::new() };
+        peer.wire.patience(WAIT_SECONDS);
+        peer
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        if self.open && self.stream.write_all(bytes).is_err() {
+        if self.open && !self.wire.send(bytes) {
             self.open = false;
         }
     }
 
     fn fill(&mut self) -> Result<(), Wait> {
-        let mut chunk = [0u8; 4096];
-        match self.stream.read(&mut chunk) {
-            Ok(0) => Err(Wait::Gone),
-            Ok(n) => {
-                self.held.extend_from_slice(&chunk[..n]);
+        match self.wire.receive() {
+            Got::Bytes(b) => {
+                self.held.extend_from_slice(&b);
                 Ok(())
             }
-            Err(e) => {
-                let kind = e.kind();
-                if kind == std::io::ErrorKind::WouldBlock || kind == std::io::ErrorKind::TimedOut {
-                    Err(Wait::Late)
-                } else {
-                    Err(Wait::Gone)
-                }
-            }
+            Got::Late => Err(Wait::Late),
+            Got::Gone => Err(Wait::Gone),
         }
     }
 
@@ -397,29 +385,23 @@ impl App {
         if port < 1 || port > 65535 || players < 2 || players > net::MOST_PLAYERS || delay < 0 || delay > 60 || w.len() > 4 {
             return refuse(b"bad_syntax", b"host", b"host PORT PLAYERS [DELAY], 2 to 8 players, 0 to 60 ticks");
         }
-        let listener = match TcpListener::bind(SocketAddr::from(([0u8, 0, 0, 0], port as u16))) {
-            Ok(l) => l,
-            Err(_) => return refuse(b"bad_net", &w[1], b"a port that is free"),
+        let mut door = match open_door(port, JOIN_SECONDS) {
+            Some(d) => d,
+            None => return refuse(b"bad_net", &w[1], b"a port that is free"),
         };
-        let _ = listener.set_nonblocking(true);
         let dump = self.engine.run(b"dump").text;
         let tick = self.engine.world.tick;
         let hash = self.hash();
-        let start = Instant::now();
         let mut peers: Vec<Peer> = Vec::new();
         while (peers.len() as i64) < players - 1 {
-            if start.elapsed().as_secs() >= JOIN_SECONDS {
-                return refuse(b"waiting", b"join", b"nobody joined for two minutes; host again");
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut peer = Peer::new(peers.len() as i64 + 2, stream);
+            match door.next() {
+                Some(line) => {
+                    let mut peer = Peer::new(peers.len() as i64 + 2, line);
                     if welcome(&mut peer, players, delay, &dump, &hash) {
                         peers.push(peer);
                     }
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                None => return refuse(b"waiting", b"join", b"nobody joined for two minutes; host again"),
             }
         }
         // They all wait for this, so that nobody starts alone.
@@ -444,15 +426,11 @@ impl App {
             return refuse(b"bad_syntax", b"join", b"join ADDRESS:PORT");
         }
         let address = String::from_utf8_lossy(&w[1]).into_owned();
-        let dialled = match address.parse::<SocketAddr>() {
-            Ok(numbers) => TcpStream::connect(numbers).ok(),
-            Err(_) => dial(&address),
-        };
-        let stream = match dialled {
-            Some(s) => s,
+        let line = match dial(&address) {
+            Some(l) => l,
             None => return refuse(b"bad_net", &w[1], b"start host on the other machine first"),
         };
-        let mut peer = Peer::new(1, stream);
+        let mut peer = Peer::new(1, line);
         peer.send(HELLO);
         peer.send(b"\n");
         let hello = match peer.line() {
@@ -490,7 +468,7 @@ impl App {
         hash.push(10);
         peer.send(&hash);
         // Others may still be on their way.
-        let _ = peer.stream.set_read_timeout(Some(Duration::from_secs(JOIN_SECONDS)));
+        peer.wire.patience(JOIN_SECONDS);
         let started = match peer.line() {
             Ok(l) => eq(&l, b"start"),
             Err(_) => false,
@@ -499,7 +477,7 @@ impl App {
             self.engine = old;
             return refuse(b"peer_left", &w[1], b"the host gave up, or its state came out different here");
         }
-        let _ = peer.stream.set_read_timeout(Some(Duration::from_secs(WAIT_SECONDS)));
+        peer.wire.patience(WAIT_SECONDS);
         let tick = self.engine.world.tick;
         let mut peers = Vec::new();
         peers.push(peer);

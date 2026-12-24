@@ -20,7 +20,7 @@
 | `engine.rt` | Commands, replies, saves | Add a command |
 | `fixed.rt`, `text.rt` | Numbers and bytes | |
 | `net.rt` | Text of the network messages, and moves into the world | |
-| `app/src/` | The only IO: `main.rt` pipes, `files.rt` files and Custom, `session.rt` sockets, `mcp.rt` the MCP server (with `engine/src/json.rt`), `library.rt` these sources, `system.rt` the few calls that Rattle's stage 0 refuses (`tools/stage0/system.rt` stands in there) | |
+| `app/src/` | The only IO: `main.rt` pipes, `files.rt` files and Custom, `session.rt` sockets, `mcp.rt` the MCP server (with `engine/src/json.rt`), `library.rt` these sources, `system.rt` what stage 0 of Rattle has no system calls for: folders, connections, time (`tools/stage0/system.rt` stands in there) | |
 | `host/src/studio/` | The Windows windows. rustc only: `play.rs` the game's thread, `win.rs` Win32, `chat.rs` Claude Code and its way back in, `data.rs` values in a file, `pack.rs` a game inside the exe | |
 
 ## Recipes

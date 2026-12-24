@@ -20,8 +20,10 @@ rm -rf build/compare; mkdir -p build/compare
 
 # Custom folders. The stage 0 build reads the names of a folder's files from `.names`.
 cp -r examples/Custom build/compare/
-for folder in build/compare/Custom build/compare/Custom/*/; do ls "$folder" > "$folder/.names"; done
-commands='open games/tag.rw\ncustom\npress dash by 1\nstep 60\nstate\nopen nothing.rw\nsource AGENTS.md\n'
+own=(engine/src app/src docs games .)
+trap 'rm -f "${own[@]/%//.names}"' EXIT
+for folder in build/compare/Custom build/compare/Custom/*/ "${own[@]}"; do ls "$folder" > "$folder/.names"; done
+commands='open games/tag.rw\ncustom\npress dash by 1\nstep 60\nstate\nopen nothing.rw\nsource AGENTS.md\nsource\n'
 for build in rattle rustc; do
   printf "$commands" | "${!build}" --custom build/compare/Custom > "build/compare/custom.$build"
 done
@@ -41,10 +43,6 @@ for build in rattle rustc; do
 done
 same "MCP" build/compare/mcp.{rattle,rustc}
 
-# A game shared by the two builds. They compare their states every 30 ticks, and would say desync.
-{ echo 'host 47113 2'; echo 'press right'; echo 'step 120'; echo state; } | $rattle games/tag.rw > build/compare/net.rattle &
-sleep 3
-{ echo 'join 127.0.0.1:47113'; echo 'press left'; echo 'step 120'; echo state; } | $rustc games/tag.rw > build/compare/net.rustc
-wait
-same "network game" <(tail -n +2 build/compare/net.rattle) <(tail -n +2 build/compare/net.rustc)
+# Stage 0 has no connections. It says so, and the game goes on.
+[ "$(printf 'host 47113 2\nstep 1\n' | $rattle | cut -d' ' -f1,2 | paste -sd,)" = "err bad_net,ok tick=1" ] || { echo "host in the stage 0 build"; failed=1; }
 exit $failed

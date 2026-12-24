@@ -14,6 +14,8 @@ cargo build --release --manifest-path host/Cargo.toml      # any OS with Rust
 host/target/release/rattle-engine games/courtyard.rw       # runs files, then reads commands from stdin; `open FILE` starts another
 ```
 
+As an MCP server: `rattle-engine --mcp`, run in the folder that holds the games. For Claude Code: `claude mcp add rattle -- PATH/rattle-engine --mcp`. Its tools are `run` (the commands below; `shot - 480 270` returns the picture), `read` and `write`.
+
 `tools/rattle-build.sh` builds the same sources with Rattle's own bootstrap toolchain (x86-64 Linux).
 
 Keep one process open and write commands to its stdin. Or pass everything in one go: `printf 'step 60\nstate\n' | rattle-engine game.rw`. Exit status is 1 if any command failed.

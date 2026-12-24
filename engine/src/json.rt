@@ -1,0 +1,267 @@
+// JSON for the MCP server. Numbers stay as text, since the engine has no floats.
+
+use alloc::vec::Vec;
+
+use crate::text::{eq, Out};
+
+pub enum Json {
+    Plain(Vec<u8>), // null, true, false or a number, as written
+    Text(Vec<u8>),
+    List(Vec<Json>),
+    Map(Vec<(Vec<u8>, Json)>),
+}
+
+const MOST_DEPTH: usize = 64;
+
+struct Reader<'a> {
+    t: &'a [u8],
+    i: usize,
+}
+
+// None if it is not JSON.
+pub fn parse(t: &[u8]) -> Option<Json> {
+    let mut r = Reader { t, i: 0 };
+    let v = r.value(0)?;
+    r.space();
+    if r.i == t.len() { Some(v) } else { None }
+}
+
+impl<'a> Reader<'a> {
+    fn space(&mut self) {
+        while self.i < self.t.len() && (self.t[self.i] == 32 || (self.t[self.i] >= 9 && self.t[self.i] <= 13)) {
+            self.i += 1;
+        }
+    }
+
+    fn take(&mut self, c: u8) -> bool {
+        self.space();
+        let yes = self.i < self.t.len() && self.t[self.i] == c;
+        if yes {
+            self.i += 1;
+        }
+        yes
+    }
+
+    fn value(&mut self, deep: usize) -> Option<Json> {
+        if deep > MOST_DEPTH {
+            return None;
+        }
+        if self.take(34) {
+            return Some(Json::Text(self.text()?));
+        }
+        if self.take(91) {
+            let mut list = Vec::new();
+            if self.take(93) {
+                return Some(Json::List(list));
+            }
+            loop {
+                list.push(self.value(deep + 1)?);
+                if self.take(93) {
+                    return Some(Json::List(list));
+                }
+                if !self.take(44) {
+                    return None;
+                }
+            }
+        }
+        if self.take(123) {
+            let mut map = Vec::new();
+            if self.take(125) {
+                return Some(Json::Map(map));
+            }
+            loop {
+                if !self.take(34) {
+                    return None;
+                }
+                let key = self.text()?;
+                if !self.take(58) {
+                    return None;
+                }
+                map.push((key, self.value(deep + 1)?));
+                if self.take(125) {
+                    return Some(Json::Map(map));
+                }
+                if !self.take(44) {
+                    return None;
+                }
+            }
+        }
+        let mut word = Vec::new();
+        while self.i < self.t.len() && is_plain(self.t[self.i]) {
+            word.push(self.t[self.i]);
+            self.i += 1;
+        }
+        let named = eq(&word, b"null") || eq(&word, b"true") || eq(&word, b"false");
+        if named || is_number(&word) { Some(Json::Plain(word)) } else { None }
+    }
+
+    // After the opening quote.
+    fn text(&mut self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            if self.i >= self.t.len() {
+                return None;
+            }
+            let c = self.t[self.i];
+            self.i += 1;
+            if c == 34 {
+                return Some(out);
+            }
+            if c != 92 {
+                out.push(c);
+                continue;
+            }
+            if self.i >= self.t.len() {
+                return None;
+            }
+            let e = self.t[self.i];
+            self.i += 1;
+            match e {
+                110 => out.push(10),
+                116 => out.push(9),
+                114 => out.push(13),
+                98 => out.push(8),
+                102 => out.push(12),
+                34 | 92 | 47 => out.push(e),
+                117 => {
+                    let mut c = self.four()?;
+                    // A pair of surrogates is one character.
+                    if c >= 0xd800 && c < 0xdc00 && self.i + 1 < self.t.len() && self.t[self.i] == 92 && self.t[self.i + 1] == 117 {
+                        self.i += 2;
+                        let low = self.four()?;
+                        if low < 0xdc00 || low > 0xdfff {
+                            return None;
+                        }
+                        c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    if c >= 0xd800 && c < 0xe000 {
+                        c = 0xfffd;
+                    }
+                    utf8(&mut out, c);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn four(&mut self) -> Option<u32> {
+        let mut n = 0u32;
+        let mut k = 0;
+        while k < 4 {
+            if self.i >= self.t.len() {
+                return None;
+            }
+            let c = self.t[self.i];
+            let d = if c >= 48 && c <= 57 {
+                c - 48
+            } else if (c | 32) >= 97 && (c | 32) <= 102 {
+                (c | 32) - 87
+            } else {
+                return None;
+            };
+            n = n * 16 + d as u32;
+            self.i += 1;
+            k += 1;
+        }
+        Some(n)
+    }
+}
+
+fn is_plain(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 69
+}
+
+fn is_number(t: &[u8]) -> bool {
+    let mut i = 0;
+    let mut digits = 0;
+    while i < t.len() {
+        let c = t[i];
+        let digit = c >= 48 && c <= 57;
+        digits += digit as i64;
+        if !digit && c != 45 && c != 43 && c != 46 && c != 69 && c != 101 {
+            return false;
+        }
+        i += 1;
+    }
+    digits > 0
+}
+
+fn utf8(out: &mut Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c as u8);
+    } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)) as u8);
+        out.push((0x80 | (c & 63)) as u8);
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)) as u8);
+        out.push((0x80 | ((c >> 6) & 63)) as u8);
+        out.push((0x80 | (c & 63)) as u8);
+    } else {
+        out.push((0xf0 | (c >> 18)) as u8);
+        out.push((0x80 | ((c >> 12) & 63)) as u8);
+        out.push((0x80 | ((c >> 6) & 63)) as u8);
+        out.push((0x80 | (c & 63)) as u8);
+    }
+}
+
+impl Json {
+    pub fn get(&self, key: &[u8]) -> Option<&Json> {
+        if let Json::Map(map) = self {
+            let mut i = 0;
+            while i < map.len() {
+                if eq(&map[i].0, key) {
+                    return Some(&map[i].1);
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    // The text under a key, or nothing.
+    pub fn text(&self, key: &[u8]) -> Option<&Vec<u8>> {
+        match self.get(key) {
+            Some(Json::Text(t)) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+// Writes a text with its quotes. The bytes have to be UTF-8.
+pub fn quote(out: &mut Out, t: &[u8]) {
+    let hex = b"0123456789abcdef";
+    out.c(34);
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        if c == 34 || c == 92 {
+            out.c(92);
+            out.c(c);
+        } else if c == 10 {
+            out.s(b"\\n");
+        } else if c < 32 {
+            out.s(b"\\u00");
+            out.c(hex[(c >> 4) as usize]);
+            out.c(hex[(c & 15) as usize]);
+        } else {
+            out.c(c);
+        }
+        i += 1;
+    }
+    out.c(34);
+}
+
+pub fn base64(out: &mut Out, t: &[u8]) {
+    let set = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut i = 0;
+    while i < t.len() {
+        let b = if i + 1 < t.len() { t[i + 1] as usize } else { 0 };
+        let c = if i + 2 < t.len() { t[i + 2] as usize } else { 0 };
+        let n = ((t[i] as usize) << 16) | (b << 8) | c;
+        out.c(set[n >> 18]);
+        out.c(set[(n >> 12) & 63]);
+        out.c(if i + 1 < t.len() { set[(n >> 6) & 63] } else { 61 });
+        out.c(if i + 2 < t.len() { set[n & 63] } else { 61 });
+        i += 3;
+    }
+}

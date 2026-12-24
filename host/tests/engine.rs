@@ -399,6 +399,67 @@ fn custom_folder() {
     assert!(out.contains("pub struct Machine") && out.contains("err bad_file got=\"../secret\"") && out.contains("err bad_file got=\"no.rw\""));
 }
 
+#[test]
+fn json() {
+    use rattle_engine::json::{Json, base64, parse, quote};
+    let Some(Json::Text(t)) = parse(br#" "a\"\\\n\u00e9\ud55c\ud83d\ude00" "#) else { panic!() };
+    assert_eq!(t, "a\"\\\n\u{e9}\u{d55c}\u{1f600}".as_bytes());
+    let mut out = Out::new();
+    quote(&mut out, &t);
+    let Some(Json::Text(back)) = parse(&out.b) else { panic!() };
+    assert_eq!(back, t);
+    let v = parse(br#"{"a":[1,-2.5e3,true,null,{}],"b":{"c":"d"}}"#).unwrap();
+    assert_eq!(v.get(b"b").unwrap().text(b"c").unwrap(), b"d");
+    for bad in ["", "{", "[1,]", "{\"a\"}", "nul", "\"a", "\"\\x\"", "\"\\ud800\\u0041\"", "1 2", "{a:1}", "-"] {
+        assert!(parse(bad.as_bytes()).is_none(), "{bad}");
+    }
+    assert!(parse("[".repeat(100000).as_bytes()).is_none());
+    for (plain, coded) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj")] {
+        let mut out = Out::new();
+        base64(&mut out, plain.as_bytes());
+        assert_eq!(out.b, coded.as_bytes());
+    }
+    let mut dice = Dice(9);
+    let line = br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"r\u00e9ad","arguments":{"n":[1,2]}}}"#;
+    for _ in 0..50000 {
+        let mut t = line.to_vec();
+        for _ in 0..1 + dice.next(3) {
+            let at = dice.next(t.len());
+            t[at] = b"\"\\{}[]:,u0d8 \xff"[dice.next(14)];
+        }
+        parse(&t);
+    }
+}
+
+#[test]
+fn mcp() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let folder = std::env::temp_dir().join(format!("rattle-mcp-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut p = Command::new(env!("CARGO_BIN_EXE_rattle-engine")).arg("--mcp").current_dir(&folder).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let call = |id: u32, name: &str, arguments: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#) + "\n";
+    let mut input = String::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#) + "\n";
+    input += "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+    input += &call(2, "write", r##"{"path":"games/a.rw","text":"spawn b #x shape=sphere\n"}"##);
+    input += &call(3, "run", r#"{"commands":"open games/a.rw\nstate @b\nshot - 16 9"}"#);
+    input += &call(4, "run", r#"{"commands":"state @b","game":"other"}"#);
+    input += &call(5, "write", r#"{"path":"../a.rw","text":""}"#);
+    input += &call(6, "read", r#"{"path":"AGENTS.md"}"#);
+    input += "nonsense\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x\"}\n";
+    p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap();
+    let _ = std::fs::remove_dir_all(&folder);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 8, "{out}");
+    assert!(lines.iter().all(|l| rattle_engine::json::parse(l.as_bytes()).is_some()));
+    assert!(lines[0].contains("\"protocolVersion\":\"2025-06-18\""));
+    assert!(lines[2].contains("shape=sphere") && lines[2].contains("\"type\":\"image\"") && lines[2].contains("\"isError\":false"));
+    assert!(lines[3].contains("no_entity") && lines[3].contains("\"isError\":true"), "games are apart");
+    assert!(lines[4].contains("\"isError\":true") && lines[5].contains("RattleEngine"));
+    assert!(lines[6].contains("-32700") && lines[7].contains("-32601"));
+}
+
 // Two processes play one game over TCP and end in the same state.
 #[test]
 fn a_shared_game() {

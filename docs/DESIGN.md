@@ -20,7 +20,7 @@
 | `engine.rt` | Commands, replies, saves | Add a command |
 | `fixed.rt`, `text.rt` | Numbers and bytes | |
 | `net.rt` | Text of the network messages, and moves into the world | |
-| `app/src/` | The only IO: `main.rt` pipes, `files.rt` files and Custom, `session.rt` sockets, `library.rt` these sources | |
+| `app/src/` | The only IO: `main.rt` pipes, `files.rt` files and Custom, `session.rt` sockets, `mcp.rt` the MCP server (with `engine/src/json.rt`), `library.rt` these sources | |
 
 ## Recipes
 

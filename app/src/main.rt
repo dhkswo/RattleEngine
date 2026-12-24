@@ -1,12 +1,14 @@
 // stdin -> engine -> stdout. All IO of the project is in this folder.
-//   rattle-engine [--custom FOLDER] [FILE.rw...]
+//   rattle-engine [--custom FOLDER] [--mcp] [FILE.rw...]
 //   Loads the custom folder (./Custom if there is one) and the files, then reads commands from stdin until it closes.
+//   With --mcp it reads JSON-RPC instead, as an MCP server.
 //   Exit status: 0, or 1 if any command failed.
 #![dialect(Rust)]
 
 mod session;
 mod files;
 mod library;
+mod mcp;
 
 use session::App;
 use std::io::{Read, Write};
@@ -30,8 +32,37 @@ fn consume(app: &mut App, buffer: &mut Vec<u8>, last: bool) -> bool {
     ok
 }
 
+fn serve(mut server: mcp::Server) {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 65536];
+    let mut input = std::io::stdin();
+    let mut looked = 0;
+    loop {
+        match input.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+        }
+        while looked < buffer.len() {
+            if buffer[looked] != 10 {
+                looked += 1;
+                continue;
+            }
+            let line = buffer[..looked].to_vec();
+            buffer = buffer[looked + 1..].to_vec();
+            looked = 0;
+            if line.len() > 1 {
+                if let Some(mut out) = server.answer(&line) {
+                    out.push(10);
+                    print(&out);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let mut app = App::new();
+    let mut serves = false;
     let mut games: Vec<String> = Vec::new();
     if std::fs::read_dir("Custom").is_ok() {
         app.custom = String::from("Custom");
@@ -40,6 +71,8 @@ fn main() -> std::process::ExitCode {
     while let Some(word) = words.next() {
         if word == "--custom" {
             app.custom = words.next().unwrap_or_default();
+        } else if word == "--mcp" {
+            serves = true;
         } else {
             games.push(word);
         }
@@ -48,6 +81,12 @@ fn main() -> std::process::ExitCode {
     let mut failed = app.load_custom(&mut out);
     for path in &games {
         failed += app.load_game(path, &mut out);
+    }
+    if serves {
+        // stdout is for messages only.
+        let _ = std::io::stderr().write_all(&out);
+        serve(mcp::Server::new(app));
+        return std::process::ExitCode::from(0);
     }
     print(&out);
     let mut ok = failed == 0;

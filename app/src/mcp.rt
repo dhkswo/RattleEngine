@@ -1,0 +1,358 @@
+// The engine as an MCP server: a line of JSON-RPC in, a line out. Tools: run, read, write.
+// Speaks the stateless protocol of 2026-07-28 and, for older clients, those that begin with `initialize`.
+
+use engine::json::{self, Json};
+use engine::text::{eq, Out};
+
+use crate::files;
+use crate::library;
+use crate::session::App;
+
+const NEW: &[u8] = b"2026-07-28";
+const OLD: [&[u8]; 4] = [b"2025-11-25", b"2025-06-18", b"2025-03-26", b"2024-11-05"];
+const MOST_TEXT: usize = 60000;
+const MOST_GAMES: usize = 16;
+
+const GUIDE: &[u8] = b"RattleEngine is a 3D game engine that is played and programmed by text. \
+First read AGENTS.md with the tool `read`: it is short and has the language, the workflow and the traps. \
+Then use `run`. Games are .rw files: write one with `write`, start it with `run` and `open FILE.rw`, then `check`, `step`, `expect`, `shot -`. \
+A session's games stay alive between calls. All state is readable (state, get, dump, events), and so is the engine's own source (read engine/src/...). \
+The engine can't be changed; put reusable funcs, assets and rules in the Custom folder instead.";
+
+const TOOLS: &[u8] = b"[{\"name\":\"run\",\"title\":\"Run engine commands\",\"description\":\"Runs commands in a game, one per line, and returns their replies. Each ends with a line `ok` or `err CODE col got hint`. Start with `help`. Pictures: `shot - 480 270` or `asset NAME -` return an image, and with a file name also write it.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"commands\":{\"type\":\"string\",\"description\":\"One command per line; { } may span lines\"},\"game\":{\"type\":\"string\",\"description\":\"Which running game, by a name of your choice. Default: main, the one that a person sees if the window is open\"}},\"required\":[\"commands\"]}},\
+{\"name\":\"read\",\"title\":\"Read a file\",\"description\":\"Reads AGENTS.md, the engine's documents and source, the example games, or a .rw or .md file of this project. Without a path it lists them.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}},\"annotations\":{\"readOnlyHint\":true}},\
+{\"name\":\"write\",\"title\":\"Write a file\",\"description\":\"Writes a .rw or .md file of this project, such as games/mine.rw or Custom/kit.rw. Folders are made as needed. The engine's own files are inside the program and can't be changed.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"path\",\"text\"]}}]";
+
+pub struct Game {
+    pub name: Vec<u8>,
+    pub app: App,
+}
+
+pub struct Server {
+    pub games: Vec<Game>, // the first is main
+    pub custom: String,
+}
+
+fn is_old(version: &[u8]) -> bool {
+    let mut i = 0;
+    while i < OLD.len() {
+        if eq(OLD[i], version) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn write(out: &mut Out, value: &Json) {
+    match value {
+        Json::Plain(t) => out.s(t),
+        Json::Text(t) => json::quote(out, t),
+        _ => out.s(b"null"),
+    }
+}
+
+fn head(id: &Json) -> Out {
+    let mut out = Out::new();
+    out.s(b"{\"jsonrpc\":\"2.0\",\"id\":");
+    write(&mut out, id);
+    out
+}
+
+fn error(id: &Json, code: i64, message: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = head(id);
+    out.s(b",\"error\":{\"code\":");
+    out.int(code);
+    out.s(b",\"message\":");
+    json::quote(&mut out, message);
+    if data.len() > 0 {
+        out.s(b",\"data\":");
+        out.s(data);
+    }
+    out.s(b"}}");
+    out.b
+}
+
+// `body` is what the result has besides its type and who gives it.
+fn result(id: &Json, body: &[u8]) -> Vec<u8> {
+    let mut out = head(id);
+    out.s(b",\"result\":{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"rattle-engine\",\"version\":\"0.2.0\"}}");
+    if body.len() > 0 {
+        out.c(44);
+        out.s(body);
+    }
+    out.s(b"}}");
+    out.b
+}
+
+// A path inside this folder, to a file that the tools may touch.
+fn is_ours(path: &[u8]) -> bool {
+    let mut from = 0;
+    let mut i = 0;
+    while i <= path.len() {
+        if i == path.len() || path[i] == 47 || path[i] == 92 {
+            let step = &path[from..i];
+            if step.len() == 0 || step[0] == 46 {
+                return false; // absolute, `..` or hidden
+            }
+            from = i + 1;
+        } else if path[i] == 58 || path[i] < 32 {
+            return false; // a drive
+        }
+        i += 1;
+    }
+    path.ends_with(b".rw") || path.ends_with(b".md")
+}
+
+fn text(t: &[u8]) -> String {
+    String::from_utf8_lossy(t).into_owned()
+}
+
+// The answer of a tool: its content, and whether it failed.
+struct Answer {
+    out: Out,
+    any: bool,
+}
+
+impl Answer {
+    fn new() -> Answer {
+        Answer { out: Out::new(), any: false }
+    }
+
+    fn comma(&mut self) {
+        if self.any {
+            self.out.c(44);
+        }
+        self.any = true;
+    }
+
+    fn text(&mut self, t: &[u8]) {
+        if t.len() == 0 {
+            return;
+        }
+        self.comma();
+        self.out.s(b"{\"type\":\"text\",\"text\":");
+        json::quote(&mut self.out, text(t).as_bytes());
+        self.out.c(125);
+    }
+
+    fn image(&mut self, bytes: &[u8]) {
+        self.comma();
+        self.out.s(b"{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"");
+        json::base64(&mut self.out, bytes);
+        self.out.s(b"\"}");
+    }
+
+    fn end(self, id: &Json, failed: bool) -> Vec<u8> {
+        let mut body = Out::new();
+        body.s(b"\"content\":[");
+        body.s(&self.out.b);
+        body.s(if failed { b"],\"isError\":true" } else { b"],\"isError\":false" });
+        result(id, &body.b)
+    }
+}
+
+impl Server {
+    pub fn new(app: App) -> Server {
+        let custom = app.custom.clone();
+        let mut games = Vec::new();
+        games.push(Game { name: b"main".to_vec(), app });
+        Server { games, custom }
+    }
+
+    // One message. None if it wants no answer.
+    pub fn answer(&mut self, line: &[u8]) -> Option<Vec<u8>> {
+        let null = Json::Plain(b"null".to_vec());
+        let message = match json::parse(line) {
+            Some(m) => m,
+            None => return Some(error(&null, -32700, b"this is not JSON", b"")),
+        };
+        let id = message.get(b"id")?;
+        let method: Vec<u8> = match message.text(b"method") {
+            Some(m) => m.clone(),
+            None => return Some(error(id, -32600, b"a request has a method", b"")),
+        };
+        let nothing = Json::Map(Vec::new());
+        let params = message.get(b"params").unwrap_or(&nothing);
+        if eq(&method, b"initialize") {
+            let asked = params.text(b"protocolVersion");
+            let mut body = Out::new();
+            body.s(b"\"protocolVersion\":\"");
+            body.s(match asked {
+                Some(v) if is_old(v) => v,
+                _ => OLD[0],
+            });
+            body.s(b"\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rattle-engine\",\"version\":\"0.2.0\"},\"instructions\":");
+            json::quote(&mut body, GUIDE);
+            return Some(result(id, &body.b));
+        }
+        if let Some(meta) = params.get(b"_meta") {
+            if let Some(version) = meta.text(b"io.modelcontextprotocol/protocolVersion") {
+                if !eq(version, NEW) && !is_old(version) {
+                    let mut data = Out::new();
+                    data.s(b"{\"supported\":[\"2026-07-28\"],\"requested\":");
+                    json::quote(&mut data, version);
+                    data.c(125);
+                    return Some(error(id, -32022, b"unsupported protocol version", &data.b));
+                }
+            }
+        }
+        if eq(&method, b"server/discover") {
+            let mut body = Out::new();
+            body.s(b"\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"ttlMs\":3600000,\"cacheScope\":\"public\",\"instructions\":");
+            json::quote(&mut body, GUIDE);
+            return Some(result(id, &body.b));
+        }
+        if eq(&method, b"ping") {
+            return Some(result(id, b""));
+        }
+        if eq(&method, b"tools/list") {
+            let mut body = Out::new();
+            body.s(b"\"ttlMs\":3600000,\"cacheScope\":\"public\",\"tools\":");
+            body.s(TOOLS);
+            return Some(result(id, &body.b));
+        }
+        if !eq(&method, b"tools/call") {
+            return Some(error(id, -32601, b"no such method", b""));
+        }
+        let arguments = params.get(b"arguments").unwrap_or(&nothing);
+        let tool: &[u8] = match params.text(b"name") {
+            Some(n) => n,
+            None => b"",
+        };
+        Some(if eq(tool, b"run") {
+            self.commands(id, arguments)
+        } else if eq(tool, b"read") {
+            read(id, arguments)
+        } else if eq(tool, b"write") {
+            put(id, arguments)
+        } else {
+            error(id, -32602, b"the tools are run, read and write", b"")
+        })
+    }
+
+    fn game(&mut self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.games.len() {
+            if eq(&self.games[i].name, name) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        if i >= MOST_GAMES {
+            return None;
+        }
+        let mut app = App::new();
+        app.custom = self.custom.clone();
+        let mut ignored = Vec::new();
+        app.load_custom(&mut ignored);
+        self.games.push(Game { name: name.to_vec(), app });
+        Some(i)
+    }
+
+    fn commands(&mut self, id: &Json, arguments: &Json) -> Vec<u8> {
+        let mut answer = Answer::new();
+        let mut rest = match arguments.text(b"commands") {
+            Some(c) => c.clone(),
+            None => return error(id, -32602, b"run needs commands", b""),
+        };
+        let name = match arguments.text(b"game") {
+            Some(g) if g.len() > 0 => g.clone(),
+            _ => b"main".to_vec(),
+        };
+        let game = match self.game(&name) {
+            Some(g) => g,
+            None => return error(id, -32602, b"at most 16 games at once", b""),
+        };
+        let mut failed = false;
+        let mut lines: Vec<u8> = Vec::new();
+        while let Some(one) = files::command(&mut rest, true) {
+            if files::is_empty(&one) {
+                continue;
+            }
+            let mut reply = self.games[game].app.run(&one);
+            if reply.path.len() > 0 {
+                let picture = reply.file.starts_with(b"\x89PNG");
+                let shown = eq(&reply.path, b"-");
+                if !shown || !picture {
+                    let file = std::mem::replace(&mut reply.file, Vec::new());
+                    let bad = shown || std::fs::write(text(&reply.path), &file).is_err();
+                    if bad {
+                        reply.ok = false;
+                        reply.text = b"err bad_file hint=\"it can't be written\"\n".to_vec();
+                    }
+                    reply.file = file;
+                }
+                lines.extend_from_slice(&reply.text);
+                if picture {
+                    answer.text(&lines);
+                    lines.clear();
+                    answer.image(&reply.file);
+                }
+            } else {
+                lines.extend_from_slice(&reply.text);
+            }
+            failed = failed || !reply.ok;
+            if lines.len() > MOST_TEXT {
+                lines.truncate(MOST_TEXT);
+                lines.extend_from_slice(b"\n... cut here. Ask for less at a time.\n");
+                break;
+            }
+        }
+        answer.text(&lines);
+        answer.end(id, failed)
+    }
+}
+
+fn read(id: &Json, arguments: &Json) -> Vec<u8> {
+    let mut answer = Answer::new();
+    let path = match arguments.text(b"path") {
+        Some(p) if p.len() > 0 => p.clone(),
+        _ => {
+            let mut all = Vec::new();
+            for name in library::names() {
+                all.extend_from_slice(name.as_bytes());
+                all.push(10);
+            }
+            answer.text(&all);
+            return answer.end(id, false);
+        }
+    };
+    // This project's files come first, so that an edited copy of an example is what is read.
+    let mut found = if is_ours(&path) { std::fs::read(text(&path)).ok() } else { None };
+    if found.is_none() {
+        found = library::file(&text(&path));
+    }
+    match found {
+        Some(t) => {
+            answer.text(&t);
+            answer.end(id, false)
+        }
+        None => {
+            answer.text(b"There is no such .rw or .md file here. read without a path lists the engine's.");
+            answer.end(id, true)
+        }
+    }
+}
+
+fn put(id: &Json, arguments: &Json) -> Vec<u8> {
+    let mut answer = Answer::new();
+    let (path, body) = match (arguments.text(b"path"), arguments.text(b"text")) {
+        (Some(p), Some(t)) => (p, t),
+        _ => return error(id, -32602, b"write needs path and text", b""),
+    };
+    if !is_ours(path) {
+        answer.text(b"Only .rw and .md files inside this folder can be written, by a path such as games/mine.rw.");
+        return answer.end(id, true);
+    }
+    let mut end = path.len();
+    while end > 0 && path[end - 1] != 47 && path[end - 1] != 92 {
+        end -= 1;
+    }
+    if end > 1 {
+        let _ = std::fs::create_dir_all(text(&path[..end - 1]));
+    }
+    let failed = std::fs::write(text(path), body).is_err();
+    answer.text(if failed { b"It can't be written." } else { b"written" });
+    answer.end(id, failed)
+}

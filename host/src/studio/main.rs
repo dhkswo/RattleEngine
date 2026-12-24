@@ -9,6 +9,7 @@ include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 mod chat;
 mod data;
+mod edit;
 mod pack;
 mod play;
 #[cfg(windows)]

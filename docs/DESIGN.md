@@ -21,7 +21,7 @@
 | `fixed.rt`, `text.rt` | Numbers and bytes | |
 | `net.rt` | Text of the network messages, and moves into the world | |
 | `app/src/` | The only IO: `main.rt` pipes, `files.rt` files and Custom, `session.rt` sockets, `mcp.rt` the MCP server (with `engine/src/json.rt`), `team.rt` what several AIs at one server share, `library.rt` these sources, `system.rt` what stage 0 of Rattle has no system calls for: folders, connections, time (`tools/stage0/system.rt` stands in there) | |
-| `host/src/studio/` | The Windows windows. rustc only: `play.rs` the game's thread, `win.rs` Win32, `chat.rs` Claude Code and its way back in, `data.rs` values in a file, `pack.rs` a game inside the exe | |
+| `host/src/studio/` | The Windows windows. rustc only: `play.rs` the game's thread, `win.rs` and `panels.rs` Win32, `edit.rs` what the editor does, `chat.rs` Claude Code and its way back in, `data.rs` values in a file, `pack.rs` a game inside the exe | |
 
 ## Recipes
 
@@ -58,6 +58,9 @@ Patterns, for a reader who knows them by name: Prototype (`Prefab`), Command and
 - Each connection is a member of `Team`. News for a member is added to the answer of whatever tool it calls next. An idle AI with mail is started again, at most `MOST_WAKES` times after the person has spoken, since each start costs the person's usage.
 - A teammate's words are marked `[from teammate ...]` and the person's `[from the person]`. Names and texts are cleaned so that no AI can pass for the person.
 - `write` refuses a file that someone else has changed since this member last read it.
+- The `.rw` file stays the only source. An edit replaces the bytes of one value or one `spawn`, is kept only if the file then loads with no more errors, and opens the game again. So a person and an AI work on the same text, and undo is the text before. While the game runs, edits go through `do` and leave the file alone.
+- An entity's id leads back to its command by loading the file command by command. If someone else has written the file, the ids are made anew, and a selection that would now be another thing is dropped.
+- `edit.rs` has its own camera in `f64`. The renderer sees it as `world cam` and `look` for one picture, so neither the game nor its hash knows of it.
 - The chat starts Claude Code with no tools but this engine's. Claude Code starts `rattle-studio --bridge PORT`, which carries lines over 127.0.0.1 to the open window. A random token, passed in the environment, keeps other programs out. `rattle-studio --mcp` finds port and token in the user's own settings folder.
 - An exported game is a copy of the exe with the game's text at its end.
 - Changing a value rewrites only its characters in the `.rw` file. It is saved only if the file then loads with no more errors than before.

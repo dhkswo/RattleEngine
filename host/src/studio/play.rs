@@ -10,6 +10,7 @@ use rattle_engine::schema::{CAM, LOOK, PITCH, PLAYER, POS, RATE, ROLL, YAW};
 use rattle_engine::world::World;
 use rattle_engine::{render, sound};
 
+use crate::edit::{Edit, Editor, Scene};
 use crate::mcp::Server;
 use crate::pack::Packed;
 use crate::session::App;
@@ -19,9 +20,11 @@ pub enum Input {
     Packed(Packed),
     Key(&'static str, bool), // a physical key
     Command(String),
-    Run(bool),
+    Play(bool), // from the start, or back to the start to edit
+    Run(bool),  // goes on or pauses
     Step,
     Restart,
+    Edit(Edit),
     Debug(bool),
     Quit,
 }
@@ -52,6 +55,7 @@ pub struct Shared {
     pub inputs: Mutex<VecDeque<Input>>,
     pub frame: Mutex<Frame>,
     pub status: Mutex<Status>,
+    pub scene: Mutex<Scene>,
     pub log: Mutex<String>, // new lines for the window to take
     pub audio: Mutex<VecDeque<Vec<i16>>>, // a tick of left, right each
     pub size: Mutex<(usize, usize)>, // of the view on screen
@@ -73,6 +77,7 @@ impl Shared {
             inputs: Mutex::default(),
             frame: Mutex::default(),
             status: Mutex::default(),
+            scene: Mutex::default(),
             log: Mutex::default(),
             audio: Mutex::default(),
             size: Mutex::new((960, 540)),
@@ -263,22 +268,45 @@ struct Game {
     due: Instant, // when the next tick should run
     lines: usize, // of picture
     before: Before,
+    editor: Editor,
+    wrote: bool, // the editor has changed the file
+    quiet: bool,
     sounded: i64, // the last tick whose sound was mixed
 }
 
 pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
-    let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), sounded: 0 };
+    let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), wrote: false, quiet: false, sounded: 0 };
     let (mut frames, mut second, mut fps) = (0, Instant::now(), 0);
-    let mut drawn = (u64::MAX, (0, 0), 0);
+    let mut drawn = (u64::MAX, (0, 0), 0, g.editor.looks());
+    let mut rough = false; // the last picture was drawn quickly, and wants a better one once nothing moves
+    let mut shown = Instant::now(); // when the windows last got to know the scene
     let mut next = Instant::now(); // when the next picture may come
     while !g.shared.quit.load(Ordering::Relaxed) {
         let inputs: Vec<Input> = lock(&g.shared.inputs).drain(..).collect();
         let shared = g.shared.clone();
         let mut server = lock(&shared.server);
         let app = &mut server.games[0].app;
+        let edited = !inputs.is_empty();
         for input in inputs {
             g.input(app, input);
         }
+        if edited || shown.elapsed() >= Duration::from_millis(100) {
+            shown = Instant::now();
+            let scene = g.editor.scene(app);
+            *lock(&shared.scene) = scene;
+            // An AI wrote the file: show it as it is now, unless the game has moved on or the AI is still at it.
+            if g.editor.stale && shared.now() >= shared.ai_until.load(Ordering::Relaxed) {
+                g.editor.stale = false;
+                if !g.editor.playing && app.engine.world.tick == 0 {
+                    g.input(app, Input::Restart);
+                }
+            }
+        }
+        if std::mem::take(&mut g.wrote) {
+            let path = server.games[0].app.game.clone();
+            server.team.has_written(crate::team::PERSON, path.as_bytes());
+        }
+        let app = &mut server.games[0].app;
         let ai = shared.now() < shared.ai_until.load(Ordering::Relaxed);
         g.tick(app, ai);
         // Draw when something may have changed and it is time.
@@ -287,17 +315,33 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
         let period = Duration::from_micros(if most > 0 { 1_000_000 / most as u64 } else { 0 });
         let goes = g.running && !ai && !app.engine.world.over;
         let part = if goes { g.part(app, most) } else { ONE };
-        let state = (app.engine.world.hash() ^ app.engine.world.tick as u64, size, part);
+        let state = (app.engine.world.hash() ^ app.engine.world.tick as u64, size, part, g.editor.looks());
         let mut draw_ms = None;
         let t = Instant::now();
         // A little early is fine: a thread never wakes up on the dot.
-        if state != drawn && size.0 > 0 && size.1 > 0 && t + Duration::from_millis(1) >= next {
+        let better = rough && state == drawn && t.duration_since(next) >= Duration::from_millis(150) && t > next;
+        if (state != drawn || better) && size.0 > 0 && size.1 > 0 && t + Duration::from_millis(1) >= next {
             drawn = state;
             next = (next + period).max(t);
             // A picture that stands still may take longer.
-            let height = if goes { g.lines } else { 540 }.min(size.1).max(1);
+            rough = !goes && !better;
+            let height = if goes { g.lines } else if better { 900 } else { 360 }.min(size.1).max(1);
             let now = if part < ONE { Some(g.before.blend(&mut app.engine.world, part)) } else { None };
-            let frame = draw(&mut app.engine, (height * size.0 / size.1).max(1), height);
+            let e = &mut app.engine;
+            let eye = e.eye;
+            let old = match g.editor.looks().0 {
+                Some(view) => {
+                    e.eye = None;
+                    view.enter(&mut e.world)
+                }
+                None => aim(&mut e.world, &eye),
+            };
+            let mut frame = draw(e, (height * size.0 / size.1).max(1), height);
+            if g.debug {
+                g.editor.paint(&e.world, &mut frame);
+            }
+            e.world.settings = old;
+            e.eye = eye;
             if let Some(now) = now {
                 now.set(&mut app.engine.world);
             }
@@ -334,7 +378,9 @@ impl Game {
     fn command(&mut self, app: &mut App, text: &str) -> bool {
         let r = app.perform(text.as_bytes());
         let reply = show(&r.text);
-        if reply != "ok\n" {
+        // Every edit opens the game again. That it went well needs no line.
+        let dull = reply == "ok\n" || self.quiet && r.ok && (reply.starts_with("ok loaded=") || reply == "ok warnings=0\n");
+        if !dull {
             self.shared.say(&reply);
         }
         r.ok
@@ -344,6 +390,9 @@ impl Game {
         match input {
             Input::Open(path) => {
                 self.packed = None;
+                let old = std::mem::take(&mut self.editor);
+                self.editor.tool = old.tool;
+                self.editor.snap = old.snap;
                 self.shared.say(&format!("> open {path}"));
                 let ok = self.command(app, &format!("open {path}"));
                 self.opened(app, ok);
@@ -351,6 +400,7 @@ impl Game {
             Input::Packed(p) => {
                 self.debug = false;
                 self.packed = Some(p);
+                self.editor.playing = true;
                 self.unpack(app);
             }
             Input::Key(key, down) => {
@@ -370,24 +420,44 @@ impl Game {
                 self.shared.say(&format!("> {text}"));
                 self.command(app, &text);
             }
+            Input::Play(on) => {
+                self.editor.playing = on;
+                self.input(app, Input::Restart);
+            }
             Input::Run(on) => {
+                if on && !self.editor.playing {
+                    return self.input(app, Input::Play(true));
+                }
                 self.running = on;
                 self.due = Instant::now();
             }
             Input::Step => {
+                self.editor.playing = true;
                 self.running = false;
                 self.one(app);
+            }
+            Input::Edit(edit) => {
+                let size = *lock(&self.shared.size);
+                if self.editor.edit(app, edit, size.0.max(1) as f64 / size.1.max(1) as f64) {
+                    self.wrote = true;
+                    self.input(app, Input::Restart);
+                }
             }
             Input::Restart => {
                 if self.packed.is_some() {
                     self.unpack(app);
                 } else if !app.game.is_empty() {
                     let path = app.game.clone();
+                    self.quiet = true;
                     let ok = self.command(app, &format!("open {path}"));
                     self.opened(app, ok);
+                    self.quiet = false;
                 }
             }
-            Input::Debug(on) => self.debug = on,
+            Input::Debug(on) => {
+                self.debug = on;
+                self.editor.playing = !on;
+            }
             Input::Quit => self.shared.quit.store(true, Ordering::Relaxed),
         }
     }
@@ -409,7 +479,7 @@ impl Game {
         }
         self.held.clear();
         self.map.clear();
-        self.running = ok || !self.debug;
+        self.running = self.editor.playing && (ok || !self.debug);
         self.due = Instant::now();
         self.sounded = 0;
         self.before = Before::default();
@@ -531,6 +601,7 @@ mod tests {
         let copy = shared.clone();
         let thread = std::thread::spawn(move || run(copy, || {}));
         shared.send(Input::Open("../games/tag.rw".into()));
+        shared.send(Input::Play(true));
         wait("it runs", || lock(&shared.status).tick > 20);
         let keys = lock(&shared.status).keys.clone();
         assert!(keys.contains("space=jump(1P)") && keys.contains("d=right(2P)"), "{keys}");
@@ -555,6 +626,12 @@ mod tests {
         let tick = lock(&shared.status).tick;
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(lock(&shared.status).tick, tick);
+        // Back to editing: the start of the game, standing still.
+        shared.ai_until.store(-1, Ordering::Relaxed);
+        shared.send(Input::Debug(true));
+        shared.send(Input::Play(false));
+        shared.send(Input::Edit(Edit::Down(0.5, 0.5)));
+        wait("it is back", || lock(&shared.status).tick == 0 && !lock(&shared.scene).playing && lock(&shared.scene).selected.starts_with('e'));
         shared.send(Input::Quit);
         thread.join().unwrap();
     }
@@ -587,6 +664,7 @@ mod tests {
         let copy = shared.clone();
         let thread = std::thread::spawn(move || run(copy, || {}));
         shared.send(Input::Open("../games/tag.rw".into()));
+        shared.send(Input::Play(true));
         let mut seen = Vec::new();
         for most in [20, 60, 144] {
             shared.max_fps.store(most, Ordering::Relaxed);

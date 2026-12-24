@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use rattle_engine::engine::{Engine, aim};
 use rattle_engine::fixed::ONE;
-use rattle_engine::schema::{PLAYER, RATE};
+use rattle_engine::schema::{CAM, LOOK, PITCH, PLAYER, POS, RATE, ROLL, YAW};
+use rattle_engine::world::World;
 use rattle_engine::{render, sound};
 
 use crate::mcp::Server;
@@ -55,6 +56,7 @@ pub struct Shared {
     pub audio: Mutex<VecDeque<Vec<i16>>>, // a tick of left, right each
     pub size: Mutex<(usize, usize)>, // of the view on screen
     pub quit: AtomicBool,
+    pub max_fps: AtomicI64, // pictures a second at most; 0 for as many as this computer can
     pub ai_until: AtomicI64, // ms since `start`; until then the game waits, since the AI is working in it
     pub start: Instant,
 }
@@ -75,6 +77,7 @@ impl Shared {
             audio: Mutex::default(),
             size: Mutex::new((960, 540)),
             quit: AtomicBool::new(false),
+            max_fps: AtomicI64::new(60),
             ai_until: AtomicI64::new(-1),
             start: Instant::now(),
         })
@@ -173,6 +176,73 @@ pub fn draw(e: &mut Engine, width: usize, height: usize) -> Frame {
     Frame { width, height, bgr }
 }
 
+// The number in the settings: 0 or 10 to 500.
+pub fn read_fps(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(60);
+    }
+    text.parse().ok().filter(|n| *n == 0 || (10..=500).contains(n))
+}
+
+// Where everything stood before the last tick. Ticks come at a fixed rate, so pictures in between show things on their way.
+#[derive(Default)]
+struct Before {
+    ents: Vec<(i64, [i64; 6])>, // id; position, yaw, pitch, roll
+    view: Vec<i64>,             // the camera, then what it looks at
+}
+
+const MOVES: [usize; 6] = [POS, POS + 1, POS + 2, YAW, PITCH, ROLL];
+
+impl Before {
+    fn of(w: &World) -> Before {
+        Before { ents: w.ents.iter().map(|e| (e.id, MOVES.map(|k| e.p[k]))).collect(), view: view(w) }
+    }
+
+    // Moves the world back towards here, `part` of ONE being now. Give what it returns to `set` afterwards.
+    fn blend(&self, w: &mut World, part: i64) -> Before {
+        let now = Before::of(w);
+        // Further than this in a tick is a jump, not a way.
+        let jumps = |a: &[i64], b: &[i64]| a.iter().zip(b).any(|(a, b)| (a - b).abs() > 3 * ONE);
+        let mix = |a: i64, b: i64| a + (((b - a) as i128 * part as i128) >> 16) as i64;
+        let turn = |a: i64, b: i64| {
+            let d = (b - a).rem_euclid(360 * ONE);
+            mix(b - if d > 180 * ONE { d - 360 * ONE } else { d }, b)
+        };
+        let mut old = self.ents.iter().peekable(); // both are in the order of ids
+        let ents = now.ents.iter().map(|(id, b)| {
+            while old.peek().is_some_and(|o| o.0 < *id) {
+                old.next();
+            }
+            match old.peek() {
+                Some((same, a)) if same == id && !jumps(&a[..3], &b[..3]) => {
+                    (*id, [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), turn(a[3], b[3]), turn(a[4], b[4]), turn(a[5], b[5])])
+                }
+                _ => (*id, *b),
+            }
+        }).collect();
+        let still = self.view.len() != now.view.len() || jumps(&self.view, &now.view);
+        let view = if still { now.view.clone() } else { self.view.iter().zip(&now.view).map(|(a, b)| mix(*a, *b)).collect() };
+        Before { ents, view }.set(w);
+        now
+    }
+
+    fn set(&self, w: &mut World) {
+        for (e, (_, p)) in w.ents.iter_mut().zip(&self.ents) {
+            for (k, v) in MOVES.iter().zip(p) {
+                e.p[*k] = *v;
+            }
+        }
+        for (k, v) in self.view.iter().enumerate() {
+            w.settings[if k < 3 { CAM + k } else { LOOK + k - 3 }] = *v;
+        }
+    }
+}
+
+fn view(w: &World) -> Vec<i64> {
+    [&w.settings[CAM..CAM + 3], &w.settings[LOOK..LOOK + 3]].concat()
+}
+
 fn show(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -192,13 +262,15 @@ struct Game {
     map: Vec<(&'static str, String, i64)>, // key, name in the game, player or 0
     due: Instant, // when the next tick should run
     lines: usize, // of picture
+    before: Before,
     sounded: i64, // the last tick whose sound was mixed
 }
 
 pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
-    let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, sounded: 0 };
+    let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), sounded: 0 };
     let (mut frames, mut second, mut fps) = (0, Instant::now(), 0);
-    let mut drawn = (u64::MAX, (0, 0), false);
+    let mut drawn = (u64::MAX, (0, 0), 0);
+    let mut next = Instant::now(); // when the next picture may come
     while !g.shared.quit.load(Ordering::Relaxed) {
         let inputs: Vec<Input> = lock(&g.shared.inputs).drain(..).collect();
         let shared = g.shared.clone();
@@ -209,26 +281,37 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
         }
         let ai = shared.now() < shared.ai_until.load(Ordering::Relaxed);
         g.tick(app, ai);
-        // Draw when something may have changed.
+        // Draw when something may have changed and it is time.
         let size = *lock(&shared.size);
-        let state = (app.engine.world.hash() ^ app.engine.world.tick as u64, size, g.running);
+        let most = shared.max_fps.load(Ordering::Relaxed);
+        let period = Duration::from_micros(if most > 0 { 1_000_000 / most as u64 } else { 0 });
+        let goes = g.running && !ai && !app.engine.world.over;
+        let part = if goes { g.part(app, most) } else { ONE };
+        let state = (app.engine.world.hash() ^ app.engine.world.tick as u64, size, part);
         let mut draw_ms = None;
-        if state != drawn && size.0 > 0 && size.1 > 0 {
+        let t = Instant::now();
+        // A little early is fine: a thread never wakes up on the dot.
+        if state != drawn && size.0 > 0 && size.1 > 0 && t + Duration::from_millis(1) >= next {
             drawn = state;
-            let t = Instant::now();
+            next = (next + period).max(t);
             // A picture that stands still may take longer.
-            let height = if g.running && !ai { g.lines } else { 540 }.min(size.1).max(1);
+            let height = if goes { g.lines } else { 540 }.min(size.1).max(1);
+            let now = if part < ONE { Some(g.before.blend(&mut app.engine.world, part)) } else { None };
             let frame = draw(&mut app.engine, (height * size.0 / size.1).max(1), height);
-            let ms = t.elapsed().as_millis() as i64;
+            if let Some(now) = now {
+                now.set(&mut app.engine.world);
+            }
+            let took = t.elapsed();
             *lock(&shared.frame) = frame;
-            draw_ms = Some(ms);
+            draw_ms = Some(took.as_millis() as i64);
             frames += 1;
             // As sharp as this computer can draw in time.
-            if !g.running || ai {
+            let time = Duration::from_micros(1_000_000 / if most > 0 { most as u64 } else { 60 });
+            if !goes {
                 // This one says nothing about the pictures of a running game.
-            } else if ms > 24 && g.lines > 120 {
+            } else if took > time * 17 / 20 && g.lines > 120 {
                 g.lines -= g.lines / 8;
-            } else if ms < 10 && g.lines < 720 {
+            } else if took < time / 2 && g.lines < 720 {
                 g.lines += g.lines / 8;
             }
         }
@@ -240,7 +323,8 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
         g.status(app, fps, draw_ms, ai);
         drop(server);
         notify();
-        let rest = if g.running { g.due.saturating_duration_since(Instant::now()) } else { Duration::from_millis(30) };
+        let wake = if !g.running { None } else if part < ONE { Some(g.due.min(next)) } else { Some(g.due) };
+        let rest = wake.map_or(Duration::from_millis(30), |w| w.saturating_duration_since(Instant::now()));
         std::thread::sleep(rest.clamp(Duration::from_millis(1), Duration::from_millis(30)));
     }
 }
@@ -328,6 +412,7 @@ impl Game {
         self.running = ok || !self.debug;
         self.due = Instant::now();
         self.sounded = 0;
+        self.before = Before::default();
         lock(&self.shared.audio).clear();
     }
 
@@ -338,6 +423,16 @@ impl Game {
         // In a shared game each window plays one of them.
         let several = !app.shares() && app.engine.world.ents.iter().any(|e| e.p[PLAYER] > 0);
         self.map = if several { share(map) } else { map.into_iter().map(|(key, name)| (key, name, 0)).collect() };
+    }
+
+    // How far the time is on its way from the last tick to the next, if pictures come faster than ticks. ONE: all the way.
+    fn part(&self, app: &App, most: i64) -> i64 {
+        let rate = (app.engine.world.settings[RATE] / ONE).max(1);
+        if most > 0 && most <= rate {
+            return ONE;
+        }
+        let left = self.due.saturating_duration_since(Instant::now()).as_micros() as i64;
+        (ONE - left * rate * ONE / 1_000_000).clamp(0, ONE - 1)
     }
 
     // Runs the ticks that are due.
@@ -361,6 +456,7 @@ impl Game {
     }
 
     fn one(&mut self, app: &mut App) {
+        self.before = Before::of(&app.engine.world);
         let r = app.run(b"step 1");
         let text = show(&r.text);
         if text.contains("err waiting") {
@@ -459,6 +555,50 @@ mod tests {
         let tick = lock(&shared.status).tick;
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(lock(&shared.status).tick, tick);
+        shared.send(Input::Quit);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn pictures_between_ticks() {
+        assert_eq!(["", " 144 ", "0", "10", "9", "501", "x"].map(read_fps), [Some(60), Some(144), Some(0), Some(10), None, None, None]);
+        let mut app = App::new();
+        app.run(b"spawn a pos=1,0,0 yaw=350");
+        app.run(b"spawn b pos=0,0,0");
+        let before = Before::of(&app.engine.world);
+        app.run(b"do { @a.pos.x = 2; @a.yaw = 10; @b.pos.x = 50; world.cam.x = world.cam.x + 1; }");
+        app.run(b"spawn c pos=7,0,0");
+        let (hash, cam) = (app.engine.world.hash(), app.engine.world.settings[CAM]);
+        let now = before.blend(&mut app.engine.world, ONE / 4);
+        let p = |app: &App, i: usize| MOVES.map(|k| app.engine.world.ents[i].p[k]);
+        assert_eq!(p(&app, 0)[0], ONE + ONE / 4);
+        assert_eq!((p(&app, 0)[3] - 355 * ONE).rem_euclid(360 * ONE), 0, "the short way round");
+        assert_eq!((p(&app, 1)[0], p(&app, 2)[0]), (50 * ONE, 7 * ONE), "a jump and a newcomer");
+        assert_eq!(app.engine.world.settings[CAM], cam - ONE * 3 / 4);
+        now.set(&mut app.engine.world);
+        assert_eq!(app.engine.world.hash(), hash);
+    }
+
+    // Slow machines may stay below, but never above, and the ticks don't change.
+    #[test]
+    fn keeps_to_the_most() {
+        let shared = Shared::new(App::new());
+        *lock(&shared.size) = (64, 36);
+        let copy = shared.clone();
+        let thread = std::thread::spawn(move || run(copy, || {}));
+        shared.send(Input::Open("../games/tag.rw".into()));
+        let mut seen = Vec::new();
+        for most in [20, 60, 144] {
+            shared.max_fps.store(most, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(1200));
+            let tick = lock(&shared.status).tick;
+            std::thread::sleep(Duration::from_millis(1000));
+            let s = lock(&shared.status).clone();
+            assert!(s.fps <= most + 2, "{} of {most}", s.fps);
+            assert!((40..=70).contains(&(s.tick - tick)), "{} ticks", s.tick - tick);
+            seen.push(s.fps);
+        }
+        assert!(seen[0] < seen[1] && seen[1] < seen[2], "{seen:?}");
         shared.send(Input::Quit);
         thread.join().unwrap();
     }

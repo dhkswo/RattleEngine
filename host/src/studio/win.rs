@@ -73,6 +73,7 @@ struct Ui {
     instructions: HWND,
     custom: HWND,
     claude: HWND,
+    fps: HWND,
     settings_rest: Vec<HWND>, // labels and buttons, in order
 }
 
@@ -243,7 +244,7 @@ pub fn main(game: Option<String>) {
         let ask = make.many_lines(talk, false);
         let talk_buttons = vec![make.button(talk, "보내기", SEND), make.button(talk, "멈추기", STOP), make.button(talk, "새 대화", FRESH)];
 
-        let options = make.window("RattleSettings", "설정", s(640), s(560));
+        let options = make.window("RattleSettings", "설정", s(700), s(620));
         let label = |t: &str| make.control(options, "STATIC", t, 0, 0);
         let settings_rest = vec![
             label("개인 지침 (AI가 대화할 때마다 따릅니다. 예: 존댓말로 짧게 답해 줘)"),
@@ -251,10 +252,15 @@ pub fn main(game: Option<String>) {
             make.button(options, "찾기", BROWSE),
             label("Claude Code 파일의 위치 (비워 두면 자동으로 찾습니다)"),
             make.button(options, "저장", SAVE),
+            label("최대 FPS (10에서 500, 0은 무제한. 높이면 움직임이 부드러워지고, 느린 PC에서는 그만큼 그림이 흐려집니다)"),
         ];
         let instructions = make.many_lines(options, false);
         let custom = make.one_line(options);
         let claude = make.one_line(options);
+        let fps = make.one_line(options);
+        let most = play::read_fps(&settings.read("max-fps.txt")).unwrap_or(60);
+        shared.max_fps.store(packed.as_ref().map_or(most, |p| p.fps), Ordering::Relaxed);
+        set_text(fps, &most.to_string());
         set_text(instructions, &lines(&settings.read("instructions.md")));
         set_text(custom, settings.read("custom.txt").trim());
         set_text(claude, settings.read("claude-path.txt").trim());
@@ -264,7 +270,7 @@ pub fn main(game: Option<String>) {
         UI.set(Some(Ui {
             shared: shared.clone(), chat, dpi, packed: is_packed, shipping: is_packed, old_place: zeroed(), main, view, buttons,
             status, log, command, data, list, meaning, value, apply, undo, fields: Vec::new(), path: String::new(), history: Vec::new(), talk, told, ask,
-            talk_buttons, settings: options, instructions, custom, claude, settings_rest,
+            talk_buttons, settings: options, instructions, custom, claude, fps, settings_rest,
         }));
         append(told, "게임에 대해 무엇이든 부탁해 보세요. 예: 꼬리잡기 게임에 점프대를 두 개 놓아 줘\n이 PC에 설치되어 있고 로그인된 Claude Code가 답합니다.\n");
         if let Some(p) = packed {
@@ -540,7 +546,7 @@ fn export(main: HWND, shared: &Shared) {
     if game.is_empty() {
         return message(main, "먼저 게임을 열어 주세요.");
     }
-    let made = pack::collect(&game, &custom).and_then(|p| {
+    let made = pack::collect(&game, &custom, shared.max_fps.load(Ordering::Relaxed)).and_then(|p| {
         let exe = std::fs::read(std::env::current_exe()?)?;
         Ok((p.name.clone(), pack::pack(&exe, &p)))
     });
@@ -783,14 +789,16 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
     unsafe {
         match m {
             WM_SIZE => {
-                if let Some((instructions, custom, claude, rest, dpi)) =
-                    with(|u| (u.instructions, u.custom, u.claude, u.settings_rest.clone(), u.dpi))
+                if let Some((instructions, custom, claude, fps, rest, dpi)) =
+                    with(|u| (u.instructions, u.custom, u.claude, u.fps, u.settings_rest.clone(), u.dpi))
                 {
                     let (wide, high) = ((b & 0xffff) as i32, (b >> 16 & 0xffff) as i32);
                     let s = |n: i32| n * dpi / 96;
                     let full = wide - s(16);
                     place(rest[0], s(8), s(8), full, s(20));
-                    place(instructions, s(8), s(30), full, high - s(206));
+                    place(instructions, s(8), s(30), full, high - s(266));
+                    place(rest[5], s(8), high - s(226), full, s(20));
+                    place(fps, s(8), high - s(204), s(80), s(26));
                     place(rest[1], s(8), high - s(166), full, s(20));
                     place(custom, s(8), high - s(144), full - s(78), s(26));
                     place(rest[2], wide - s(78), high - s(145), s(70), s(28));
@@ -814,8 +822,8 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                 }
             }
             WM_COMMAND if a & 0xffff == SAVE => {
-                let Some((Some(chat), shared, instructions, custom, claude)) =
-                    with(|u| (u.chat.clone(), u.shared.clone(), u.instructions, u.custom, u.claude))
+                let Some((Some(chat), shared, instructions, custom, claude, fps)) =
+                    with(|u| (u.chat.clone(), u.shared.clone(), u.instructions, u.custom, u.claude, u.fps))
                 else {
                     return 0;
                 };
@@ -824,7 +832,13 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                     message(w, "Custom 폴더가 없습니다. 있는 폴더를 골라 주세요.");
                     return 0;
                 }
+                let Some(most) = play::read_fps(&text_of(fps)) else {
+                    message(w, "최대 FPS는 10에서 500 사이의 숫자이거나, 무제한을 뜻하는 0이어야 합니다.");
+                    return 0;
+                };
+                shared.max_fps.store(most, Ordering::Relaxed);
                 let done = chat.settings.write("instructions.md", &text_of(instructions).replace("\r\n", "\n")).is_ok()
+                    && chat.settings.write("max-fps.txt", &most.to_string()).is_ok()
                     && chat.settings.write("custom.txt", &folder).is_ok()
                     && chat.settings.write("claude-path.txt", text_of(claude).trim()).is_ok();
                 let wanted = if folder.is_empty() { "Custom".to_string() } else { folder };
@@ -833,7 +847,7 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                 if changed {
                     shared.send(Input::Restart);
                 }
-                message(w, if done { "저장했습니다. 개인 지침은 다음 말부터 적용됩니다." } else { "저장하지 못했습니다." });
+                message(w, if done { "저장했습니다. 최대 FPS는 바로, 개인 지침은 다음 말부터 적용됩니다." } else { "저장하지 못했습니다." });
             }
             WM_CLOSE => {
                 ShowWindow(w, SW_HIDE);

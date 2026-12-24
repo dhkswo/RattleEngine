@@ -53,6 +53,7 @@ Patterns, for a reader who knows them by name: Prototype (`Prefab`), Command and
 ## The studio
 
 - One thread owns the pace of the game. Windows, the AIs' connections and that thread share one `mcp::Server` behind a lock, so the AIs and the person work on the same game. While an AI works on it, the game on screen waits.
+- A ray doesn't try every item. `scene` in `render.rt` projects each item to tiles of the picture, and to a grid as seen from the sun for shadows, and a ray tries what its tile lists. A tile may list too many, never too few: the picture is the same as from `sorted(.., false)`, which the test `sorted_pictures_show_the_same` compares. After a change there, `cargo run --release --example pictures` in `host` must print the same hash as before, unless the change is meant to be seen.
 - Pictures have their own pace, up to the most that the settings allow. Ticks keep theirs (`world rate`), so results don't depend on it. Above the tick rate, a picture shows things on their way from the last tick to this one (`Before` in `play.rs`), a tick late.
 - Commands in a game other than `main` run as a `Job` that has taken the game out of the server, so several AIs work side by side. The same game takes turns.
 - Each connection is a member of `Team`. News for a member is added to the answer of whatever tool it calls next. An idle AI with mail is started again, at most `MOST_WAKES` times after the person has spoken, since each start costs the person's usage.

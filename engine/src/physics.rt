@@ -514,10 +514,14 @@ pub fn hit_box(o: V3, d: V3, half: V3) -> Option<(i64, V3)> {
                 axis = k;
             }
             leave = min(leave, far);
+            // `enter` only grows and `leave` only shrinks, so the other axes can't mend this.
+            if leave < 0 || enter > leave {
+                return None;
+            }
         }
         k += 1;
     }
-    if enter < 0 || enter > leave {
+    if enter < 0 {
         return None;
     }
     let mut n = [0, 0, 0];

@@ -264,6 +264,7 @@ fn note(seen: &mut Vec<Seen>, id: i64, t: i64, x: i64, y: i64) -> usize {
 pub fn look(w: &World, bank: &Bank, out: &mut Out, width: i64, height: i64) -> i64 {
     let all = render::items(w, bank);
     let c = render::camera(w, width * ONE / (height * 2));
+    let every = render::every(&all);
     let mut seen = Vec::new();
     let mut y = 0;
     while y < height {
@@ -274,7 +275,7 @@ pub fn look(w: &World, bank: &Bank, out: &mut Out, width: i64, height: i64) -> i
             let mut k = 0;
             while k < 4 {
                 let (o, d) = render::ray(&c, x * 2 + (k & 1), y * 2 + (k >> 1), width * 2, height * 2);
-                let hit = render::trace(w, bank, &all, o, d);
+                let hit = render::trace(w, bank, &all, &every, 0, o, d);
                 if hit.item != 0 && hit.t < near {
                     item = hit.item;
                     near = hit.t;

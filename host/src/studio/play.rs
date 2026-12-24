@@ -165,6 +165,7 @@ pub fn draw(e: &mut Engine, width: usize, height: usize) -> Frame {
     let old = aim(&mut e.world, &eye);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(height);
     let (world, bank) = (&e.world, &e.bank);
+    let scene = &render::scene(world, bank, width as i64, height as i64);
     // More strips than threads, since some rows are harder than others.
     let strips = threads * 4;
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -178,7 +179,7 @@ pub fn draw(e: &mut Engine, width: usize, height: usize) -> Frame {
                         return;
                     }
                     let (from, to) = (k * height / strips, (k + 1) * height / strips);
-                    let rgb = render::rows(world, bank, width as i64, height as i64, from as i64, to as i64);
+                    let rgb = render::rows(world, bank, scene, from as i64, to as i64);
                     lock(&done).push((from, rgb));
                 }
             });

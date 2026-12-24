@@ -147,16 +147,25 @@ fn still(w: &World, bank: &Bank, scratch: &mut World, model: &Model, anim: i64, 
     }
 }
 
+// The square of a short vector has few bits, and `fixed::normal` would miss its length by some percent. So it is doubled first.
+fn unit(v: V3) -> V3 {
+    let mut v = v;
+    while v != [0, 0, 0] && max(abs(v[0]), max(abs(v[1]), abs(v[2]))) < ONE / 8 {
+        v = [v[0] * 2, v[1] * 2, v[2] * 2];
+    }
+    fixed::normal(v)
+}
+
 // `aspect` is width over height of the picture, in equal units.
 pub fn camera(w: &World, aspect: i64) -> Camera {
     let s = &w.settings;
     let at = [s[CAM], s[CAM + 1], s[CAM + 2]];
-    let mut forward = fixed::normal(fixed::sub([s[LOOK], s[LOOK + 1], s[LOOK + 2]], at));
+    let mut forward = unit(fixed::sub([s[LOOK], s[LOOK + 1], s[LOOK + 2]], at));
     if fixed::length(forward) == 0 {
         forward = [0, 0, -ONE];
     }
     let sky = if abs(forward[0]) + abs(forward[2]) < 66 { [0, 0, -ONE] } else { [0, ONE, 0] };
-    let right = fixed::normal(fixed::cross(forward, sky));
+    let right = unit(fixed::cross(forward, sky));
     let up = fixed::cross(right, forward);
     let ortho = s[ORTHO] != 0;
     let high = if ortho { s[ORTHO] / 2 } else { div(fixed::sin(s[FOV] / 2), fixed::cos(s[FOV] / 2)) };
@@ -305,56 +314,365 @@ fn scale(v: V3, by: V3) -> V3 {
     [mul(v[0], by[0]), mul(v[1], by[1]), mul(v[2], by[2])]
 }
 
-pub fn trace(w: &World, bank: &Bank, all: &Vec<Item>, o: V3, d: V3) -> Hit {
-    let mut best = Hit { item: 0, t: 40000 * ONE, n: [0, 0, 0] };
+// The places of all items, for a caller that has nothing better to give to `trace`.
+pub fn every(all: &Vec<Item>) -> Vec<usize> {
+    let mut out = Vec::with_capacity(all.len());
     let mut i = 0;
     while i < all.len() {
-        let from = fixed::sub(o, all[i].center);
-        if near(&all[i], from, d, best.t) {
-            if let Some((t, n)) = meet(w, bank, &all[i], from, d) {
+        out.push(i);
+        i += 1;
+    }
+    out
+}
+
+// `some` holds the places in `all` of the items to try. `guess` is one that the ray is likely to meet, plus 1, or 0:
+// tried first, it lets most others go untried. It never changes the result. Of two at the same distance, the first in `all` counts.
+pub fn trace(w: &World, bank: &Bank, all: &Vec<Item>, some: &[usize], guess: usize, o: V3, d: V3) -> Hit {
+    let mut best = Hit { item: 0, t: 40000 * ONE, n: [0, 0, 0] };
+    if guess > 0 {
+        let it = &all[guess - 1];
+        let from = fixed::sub(o, it.center);
+        if near(it, from, d, best.t) {
+            if let Some((t, n)) = meet(w, bank, it, from, d) {
                 if t < best.t {
+                    best = Hit { item: guess, t, n };
+                }
+            }
+        }
+    }
+    let mut k = 0;
+    while k < some.len() {
+        let i = some[k];
+        let from = fixed::sub(o, all[i].center);
+        if i + 1 != guess && near(&all[i], from, d, best.t) {
+            if let Some((t, n)) = meet(w, bank, &all[i], from, d) {
+                if t < best.t || t == best.t && i + 1 < best.item {
                     best = Hit { item: i + 1, t, n };
                 }
             }
         }
-        i += 1;
+        k += 1;
     }
     best
 }
 
-fn shaded(w: &World, bank: &Bank, all: &Vec<Item>, at: V3, sun: V3) -> bool {
-    let mut i = 0;
-    while i < all.len() {
-        if !all[i].glow {
-            let from = fixed::sub(at, all[i].center);
-            if near(&all[i], from, sun, 1000 * ONE) {
-                if let Some(_) = meet(w, bank, &all[i], from, sun) {
-                    return true;
-                }
-            }
-        }
-        i += 1;
+fn blocks(w: &World, bank: &Bank, it: &Item, at: V3, sun: V3) -> bool {
+    let from = fixed::sub(at, it.center);
+    if !near(it, from, sun, 1000 * ONE) {
+        return false;
     }
+    match meet(w, bank, it, from, sun) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// `last` is the item that shaded the pixel before, plus 1, or 0. The next one is often in the same shadow.
+fn shaded(w: &World, bank: &Bank, all: &Vec<Item>, some: &[usize], last: &mut usize, at: V3, sun: V3) -> bool {
+    if *last > 0 && blocks(w, bank, &all[*last - 1], at, sun) {
+        return true;
+    }
+    let mut k = 0;
+    while k < some.len() {
+        if some[k] + 1 != *last && blocks(w, bank, &all[some[k]], at, sun) {
+            *last = some[k] + 1;
+            return true;
+        }
+        k += 1;
+    }
+    *last = 0;
     false
 }
 
-// `wide` is the width of a pixel at distance 1, or anywhere if ortho.
-struct View {
-    sun: V3,
-    wide: i64,
-    ortho: bool,
+// A board of cells, each with the places of the items that a ray through it may meet. A cell may name too many, never too few.
+struct Board {
+    wide: usize,
+    starts: Vec<usize>, // one more than there are cells
+    list: Vec<usize>,
 }
 
-fn color(w: &World, bank: &Bank, all: &Vec<Item>, o: V3, d: V3, view: &View) -> V3 {
-    let hit = trace(w, bank, all, o, d);
+// First and last column, first and last row. Nothing if a first is past its last.
+type Span = [i64; 4];
+
+const NOWHERE: Span = [0, -1, 0, -1];
+
+fn zeros(n: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        out.push(0);
+    }
+    out
+}
+
+fn board(spans: &Vec<Span>, wide: i64, high: i64) -> Board {
+    let mut starts = zeros((wide * high) as usize + 1);
+    let mut inside = Vec::with_capacity(spans.len());
+    let mut i = 0;
+    while i < spans.len() {
+        let s = spans[i];
+        let s = [max(s[0], 0), min(s[1], wide - 1), max(s[2], 0), min(s[3], high - 1)];
+        let mut y = s[2];
+        while y <= s[3] {
+            let mut x = s[0];
+            while x <= s[1] {
+                starts[(y * wide + x) as usize] += 1;
+                x += 1;
+            }
+            y += 1;
+        }
+        inside.push(s);
+        i += 1;
+    }
+    // Each start becomes the end of its cell, and goes back to the start as the cell is filled from behind.
+    let mut sum = 0;
+    i = 0;
+    while i < starts.len() {
+        sum += starts[i];
+        starts[i] = sum;
+        i += 1;
+    }
+    let mut list = zeros(sum);
+    i = inside.len();
+    while i > 0 {
+        i -= 1;
+        let s = inside[i];
+        let mut y = s[2];
+        while y <= s[3] {
+            let mut x = s[0];
+            while x <= s[1] {
+                let cell = (y * wide + x) as usize;
+                starts[cell] -= 1;
+                list[starts[cell]] = i;
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    Board { wide: wide as usize, starts, list }
+}
+
+impl Board {
+    fn cell(&self, x: usize, y: usize) -> &[usize] {
+        let i = y * self.wide + x;
+        &self.list[self.starts[i]..self.starts[i + 1]]
+    }
+}
+
+const PATCH: i64 = 8; // pixels
+
+const FRONT: i64 = ONE / 16; // what is nearer to the camera's plane is cut off before it is projected
+
+// The tiles that an item may show in, by its box, or by its bounding sphere if it has another shape.
+fn seen(c: &Camera, it: &Item, width: i64, height: i64) -> Span {
+    let all = [0, width / PATCH, 0, height / PATCH];
+    let v = fixed::sub(it.center, c.at);
+    let far = abs(v[0]) + abs(v[1]) + abs(v[2]) + it.round;
+    if far > 8192 * ONE {
+        return all;
+    }
+    let slack = 66 + (far >> 12);
+    let (x, y, z) = (fixed::dot(v, c.right), -fixed::dot(v, c.up), fixed::dot(v, c.forward));
+    if c.ortho {
+        let rx = extent(it, c.right) + slack;
+        let ry = extent(it, c.up) + slack;
+        return tiles(c, [x - rx, x + rx, y - ry, y + ry], width, height);
+    }
+    let r = it.round + slack;
+    if z + r < 0 {
+        return NOWHERE;
+    }
+    if it.shape != 1 {
+        let (close, away) = (z - r, z + r);
+        if close < FRONT {
+            return all;
+        }
+        return tiles(c, [
+            div(x - r, if x < r { close } else { away }), div(x + r, if x + r > 0 { close } else { away }),
+            div(y - r, if y < r { close } else { away }), div(y + r, if y + r > 0 { close } else { away }),
+        ], width, height);
+    }
+    // At the box or in it, a ray may meet it before the cut.
+    let eye = into_local(it, v);
+    let touch = slack + mul(FRONT, ONE + c.wide + c.high);
+    if abs(eye[0]) < it.half[0] + touch && abs(eye[1]) < it.half[1] + touch && abs(eye[2]) < it.half[2] + touch {
+        return all;
+    }
+    let mut corners = [[0i64; 3]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let mut p = [x, y, z];
+        let mut k = 0;
+        while k < 3 {
+            let h = if (i >> k) & 1 == 1 { it.half[k] + slack } else { -it.half[k] - slack };
+            let a = it.axes[k];
+            p = [p[0] + mul(fixed::dot(a, c.right), h), p[1] - mul(fixed::dot(a, c.up), h), p[2] + mul(fixed::dot(a, c.forward), h)];
+            k += 1;
+        }
+        corners[i] = p;
+        i += 1;
+    }
+    let mut edge = [i64::MAX, i64::MIN, i64::MAX, i64::MIN];
+    i = 0;
+    while i < 8 {
+        let a = corners[i];
+        if a[2] >= FRONT {
+            edge = wider(edge, a);
+        }
+        let mut k = 0;
+        while k < 3 {
+            let b = corners[i | (1 << k)];
+            if (a[2] < FRONT) != (b[2] < FRONT) {
+                let (part, whole) = (FRONT - a[2], b[2] - a[2]);
+                edge = wider(edge, [a[0] + (b[0] - a[0]) * part / whole, a[1] + (b[1] - a[1]) * part / whole, FRONT]);
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    if edge[0] > edge[1] { NOWHERE } else { tiles(c, edge, width, height) }
+}
+
+fn wider(b: Span, p: V3) -> Span {
+    let (x, y) = (div(p[0], p[2]), div(p[1], p[2]));
+    [min(b[0], x), max(b[1], x), min(b[2], y), max(b[3], y)]
+}
+
+// How far an item reaches from its center along a direction.
+fn extent(it: &Item, to: V3) -> i64 {
+    if it.shape != 1 {
+        return it.round;
+    }
+    let d = into_local(it, to);
+    mul(abs(d[0]), it.half[0]) + mul(abs(d[1]), it.half[1]) + mul(abs(d[2]), it.half[2])
+}
+
+// From places on the plane at distance 1 to tiles, with two pixels more for what rounding took.
+fn tiles(c: &Camera, b: Span, width: i64, height: i64) -> Span {
+    let (left, right) = (pixel(b[0], c.wide, width) - 2, pixel(b[1], c.wide, width) + 2);
+    let (top, bottom) = (pixel(b[2], c.high, height) - 2, pixel(b[3], c.high, height) + 2);
+    if right < 0 || bottom < 0 {
+        return NOWHERE;
+    }
+    [max(left, 0) / PATCH, right / PATCH, max(top, 0) / PATCH, bottom / PATCH]
+}
+
+fn pixel(at: i64, half: i64, pixels: i64) -> i64 {
+    ((clamp(div(at, half), -4 * ONE, 4 * ONE) + ONE) * pixels / 2) >> 16
+}
+
+const CELLS: i64 = 64;
+
+// Items by where they stand as seen from the sun.
+struct Shade {
+    across: V3,
+    along: V3,
+    corner: [i64; 2],
+    cell: i64,
+    board: Board,
+}
+
+fn shade(all: &Vec<Item>, sun: V3, sort: bool) -> Shade {
+    let side = if abs(sun[1]) < ONE / 2 { [0, ONE, 0] } else { [ONE, 0, 0] };
+    let across = fixed::normal(fixed::cross(sun, side));
+    let along = fixed::cross(sun, across);
+    let mut places = Vec::with_capacity(all.len());
+    let (mut lo, mut hi) = ([i64::MAX; 2], [i64::MIN; 2]);
+    let mut i = 0;
+    while i < all.len() {
+        let c = all[i].center;
+        // An eighth for what the axes are off at the 1000 units that a shadow reaches.
+        let more = ONE / 8 + ((abs(c[0]) + abs(c[1]) + abs(c[2]) + all[i].round) >> 11);
+        let (x, y) = (fixed::dot(c, across), fixed::dot(c, along));
+        let (rx, ry) = (extent(&all[i], across) + more, extent(&all[i], along) + more);
+        let p = [x - rx, x + rx, y - ry, y + ry];
+        if !all[i].glow {
+            lo = [min(lo[0], p[0]), min(lo[1], p[2])];
+            hi = [max(hi[0], p[1]), max(hi[1], p[3])];
+        }
+        places.push(p);
+        i += 1;
+    }
+    let cell = if lo[0] > hi[0] { ONE } else { max(hi[0] - lo[0], hi[1] - lo[1]) / CELLS + 1 };
+    let mut spans = Vec::with_capacity(all.len());
+    i = 0;
+    while i < all.len() {
+        let p = places[i];
+        spans.push(if all[i].glow {
+            NOWHERE
+        } else if !sort {
+            [0, CELLS - 1, 0, CELLS - 1]
+        } else {
+            [(p[0] - lo[0]) / cell, (p[1] - lo[0]) / cell, (p[2] - lo[1]) / cell, (p[3] - lo[1]) / cell]
+        });
+        i += 1;
+    }
+    Shade { across, along, corner: lo, cell, board: board(&spans, CELLS, CELLS) }
+}
+
+impl Shade {
+    // The items that may stand between a point and the sun.
+    fn over(&self, at: V3) -> &[usize] {
+        let x = fixed::dot(at, self.across);
+        let y = fixed::dot(at, self.along);
+        if x < self.corner[0] || y < self.corner[1] {
+            return &[];
+        }
+        let (x, y) = ((x - self.corner[0]) / self.cell, (y - self.corner[1]) / self.cell);
+        if x >= CELLS || y >= CELLS { &[] } else { self.board.cell(x as usize, y as usize) }
+    }
+}
+
+// All that the pixels of one picture share.
+pub struct Scene {
+    all: Vec<Item>,
+    camera: Camera,
+    width: i64,
+    height: i64,
+    tiles: Board,
+    shade: Shade,
+    sun: V3,
+    wide: i64, // of a pixel at distance 1, or anywhere if ortho
+}
+
+pub fn scene(w: &World, bank: &Bank, width: i64, height: i64) -> Scene {
+    sorted(w, bank, width, height, true)
+}
+
+// Without `sort` every ray tries every item: slow, and the measure for what the sorted picture must be.
+pub fn sorted(w: &World, bank: &Bank, width: i64, height: i64, sort: bool) -> Scene {
+    let all = items(w, bank);
+    let camera = camera(w, width * ONE / height);
+    let s = &w.settings;
+    let sun = fixed::normal([s[SUN], s[SUN + 1], s[SUN + 2]]);
+    let mut spans = Vec::with_capacity(all.len());
+    let mut i = 0;
+    while i < all.len() {
+        spans.push(if sort { seen(&camera, &all[i], width, height) } else { [0, width / PATCH, 0, height / PATCH] });
+        i += 1;
+    }
+    let tiles = board(&spans, width / PATCH + 1, height / PATCH + 1);
+    let shade = shade(&all, sun, sort);
+    let wide = camera.high * 2 / height;
+    Scene { all, camera, width, height, tiles, shade, sun, wide }
+}
+
+// What the pixel before met and what shaded it, each plus 1, or 0.
+struct Before {
+    item: usize,
+    shade: usize,
+}
+
+fn color(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Before, o: V3, d: V3) -> V3 {
+    let hit = trace(w, bank, &scene.all, some, before.item, o, d);
+    before.item = hit.item;
     if hit.item == 0 {
         return channels(w.settings[SKY]);
     }
-    let it = &all[hit.item - 1];
+    let it = &scene.all[hit.item - 1];
     let at = fixed::along(o, d, hit.t);
     let mut base = it.color;
     if it.skin > 0 {
-        let wide = if view.ortho { view.wide } else { mul(view.wide, hit.t) };
+        let wide = if scene.camera.ortho { scene.wide } else { mul(scene.wide, hit.t) };
         let p = skin(it, bank, into_local(it, fixed::sub(at, it.center)), into_local(it, hit.n), wide);
         base = [base[0] * p[0] as i64 / 255, base[1] * p[1] as i64 / 255, base[2] * p[2] as i64 / 255];
     }
@@ -363,9 +681,10 @@ fn color(w: &World, bank: &Bank, all: &Vec<Item>, o: V3, d: V3, view: &View) -> 
     }
     let ambient = w.settings[AMBIENT];
     let mut light = ambient;
-    let facing = fixed::dot(hit.n, view.sun);
+    let facing = fixed::dot(hit.n, scene.sun);
     if facing > 0 {
-        if w.settings[SHADOWS] == 0 || !shaded(w, bank, all, fixed::along(at, hit.n, 655), view.sun) {
+        let above = fixed::along(at, hit.n, 655);
+        if w.settings[SHADOWS] == 0 || !shaded(w, bank, &scene.all, scene.shade.over(above), &mut before.shade, above, scene.sun) {
             light += mul(ONE - ambient, facing);
         }
     }
@@ -375,22 +694,19 @@ fn color(w: &World, bank: &Bank, all: &Vec<Item>, o: V3, d: V3, view: &View) -> 
 
 // Rows of RGB, top first.
 pub fn picture(w: &World, bank: &Bank, width: i64, height: i64) -> Vec<u8> {
-    rows(w, bank, width, height, 0, height)
+    rows(w, bank, &scene(w, bank, width, height), 0, height)
 }
 
 // Some rows of the picture, so that a host with threads can share the work.
-pub fn rows(w: &World, bank: &Bank, width: i64, height: i64, from: i64, to: i64) -> Vec<u8> {
-    let all = items(w, bank);
-    let c = camera(w, width * ONE / height);
-    let s = &w.settings;
-    let view = View { sun: fixed::normal([s[SUN], s[SUN + 1], s[SUN + 2]]), wide: c.high * 2 / height, ortho: c.ortho };
-    let mut out = Vec::with_capacity((width * (to - from) * 3) as usize);
+pub fn rows(w: &World, bank: &Bank, scene: &Scene, from: i64, to: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity((scene.width * (to - from) * 3) as usize);
+    let mut before = Before { item: 0, shade: 0 };
     let mut y = from;
     while y < to {
         let mut x = 0;
-        while x < width {
-            let (o, d) = ray(&c, x, y, width, height);
-            let v = color(w, bank, &all, o, d, &view);
+        while x < scene.width {
+            let (o, d) = ray(&scene.camera, x, y, scene.width, scene.height);
+            let v = color(w, bank, scene, scene.tiles.cell((x / PATCH) as usize, (y / PATCH) as usize), &mut before, o, d);
             out.push(v[0] as u8);
             out.push(v[1] as u8);
             out.push(v[2] as u8);

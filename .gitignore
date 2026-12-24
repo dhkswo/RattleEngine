@@ -1,0 +1,5 @@
+build/
+host/target/
+host/src/
+*.png
+!docs/*.png

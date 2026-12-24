@@ -43,3 +43,20 @@ rule stroll on tick #hero {
 }
 rule greet on press wave #hero { self.anim = wave; after(60, resume, self); }
 rule go_on on signal resume #hero { self.anim = walk; }
+
+// Listen: press wave, step 240, mix a.wav
+sound pluck 0.5 { out = low(saw(hz) + tri(hz * 2.01) * 0.5, 2500 * exp2(-t * 7) + 300) * exp2(-t * 6) * min((0.5 - t) * 20, 1) * 0.6; }
+sound pad 0.6 { let e = min(min(t * 12, (0.6 - t) * 8), 1); out = (tri(hz) + tri(hz * 1.006)) * 0.3 * e; }
+sound kick 0.25 { out = sine(45 + 110 * exp2(-t * 40)) * exp2(-t * 18) * 0.85; }
+sound hat 0.08 { let n = white(); out = (n - low(n, 6000)) * exp2(-t * 60) * 0.5; }
+sound step_grass 0.12 { out = low(white(), 900) * exp2(-t * 40) * 1.2; }
+sound hello 0.35 { out = square(keys(t * 2.85, 520, 780, 1040)) * min((0.35 - t) * 10, 1) * 0.25; }
+tune stroll_theme 104 {
+  pluck 0.45 "c4 . e4 g4 . e4 c5 . | a3 . c4 e4 . c4 a4 . | f3 . a3 c4 . a3 f4 . | g3 . b3 d4 . b3 g4 .";
+  pad 0.4 "c3 - - - . . . . | a2 - - - . . . . | f2 - - - . . . . | g2 - - - . . . .";
+  kick 0.7 "x . . . x . . . | x . . . x . . . | x . . . x . . . | x . . . x . x .";
+  hat 0.5 "x . x . x . x . | x . x . x . x . | x . x . x . x . | x . x . x x x x";
+}
+rule band on start { music(stroll_theme, 0.5); }
+rule steps on tick #hero when self.anim == walk && every(21) { play(step_grass, 0.6, self); }
+rule hello_too on press wave #hero { play(hello, 0.8, self); }

@@ -483,9 +483,9 @@ impl Engine {
             d.tail.int(w.plays.len() as i64);
             return Ok(());
         }
-        // The last ten minutes at most.
+        // The last two minutes at most.
         let end = w.tick * sound::PER_SECOND / rate;
-        let n = fixed::min(end, 600 * sound::PER_SECOND);
+        let n = fixed::min(end, 120 * sound::PER_SECOND);
         let mut both = Vec::with_capacity(n as usize * 2);
         while (both.len() as i64) < n * 2 {
             both.push(0);
@@ -1290,7 +1290,7 @@ fn model(w: &mut World, p: &mut Parser) -> Result<Model, Fail> {
     Ok(m)
 }
 
-// `BPM SOUND [VOLUME] "NOTES" ...`
+// `BPM { SOUND [VOLUME] "NOTES"; ... }`
 fn tune(w: &mut World, bank: &Bank, p: &mut Parser) -> Result<Sound, Fail> {
     let t = p.now();
     let bpm = literal(p)? >> 16;
@@ -1299,7 +1299,8 @@ fn tune(w: &mut World, bank: &Bank, p: &mut Parser) -> Result<Sound, Fail> {
     }
     let mut all = Vec::new();
     let mut steps = 0;
-    loop {
+    p.want(123)?;
+    while !p.take(125) {
         let t = p.now();
         let at = p.audio(w)?;
         if w.assets[at].kind != SOUND {
@@ -1312,8 +1313,8 @@ fn tune(w: &mut World, bank: &Bank, p: &mut Parser) -> Result<Sound, Fail> {
         }
         let n = sound::notes(&p.word(t), t.a, w.assets[at].slot, w.assets[at].span, fixed::min(volume, 16 * ONE), &mut all)?;
         steps = fixed::max(steps, n);
-        if p.at_end() {
-            break;
+        if !p.is(125) {
+            p.want(59)?;
         }
     }
     if steps == 0 || steps > 4 * bpm * 3 {

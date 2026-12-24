@@ -283,6 +283,49 @@ fn models_and_anims() {
     err(&mut e, "asset none a.png", "bad_name");
 }
 
+#[test]
+fn sounds_and_tunes() {
+    let mut e = Engine::new();
+    let help = good(&mut e, "help assets");
+    for word in ["sound jump", "sound pluck", "sound hit", "tune theme"] {
+        let line = help.lines().find_map(|l| l.find(word).map(|i| l[i..].to_string())).unwrap();
+        assert_eq!(good(&mut e, &line), "ok warnings=0\n", "{word}");
+    }
+    // A wave has the pitch that was asked for, and so do notes.
+    good(&mut e, "sound tone 0.25 { out = sine(hz) * 0.5; }\ntune up 240 { tone \"a4 - - - a5 - - - | x . . . a3 - - -\" }");
+    assert!(good(&mut e, "asset tone").lines().skip(1).take(14).all(|l| ["hz=439", "hz=440", "hz=441"].iter().any(|h| l.ends_with(h))));
+    let up = good(&mut e, "asset up");
+    let hz: Vec<i64> = up.lines().filter_map(|l| l.split("hz=").nth(1)).map(|n| n.parse().unwrap()).collect();
+    assert!((hz[1] - 440).abs() < 5 && (hz[5] - 880).abs() < 9 && (hz[9] - 440).abs() < 5 && (hz[13] - 220).abs() < 5, "{hz:?}");
+    // low() takes away what is high.
+    good(&mut e, "sound dull 0.3 { out = low(sine(8000), 200); }\nsound kept 0.3 { out = low(sine(50), 2000); }");
+    assert!(good(&mut e, "asset dull").starts_with("seconds=0.29999 peak=0.0"));
+    assert!(good(&mut e, "asset kept").contains("peak=0.99") || good(&mut e, "asset kept").contains("peak=1"));
+    assert!(good(&mut e, "sound no 0.1 { }").starts_with("warn it is silent"));
+    assert!(good(&mut e, "sound hard 0.1 { out = sine(hz) * 3; }").starts_with("warn clipped samples"));
+    // Played by rules, heard from the camera, and not part of the hash.
+    good(&mut e, "tags b\nworld cam=0,0,10 look=0,0,0\nspawn right #b pos=20,0,0\nrule s on start { music(theme, 0.5); music(theme, 1); }");
+    good(&mut e, "rule p on tick when tick() == 30 { play(tone, 1, @right); }\nrule q on tick when tick() == 60 { stop(theme); }\nstep 90");
+    let mix = good(&mut e, "mix");
+    assert!(mix.starts_with("play tick=1 name=theme left=0.5 right=0.5 until=60\nplay tick=30 name=tone left=0.1"), "{mix}");
+    let file = e.run(b"mix a.wav").file;
+    assert!(file.starts_with(b"RIFF") && file.len() == 44 + 90 * 22050 / 60 * 4);
+    let mut f = Engine::new();
+    feed(&mut f, &good(&mut e, "dump"));
+    assert_eq!(e.world.hash(), f.world.hash());
+    assert!(f.run(b"mix a.wav").file == file);
+    // A new version of a sound is heard in the tunes that use it.
+    let old = e.run(b"asset theme a.wav").file;
+    good(&mut e, "sound pluck 0.2 { out = tri(hz) * (0.2 - t); }");
+    assert!(e.run(b"asset theme a.wav").file != old);
+    err(&mut e, "tune t 120 { pluck \"c4 h4\"; }", "bad_syntax");
+    err(&mut e, "tune t 120 { theme \"c4\"; }", "bad_value");
+    err(&mut e, "tune t 5 { pluck \"c4\"; }", "bad_value");
+    err(&mut e, "tune t 120 { pluck \"\"; }", "bad_value");
+    err(&mut e, "rule z on tick { let q = sine(4); }", "bad_name");
+    err(&mut e, "rule z on tick { play(right, 1, 0); }", "bad_name");
+}
+
 // Random edits of real commands. Nothing may panic, and errors may not change state.
 #[test]
 fn fuzz() {

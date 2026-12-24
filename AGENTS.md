@@ -86,10 +86,14 @@ model hero {                                // parts hang on each other; all dra
 anim walk 0.7 { arm_l.pitch = sin(p * 360) * 30; arm_r.pitch = -arm_l.pitch; body.y = abs(sin(p * 360)) * 0.04; }
 spawn guide shape=model model=hero anim=walk body=kinematic size=0.7,0.8,0.4   // size is the collider
 rule stop on release right #player { self.anim = none; }                       // a change of anim fades
+sound hop 0.25 { out = square(300 + t * 1600) * (1 - t * 4) * 0.4; }           // per sample; hz and len are the note's
+sound pluck 0.5 { out = low(saw(hz), 2500) * exp2(-t * 7) * min((0.5 - t) * 20, 1); }
+tune theme 120 { pluck 0.5 "c4 . e4 . g4 . e4 ."; hop 0.2 "x . . . x . . ."; } // a word is a quarter beat
+rule band on start { music(theme, 0.5); }                                      // loops; play(hop, 1, self) plays once
 ```
 
 1. Define it. The reply counts warnings, such as copies that meet at a seam.
-2. `asset NAME` describes it in text. `asset NAME a.png` writes it for you to look at: a model from four sides, an anim in eight steps.
+2. `asset NAME` describes it in text. `asset NAME a.png` writes it for you to look at: a model from four sides, an anim in eight steps. You can't hear a sound, so read `asset NAME`: level and pitch over time. `asset NAME a.wav` and `mix a.wav` are for people.
 3. Define it again to change it. Everything that uses the name changes with it, also in a running game.
 
 `games/workshop.rw` has one of each. A program can't read entities, globals, keys or `rand`; use `noise`, `hash` and `cells`.
@@ -107,4 +111,5 @@ rule stop on release right #player { self.anim = none; }                       /
 - After `end("...")`, `step` refuses until `load`, `reset` or `raw over 0`.
 - `color` multiplies `tex`. Give `color=0xffffff` to see a texture as it was made.
 - An anim that stands on the ground should keep `lowest_point` in `asset NAME` near `at_rest`, or the feet sink or float.
-- There is no sound or networking. A model's parts are rigid: joints turn, skin doesn't bend.
+- Sounds don't change the game: `hash` ignores them. `mix` lists what was played.
+- There is no networking. A model's parts are rigid: joints turn, skin doesn't bend.

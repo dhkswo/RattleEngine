@@ -64,5 +64,7 @@ fn main() {
     load(&mut w, &text);
     ok &= case("shot 320x180, workshop, textures and a model", 250.0, 10, || run(&mut w, "shot a.png 320 180"));
     ok &= case("texture 128, 2 noises", 100.0, 10, || run(&mut w, "texture t 128 { light = noise(u * 8, v * 8, 8) + noise(u * 32, v * 32, 32); }"));
+    ok &= case("sound of 1 second, 1 wave and a filter", 100.0, 10, || run(&mut w, "sound s 1 { out = low(saw(hz), 2000) * exp2(-t * 5); }"));
+    ok &= case("tune of 32 steps, 4 instruments", 500.0, 5, || run(&mut w, "tune tn 104 { pluck \"c4 . e4 g4 . e4 c5 . a3 . c4 e4 . c4 a4 . f3 . a3 c4 . a3 f4 . g3 . b3 d4 . b3 g4 .\"; pad \"c3 - - - . . . . a2 - - - . . . .\"; kick \"x . . . x . . .\"; hat \"x . x . x . x .\" }"));
     std::process::exit(if ok { 0 } else { 1 });
 }

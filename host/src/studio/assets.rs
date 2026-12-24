@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use crate::edit::Row;
-use crate::play::Frame;
+use crate::play::{Frame, PACES, Pace};
 use crate::session::App;
 
 pub const KINDS: [(&str, &str); 5] = [("texture", "텍스처"), ("model", "모델"), ("anim", "애니메이션"), ("sound", "소리"), ("tune", "음악")];
@@ -58,6 +58,39 @@ fn wave(wav: &[u8]) -> Frame {
         }
     }
     f
+}
+
+// What the last pictures cost: ticks at the bottom, drawing above them, and a line at the time that there is.
+pub fn graph(paces: &[Pace], time: u32) -> Frame {
+    const HEIGHT: usize = 120;
+    const WIDTH: usize = PACES * 2;
+    let mut f = Frame { width: WIDTH, height: HEIGHT, bgr: [0x22u8, 0x1d, 0x1b].repeat(WIDTH * HEIGHT) };
+    let top = paces.iter().map(|p| p.ticks + p.draw).max().unwrap_or(0).max(time * 5 / 4).max(1) as usize;
+    let high = |us: u32| us as usize * (HEIGHT - 1) / top;
+    let mut dot = |x: usize, up: usize, bgr: [u8; 3]| f.bgr[((HEIGHT - 1 - up.min(HEIGHT - 1)) * WIDTH + x) * 3..][..3].copy_from_slice(&bgr);
+    for (i, p) in paces.iter().rev().take(PACES).enumerate() {
+        for up in 0..=high(p.ticks + p.draw) {
+            let color = if up <= high(p.ticks) { [0x50, 0xb0, 0x60] } else { [0xe8, 0xa0, 0x50] };
+            dot(WIDTH - 1 - i * 2, up, color);
+            dot(WIDTH - 2 - i * 2, up, color);
+        }
+    }
+    for x in (0..WIDTH).filter(|x| x % 6 < 4) {
+        dot(x, high(time), [0x40, 0x60, 0xf0]);
+    }
+    f
+}
+
+pub fn figures(paces: &[Pace], time: u32) -> String {
+    let ms = |us: u32| format!("{:.2}", us as f64 / 1000.0);
+    let line = |name: &str, of: fn(&Pace) -> u32| {
+        let sum: u64 = paces.iter().map(|p| of(p) as u64).sum();
+        format!("{name}  평균 {}ms, 가장 길 때 {}ms\n", ms((sum / paces.len() as u64) as u32), ms(paces.iter().map(of).max().unwrap_or(0)))
+    };
+    let Some(last) = paces.last() else { return "게임을 실행하면 그림 한 장마다 걸린 시간이 나옵니다.\n".into() };
+    let late = paces.iter().filter(|p| p.ticks + p.draw > time).count();
+    line("게임 계산 (초록)", |p| p.ticks) + &line("그리기 (파랑)", |p| p.draw)
+        + &format!("한 장에 쓸 수 있는 시간 (빨간 선)  {}ms\n늦은 그림  {}장 중 {late}장\n그림 높이  {}줄\n", ms(time), paces.len(), last.lines)
 }
 
 // Reads a PNG that the engine wrote: one block of the fixed code, rows without a filter, 8-bit RGB.
@@ -184,6 +217,18 @@ mod tests {
         let f = look(&mut app, "texture brick").frame;
         assert!(rgb.chunks(3).zip(f.bgr.chunks(3)).all(|(a, b)| [a[2], a[1], a[0]] == b));
         assert!(picture(b"nothing").is_none() && inflate(&[3, 0]).is_some_and(|o| o.is_empty()) && inflate(&[0xff; 9]).is_none());
+    }
+
+    #[test]
+    fn draws_the_pace() {
+        let p = |ticks, draw| Pace { ticks, draw, lines: 240 };
+        let all = [p(1000, 3000), p(2000, 18000)];
+        let f = graph(&all, 10000);
+        let blue = |x: usize| (0..f.height).filter(|y| f.bgr[(y * f.width + x) * 3] == 0xe8).count();
+        assert!(blue(f.width - 1) > 90 && blue(f.width - 3) < 30 && blue(0) == 0);
+        let text = figures(&all, 10000);
+        assert!(text.contains("평균 1.50ms, 가장 길 때 2.00ms") && text.contains("2장 중 1장"), "{text}");
+        assert!(figures(&[], 1).contains("실행하면") && graph(&[], 0).width > 0);
     }
 
     #[test]

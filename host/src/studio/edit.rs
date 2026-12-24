@@ -2,7 +2,7 @@
 // While the game stands at its start, every change goes into the .rw file, which stays the only source. While it plays,
 // changes go into the running game and are gone when it stops.
 use rattle_engine::fixed::ONE;
-use rattle_engine::lexer::{T_END, T_TEXT, depth, lex};
+use rattle_engine::lexer::{T_AT, T_END, T_NAME, T_TAG, T_TEXT, depth, lex};
 use rattle_engine::rig;
 use rattle_engine::schema::{CAM, FOV, LOOK, ORTHO, PARENT, PITCH, POS, ROLL, SHAPE_P, SIZE, VISIBLE, YAW};
 use rattle_engine::world::World;
@@ -65,6 +65,48 @@ fn put(text: &[u8], span: (usize, usize), name: &str, value: &str) -> Vec<u8> {
         }
     };
     [&text[..from], new.as_bytes(), &text[to..]].concat()
+}
+
+// The words of a spawn before its properties: where its name is, if it has one, and where they end.
+fn head(text: &[u8], span: (usize, usize)) -> (Option<(usize, usize)>, usize) {
+    let Ok(t) = lex(&text[span.0..span.1]) else { return (None, span.1) };
+    let word = |k: usize| &text[span.0 + t[k].a..span.0 + t[k].b];
+    let (mut i, mut name) = (1, None);
+    if t[i].kind == T_NAME && word(i) != b"from" && data::assigns(&t, i) == 0 {
+        name = Some((span.0 + t[i].a, span.0 + t[i].b));
+        i += 1;
+    }
+    if t[i].kind == T_NAME && word(i) == b"from" && t[i + 1].kind == T_NAME {
+        i += 2;
+    }
+    (name, span.0 + t[i - 1].b)
+}
+
+// Gives a spawn these tags and no others.
+fn tagged(text: &[u8], span: (usize, usize), tags: &[String]) -> Vec<u8> {
+    let mut new = text.to_vec();
+    let mut end = span.1;
+    for t in lex(&text[span.0..span.1]).unwrap_or_default().iter().rev().filter(|t| t.kind == T_TAG) {
+        // With the mark, and the space before it.
+        let from = span.0 + t.a - 1;
+        let from = if text[from - 1] == b' ' { from - 1 } else { from };
+        new.drain(from..span.0 + t.b);
+        end -= span.0 + t.b - from;
+    }
+    let at = head(&new, (span.0, end)).1;
+    new.splice(at..at, tags.iter().flat_map(|t| format!(" #{t}").into_bytes()));
+    new
+}
+
+// Puts another name for every `@old`.
+fn renamed(text: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut out = text.to_vec();
+    for (a, b) in commands(text).into_iter().rev() {
+        for t in lex(&text[a..b]).unwrap_or_default().iter().rev().filter(|t| t.kind == T_AT && text[a + t.a..a + t.b] == *old) {
+            out.splice(a + t.a..a + t.b, new.iter().copied());
+        }
+    }
+    out
 }
 
 fn show(b: &[u8]) -> String {
@@ -204,14 +246,23 @@ fn frame_of(w: &World, i: usize) -> ([f64; 3], [[f64; 3]; 3], [f64; 3]) {
 }
 
 // The nearest thing under a place in the picture.
-fn pick(w: &World, eye: &Eye, x: f64, y: f64) -> Option<i64> {
+fn pick(w: &World, eye: &Eye, x: f64, y: f64) -> Option<(f64, i64)> {
     let (from, along) = eye.ray(x, y);
+    hit(w, &boxes(w), from, along)
+}
+
+type Boxed = (usize, ([f64; 3], [[f64; 3]; 3], [f64; 3]));
+
+// All that can be seen.
+fn boxes(w: &World) -> Vec<Boxed> {
+    let seen = |i: &usize| !w.ents[*i].dead && w.ents[*i].p[VISIBLE] != 0 && w.ents[*i].p[SHAPE_P] != 0;
+    (0..w.ents.len()).filter(seen).map(|i| (i, frame_of(w, i))).collect()
+}
+
+fn hit(w: &World, boxes: &[Boxed], from: [f64; 3], along: [f64; 3]) -> Option<(f64, i64)> {
     let mut best: Option<(f64, i64)> = None;
-    for (i, e) in w.ents.iter().enumerate() {
-        if e.dead || e.p[VISIBLE] == 0 || e.p[SHAPE_P] == 0 {
-            continue;
-        }
-        let (at, axes, half) = frame_of(w, i);
+    for (i, (at, axes, half)) in boxes {
+        let (e, at) = (&w.ents[*i], *at);
         let d = add(from, at, -1.0);
         let hit = if e.p[SHAPE_P] >> 16 == 2 {
             let (b, c) = (dot(d, along), dot(d, d) - half[0] * half[0]);
@@ -239,12 +290,17 @@ fn pick(w: &World, eye: &Eye, x: f64, y: f64) -> Option<i64> {
             best = Some((t, e.id));
         }
     }
-    best.map(|b| b.1)
+    best
 }
 
 // ---- drawing over the picture ----
 
 fn line(f: &mut Frame, a: (f64, f64), b: (f64, f64), rgb: [u8; 3], thick: i64) {
+    mixed(f, a, b, rgb, thick, 1.0);
+}
+
+// `much` of the color, and the rest of what is there.
+fn mixed(f: &mut Frame, a: (f64, f64), b: (f64, f64), rgb: [u8; 3], thick: i64, much: f64) {
     let (w, h) = (f.width as f64, f.height as f64);
     let (a, b) = ((a.0 * w, a.1 * h), (b.0 * w, b.1 * h));
     let n = (b.0 - a.0).abs().max((b.1 - a.1).abs()).ceil().max(1.0);
@@ -259,7 +315,43 @@ fn line(f: &mut Frame, a: (f64, f64), b: (f64, f64), rgb: [u8; 3], thick: i64) {
             let (x, y) = (x + dx - thick / 2, y + dy - thick / 2);
             if x >= 0 && y >= 0 && x < f.width as i64 && y < f.height as i64 {
                 let at = y as usize * stride + x as usize * 3;
-                f.bgr[at..at + 3].copy_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+                for (k, c) in f.bgr[at..at + 3].iter_mut().enumerate() {
+                    *c = (rgb[2 - k] as f64 * much + *c as f64 * (1.0 - much)) as u8;
+                }
+            }
+        }
+    }
+}
+
+// Lines a unit apart on the ground, or ten if the eye is far, where nothing stands before them.
+fn grid(w: &World, eye: &Eye, view: &View, frame: &mut Frame) {
+    const HALF: i64 = 10;
+    let step = if view.far.max(view.ortho) > 40.0 { 10.0 } else { 1.0 };
+    let mid = [(view.target[0] / step).round() * step, 0.0, (view.target[2] / step).round() * step];
+    let boxes = boxes(w);
+    let free = |p: [f64; 3]| {
+        let d = add(p, eye.at, -1.0);
+        let (from, along, far) = if eye.ortho {
+            let deep = dot(d, eye.forward);
+            (add(p, eye.forward, -deep), eye.forward, deep)
+        } else {
+            (eye.at, unit(d), dot(d, d).sqrt())
+        };
+        hit(w, &boxes, from, along).is_none_or(|h| h.0 > far - 0.05 - far * 0.002)
+    };
+    for (one, other) in [(0, 2), (2, 0)] {
+        for i in -HALF..=HALF {
+            let mut old = None;
+            for j in -HALF * 2..=HALF * 2 {
+                let mut p = mid;
+                p[one] += i as f64 * step;
+                p[other] += j as f64 * step / 2.0;
+                let place = if free(p) { eye.place(p) } else { None };
+                if let (Some(a), Some(b)) = (old, place) {
+                    let main = (p[one] / step).round() as i64 % 10 == 0;
+                    mixed(frame, a, b, [255; 3], 1, if main { 0.45 } else { 0.18 });
+                }
+                old = place;
             }
         }
     }
@@ -282,13 +374,17 @@ pub enum Tool {
 #[derive(Clone, Debug)]
 pub enum Edit {
     Select(String),
+    Also(String),   // one more thing, or one less
+    Mark(f64, f64), // the same with the mouse
     Set(String, String), // of what is selected
     Tool(Tool),
     Snap(bool),
+    Grid(bool),
     Focus,
     GameCamera,
     Add(String), // box, ball, floor, or a prefab's name
     Use(String), // an asset, as `KIND NAME`, by what is selected
+    Drop(String, f64, f64), // an asset, or a prefab as `p:NAME`, let go over the picture
     Copy,
     Remove,
     Undo,
@@ -321,6 +417,7 @@ pub struct PropRow {
 pub struct Scene {
     pub rows: Vec<Row>,
     pub selected: String,
+    pub marked: Vec<String>, // all that are chosen, with it
     pub title: String,
     pub props: Vec<PropRow>,
     pub prefabs: Vec<String>,
@@ -330,6 +427,7 @@ pub struct Scene {
     pub redo: bool,
     pub tool: Tool,
     pub snap: bool,
+    pub grid: bool,
     pub free: bool, // the view isn't the game's camera
     pub note: String, // the last thing that went wrong, or was done
 }
@@ -343,19 +441,21 @@ struct Change {
 struct Pull {
     axis: usize,
     start: f64,       // along the axis, or across the picture
-    was: Vec<i64>,    // the entity's properties before
+    was: Vec<(usize, Vec<i64>)>, // where the entities are and their properties before, the one with the handles first
     moved: bool,
 }
 
 // All that a picture shows of the editor.
-pub type Looks = (Option<View>, String, Tool, bool);
+pub type Looks = (Option<View>, String, Vec<i64>, Tool, bool, bool);
 
 #[derive(Default)]
 pub struct Editor {
     pub playing: bool,
     pub selected: String,
+    also: Vec<i64>, // more things, if `selected` is one
     pub tool: Tool,
     pub snap: bool,
+    pub no_grid: bool,
     pub view: Option<View>,
     pub note: String,
     pub stale: bool, // someone else has changed the file
@@ -374,6 +474,7 @@ const GROUPS: [(&str, &[&str]); 4] = [
     ("물리", &["body", "mass", "vel", "bounce", "friction", "grav", "drag", "sensor", "layer", "mask"]),
     ("연결", &["parent", "off", "player", "ttl"]),
 ];
+const LIVE: &str = "실행 중인 게임에만 바꿨습니다. 편집으로 돌아가면 사라집니다.";
 const HIDDEN: [&str; 8] = ["phase", "shown", "back", "back_phase", "mix", "ground", "id", "age"];
 
 // `pos.x=1 pos.y=2 pos.z=3 yaw=0` as pos=1,2,3 and yaw=0.
@@ -404,11 +505,61 @@ fn triple(v: [f64; 3]) -> String {
 
 impl Editor {
     pub fn looks(&self) -> Looks {
-        (self.view.filter(|_| !self.playing), self.selected.clone(), self.tool, self.pull.is_some())
+        (self.view.filter(|_| !self.playing), self.selected.clone(), self.also.clone(), self.tool, self.pull.is_some(), self.no_grid || self.playing)
     }
 
     fn id(&self) -> i64 {
         self.selected.strip_prefix('e').and_then(|n| n.parse().ok()).unwrap_or(0)
+    }
+
+    fn choose(&mut self, key: String) {
+        self.selected = key;
+        self.also.clear();
+    }
+
+    // Adds a thing to those that are chosen, or takes it out.
+    fn toggle(&mut self, id: i64) {
+        if id == self.id() {
+            self.selected = self.also.pop().map_or(String::new(), |i| format!("e{i}"));
+        } else if let Some(at) = self.also.iter().position(|a| *a == id) {
+            self.also.remove(at);
+        } else {
+            if self.id() > 0 {
+                self.also.push(self.id());
+            }
+            self.selected = format!("e{id}");
+        }
+    }
+
+    // All that are chosen, the one with the handles first.
+    fn ids(&self) -> Vec<i64> {
+        if self.id() > 0 { [&[self.id()], &self.also[..]].concat() } else { Vec::new() }
+    }
+
+    // Their commands in the file, the last first, so that a change leaves the places of the rest as they are.
+    fn spans(&mut self) -> Option<Vec<Spawn>> {
+        let ids = self.ids();
+        let mut out: Vec<Spawn> = self.spawns.iter().filter(|s| ids.contains(&s.0)).copied().collect();
+        out.reverse();
+        if out.is_empty() || out.len() < ids.len() {
+            self.note = if ids.is_empty() { "먼저 물체를 고르세요." } else { "게임 파일에 없는 물체가 있습니다. Custom 폴더나 규칙이 만든 것입니다." }.into();
+            return None;
+        }
+        Some(out)
+    }
+
+    // Writes values for each of those that are chosen.
+    fn write_all(&mut self, values: impl Fn(i64) -> Vec<(String, String)>) -> bool {
+        let Some(spans) = self.spans() else { return false };
+        let mut new = self.text.clone();
+        for (id, a, mut b) in spans {
+            for (name, value) in values(id) {
+                let next = put(&new, (a, b), &name, &value);
+                b = b + next.len() - new.len();
+                new = next;
+            }
+        }
+        self.write(new)
     }
 
     fn index(&self, w: &World) -> Option<usize> {
@@ -423,14 +574,15 @@ impl Editor {
             if self.path != app.game {
                 if !self.path.is_empty() {
                     self.view = None;
-                    self.selected.clear();
+                    self.choose(String::new());
                 }
             } else if !self.text.is_empty() {
                 // Someone else wrote it. An id may now be another thing.
                 self.stale = true;
-                let line = |list: &[Spawn], text: &[u8]| list.iter().find(|s| s.0 == self.id()).map(|s| text[s.1..s.2].to_vec());
-                if self.id() > 0 && !self.playing && line(&self.spawns, &self.text) != line(&new, &text) {
-                    self.selected.clear();
+                let line = |list: &[Spawn], text: &[u8], id: i64| list.iter().find(|s| s.0 == id).map(|s| text[s.1..s.2].to_vec());
+                let same = |id: &i64| line(&self.spawns, &self.text, *id) == line(&new, &text, *id);
+                if !self.playing && !self.ids().iter().all(same) {
+                    self.choose(String::new());
                 }
             }
             self.spawns = new;
@@ -490,33 +642,47 @@ impl Editor {
     // Sets a property of what is selected. True if the game has to be opened again.
     fn set(&mut self, app: &mut App, name: &str, value: &str) -> bool {
         self.note.clear();
+        if self.id() > 0 && matches!(name, "name" | "tags") {
+            return self.call(app, name, value.trim());
+        }
         // It has to stay one value: `1 mass=2` would say more.
         let alone = matches!(&data::fields(format!("spawn x v={value}").as_bytes())[..], [f] if f.value == value.trim());
         if !alone || value.contains(['\n', '\r', '{', '}', ';']) || value.contains("//") {
             self.note = "값을 한 줄로 적어 주세요.".into();
             return false;
         }
+        let each = self.id() > 0;
+        let values = if each { self.each(app, name, value) } else { Vec::new() };
+        if self.playing && each {
+            let ok = values.iter().all(|(id, v)| {
+                let r = app.run(format!("do @{id}.{name} = {v};").as_bytes());
+                if !r.ok {
+                    self.note = show(&r.text);
+                }
+                r.ok
+            });
+            if ok {
+                self.note = LIVE.into();
+            }
+            return false;
+        }
         if self.playing {
             let what = match self.selected.as_str() {
                 "world" => format!("world {name}={value}"),
                 "global" => format!("do ${name} = {value};"),
-                _ if self.id() > 0 => format!("do @{}.{name} = {value};", self.id()),
                 _ => {
                     self.note = "실행 중에는 바꿀 수 없습니다. 편집으로 돌아가서 바꿔 주세요.".into();
                     return false;
                 }
             };
             let r = app.run(what.as_bytes());
-            self.note = if r.ok { "실행 중인 게임에만 바꿨습니다. 편집으로 돌아가면 사라집니다.".into() } else { show(&r.text) };
+            self.note = if r.ok { LIVE.into() } else { show(&r.text) };
             return false;
         }
         self.read(app);
-        if self.id() > 0 {
-            let Some(span) = self.span() else {
-                self.note = "이 물체는 게임 파일에 없습니다. Custom 폴더나 규칙이 만든 것입니다.".into();
-                return false;
-            };
-            return self.write(put(&self.text, span, name, value));
+        if each {
+            let of = |id| values.iter().filter(|v| v.0 == id).map(|v| (name.to_string(), v.1.clone())).collect();
+            return self.write_all(of);
         }
         let field = self.fields().into_iter().rfind(|f| f.name == name);
         let new = match field {
@@ -541,6 +707,76 @@ impl Editor {
         self.write(new)
     }
 
+    // What each of the chosen things gets. If they are several, only the parts of `x,y,z` that the person changed are for the others.
+    fn each(&self, app: &mut App, name: &str, value: &str) -> Vec<(i64, String)> {
+        let value = value.trim();
+        let mut now = |id: i64| -> Vec<String> {
+            let all = pairs(&show(&app.engine.peek(format!("get @{id}").as_bytes()).text));
+            all.iter().find(|a| a.0 == name).map(|a| a.1.split(',').map(String::from).collect()).unwrap_or_default()
+        };
+        let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+        let old = if self.also.is_empty() || parts.len() != 3 { Vec::new() } else { now(self.id()) };
+        self.ids().into_iter().map(|id| {
+            if id == self.id() || old.len() != 3 {
+                return (id, value.to_string());
+            }
+            let own = now(id);
+            let new: Vec<&str> = (0..3).map(|k| if parts[k] == old[k] { &own[k][..] } else { parts[k] }).collect();
+            (id, new.join(","))
+        }).collect()
+    }
+
+    // Another name for a thing, also where the file speaks of it, or other tags for all that are chosen.
+    fn call(&mut self, app: &mut App, what: &str, value: &str) -> bool {
+        if self.playing {
+            self.note = "이름과 태그는 편집으로 돌아가서 바꿔 주세요.".into();
+            return false;
+        }
+        self.read(app);
+        let word = |t: &str| t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') && t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        let tags: Vec<String> = value.split([' ', ',']).map(|t| t.trim_start_matches('#').to_string()).filter(|t| !t.is_empty()).collect();
+        if if what == "name" { !word(value) } else { !tags.iter().all(|t| word(t)) } {
+            self.note = "영문자, 숫자, 밑줄로 적고 숫자로 시작하지 않아야 합니다.".into();
+            return false;
+        }
+        let Some(mut spans) = self.spans() else { return false };
+        let mut new = self.text.clone();
+        if what == "tags" {
+            let w = &app.engine.world;
+            let mut stays = false;
+            for (id, a, b) in spans {
+                // What the prefab gives isn't written again, and can't be taken away here.
+                let given = usize::try_from(w.index(id)).ok().map_or(Vec::new(), |i| given(w, i));
+                stays |= given.iter().any(|g| !tags.contains(g));
+                let own: Vec<String> = tags.iter().filter(|t| !given.contains(t)).cloned().collect();
+                new = tagged(&new, (a, b), &own);
+            }
+            let ok = self.write(new);
+            if stays {
+                self.note = "원형이 주는 태그는 원형에서만 뺄 수 있습니다.".into();
+            }
+            return ok;
+        }
+        spans.retain(|s| s.0 == self.id());
+        let (_, a, b) = spans[0];
+        if app.engine.world.named(value.as_bytes()) != 0 {
+            self.note = format!("{value}라는 물체가 이미 있습니다.");
+            return false;
+        }
+        match head(&new, (a, b)).0 {
+            Some((from, to)) => {
+                let old = new[from..to].to_vec();
+                new.splice(from..to, value.bytes());
+                new = renamed(&new, &old, value.as_bytes());
+            }
+            None => {
+                let at = a + new[a..b].windows(5).position(|w| w == b"spawn").unwrap_or(0) + 5;
+                new.splice(at..at, format!(" {value}").into_bytes());
+            }
+        }
+        self.write(new)
+    }
+
     // The values in the file that belong to what is selected, if that isn't an entity.
     fn fields(&self) -> Vec<Field> {
         let (kind, owner) = match self.selected.as_str() {
@@ -552,10 +788,10 @@ impl Editor {
         data::fields(&self.text).into_iter().filter(|f| f.kind == kind && f.owner == owner).collect()
     }
 
-    fn free_name(&self, w: &World, base: &str) -> String {
+    fn free_name(&self, w: &World, base: &str, more: &str) -> String {
         let base = base.trim_end_matches(|c: char| c.is_ascii_digit());
         let base = if base.is_empty() { "thing" } else { base };
-        (1..).map(|n| format!("{base}{n}")).find(|n| w.named(n.as_bytes()) == 0 && !show(&self.text).contains(&format!(" {n} "))).unwrap()
+        (1..).map(|n| format!("{base}{n}")).find(|n| w.named(n.as_bytes()) == 0 && !show(&self.text).contains(&format!(" {n} ")) && !more.contains(&format!(" {n} "))).unwrap()
     }
 
     fn insert(&mut self, line: &str, id: i64) -> bool {
@@ -567,7 +803,7 @@ impl Editor {
         };
         let ok = self.write(new);
         if ok {
-            self.selected = format!("e{id}");
+            self.choose(format!("e{id}"));
         }
         ok
     }
@@ -577,9 +813,20 @@ impl Editor {
         let next = app.engine.world.ents.last().map_or(0, |e| e.id) + 1;
         match edit {
             Edit::Select(key) => {
-                self.selected = key;
+                self.choose(key);
                 self.note.clear();
             }
+            Edit::Also(key) => match key.strip_prefix('e').and_then(|n| n.parse().ok()) {
+                Some(id) => self.toggle(id),
+                None => self.choose(key),
+            },
+            Edit::Mark(x, y) => {
+                let eye = self.eye(app, aspect);
+                if let Some((_, id)) = pick(&app.engine.world, &eye, x, y) {
+                    self.toggle(id);
+                }
+            }
+            Edit::Grid(on) => self.no_grid = !on,
             Edit::Set(name, value) => return self.set(app, &name, &value),
             Edit::Tool(t) => self.tool = t,
             Edit::Snap(on) => self.snap = on,
@@ -609,7 +856,7 @@ impl Editor {
             Edit::Down(x, y) => self.down(app, aspect, x, y),
             Edit::Drag(x, y) => self.drag(app, aspect, x, y),
             Edit::Up => return self.up(app),
-            Edit::Undo | Edit::Redo | Edit::Add(_) | Edit::Copy | Edit::Remove if self.playing => {
+            Edit::Undo | Edit::Redo | Edit::Add(_) | Edit::Drop(..) | Edit::Copy | Edit::Remove if self.playing => {
                 self.note = "실행 중에는 파일을 바꾸지 않습니다. 편집으로 돌아가서 해 주세요.".into();
             }
             Edit::Undo | Edit::Redo => {
@@ -625,10 +872,10 @@ impl Editor {
                 let target = self.view.unwrap_or_else(|| View::of(&app.engine.world)).target.map(f64::round);
                 let w = &app.engine.world;
                 let line = match what.as_str() {
-                    "box" => format!("spawn {} body=static pos={}", self.free_name(w, "box"), triple(add(target, AXIS[1], 0.5))),
-                    "ball" => format!("spawn {} body=dynamic shape=sphere pos={}", self.free_name(w, "ball"), triple(add(target, AXIS[1], 0.5))),
-                    "floor" => format!("spawn {} body=static pos={} size=10,1,10", self.free_name(w, "floor"), triple(add(target, AXIS[1], -0.5))),
-                    prefab => format!("spawn {} from {prefab} pos={}", self.free_name(w, prefab), triple(add(target, AXIS[1], 0.5))),
+                    "box" => format!("spawn {} body=static pos={}", self.free_name(w, "box", ""), triple(add(target, AXIS[1], 0.5))),
+                    "ball" => format!("spawn {} body=dynamic shape=sphere pos={}", self.free_name(w, "ball", ""), triple(add(target, AXIS[1], 0.5))),
+                    "floor" => format!("spawn {} body=static pos={} size=10,1,10", self.free_name(w, "floor", ""), triple(add(target, AXIS[1], -0.5))),
+                    prefab => format!("spawn {} from {prefab} pos={}", self.free_name(w, prefab, ""), triple(add(target, AXIS[1], 0.5))),
                 };
                 return self.insert(&line, next);
             }
@@ -651,47 +898,77 @@ impl Editor {
                     return false;
                 }
                 self.read(app);
-                let Some((a, mut b)) = self.span() else {
-                    self.note = "이 물체는 게임 파일에 없습니다. Custom 폴더나 규칙이 만든 것입니다.".into();
-                    return false;
+                let values: Vec<(String, String)> = values.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+                return self.write_all(|_| values.clone());
+            }
+            Edit::Drop(key, x, y) => {
+                self.read(app);
+                let eye = self.eye(app, aspect);
+                let (from, along) = eye.ray(x, y);
+                let under = pick(&app.engine.world, &eye, x, y);
+                let name = key.strip_prefix("p:").or(key.strip_prefix("model "));
+                let Some(name) = name else {
+                    let Some((_, id)) = under else {
+                        self.note = "물체 위에 놓아 주세요.".into();
+                        return false;
+                    };
+                    self.choose(format!("e{id}"));
+                    return self.edit(app, Edit::Use(key), aspect);
                 };
-                let mut new = self.text.clone();
-                for (n, v) in values {
-                    let next = put(&new, (a, b), n, v);
-                    b = b + next.len() - new.len();
-                    new = next;
+                // On what is there, or on the ground, or before the eye.
+                let ground = Some(-from[1] / along[1]).filter(|t| *t > 0.0 && *t < 500.0);
+                let mut at = add(from, along, under.map(|u| u.0).or(ground).unwrap_or(10.0));
+                if self.snap {
+                    at = [(at[0] * 4.0).round() / 4.0, at[1], (at[2] * 4.0).round() / 4.0];
                 }
-                return self.write(new);
+                let e = &mut app.engine;
+                let line = if key.starts_with("p:") {
+                    let high = e.world.prefabs.iter().find(|p| p.name == name.as_bytes()).map_or(1.0, |p| real(p.p[SIZE + 1]));
+                    format!("spawn {} from {name} pos={}", self.free_name(&e.world, name, ""), triple(add(at, AXIS[1], high / 2.0)))
+                } else {
+                    let Some(slot) = e.world.assets.iter().find(|a| a.name == name.as_bytes()).map(|a| a.slot) else { return false };
+                    let m = &e.bank.models[slot];
+                    let Ok(all) = rig::stand(&mut e.world, m, None, 0) else { return false };
+                    let (lo, hi) = rig::bounds(m, &all);
+                    let size = [0, 1, 2].map(|k| real(hi[k] - lo[k]).max(0.05));
+                    let pos = triple(add(at, AXIS[1], -real(lo[1])));
+                    format!("spawn {} shape=model model={name} body=static pos={pos} size={} color=0xffffff", self.free_name(&e.world, name, ""), triple(size))
+                };
+                return self.insert(&line, next);
             }
             Edit::Copy => {
                 self.read(app);
-                let (Some(span), Some(i)) = (self.span(), self.index(&app.engine.world)) else {
-                    self.note = "복제할 물체를 먼저 고르세요. 게임 파일에 있는 물체만 됩니다.".into();
-                    return false;
-                };
-                let e = &app.engine.world.ents[i];
-                let end = tail(&self.text, span);
-                let mut line = self.text[span.0..end].to_vec();
-                if !e.name.is_empty() {
-                    // The name is the first word after `spawn`.
-                    let from = line.windows(e.name.len()).position(|n| n == &e.name[..]).unwrap_or(0);
-                    let name = self.free_name(&app.engine.world, &show(&e.name));
-                    line.splice(from..from + e.name.len(), name.into_bytes());
+                let Some(mut spans) = self.spans() else { return false };
+                spans.reverse();
+                let w = &app.engine.world;
+                let mut lines = String::new();
+                for (id, a, b) in &spans {
+                    let Ok(i) = usize::try_from(w.index(*id)) else { return false };
+                    let e = &w.ents[i];
+                    let mut line = self.text[*a..tail(&self.text, (*a, *b))].to_vec();
+                    if let Some((from, to)) = head(&line, (0, line.len())).0 {
+                        line.splice(from..to, self.free_name(w, &show(&e.name), &lines).into_bytes());
+                    }
+                    let (what, at) = if e.p[PARENT] != 0 { ("off", rattle_engine::schema::OFF) } else { ("pos", POS) };
+                    let whole = (0, line.len());
+                    lines += if lines.is_empty() { "" } else { "\n" };
+                    lines += &show(&put(&line, whole, what, &triple(add(three(&e.p[at..]), AXIS[0], 1.0))));
                 }
-                let (what, at) = if e.p[PARENT] != 0 { ("off", rattle_engine::schema::OFF) } else { ("pos", POS) };
-                let to = triple(add(three(&e.p[at..]), AXIS[0], 1.0));
-                let whole = (0, line.len());
-                return self.insert(&show(&put(&line, whole, what, &to)), next);
+                let ok = self.insert(&lines, next);
+                if ok {
+                    self.also = (next + 1..next + spans.len() as i64).collect();
+                }
+                return ok;
             }
             Edit::Remove => {
                 self.read(app);
-                let Some((a, b)) = self.span() else {
-                    self.note = "지울 물체를 먼저 고르세요. 게임 파일에 있는 물체만 됩니다.".into();
-                    return false;
-                };
-                let new = [&self.text[..a], &self.text[(b + 1).min(self.text.len())..]].concat();
+                let Some(spans) = self.spans() else { return false };
+                let mut new = self.text.clone();
+                for (_, a, b) in spans {
+                    new.drain(a..(b + 1).min(new.len()));
+                }
                 if self.write(new) {
-                    self.selected.clear();
+                    self.choose(String::new());
                     return true;
                 }
                 if !self.note.is_empty() {
@@ -749,38 +1026,35 @@ impl Editor {
             }
             if let Some(axis) = best.1 {
                 let start = if self.tool == Tool::Turn { x * aspect - y } else { along(&eye, at, axis, x, y) };
-                self.pull = Some(Pull { axis, start, was: w.ents[i].p.clone(), moved: false });
+                let was = self.ids().into_iter().filter_map(|id| usize::try_from(w.index(id)).ok()).map(|i| (i, w.ents[i].p.clone())).collect();
+                self.pull = Some(Pull { axis, start, was, moved: false });
                 return;
             }
         }
-        self.selected = pick(w, &eye, x, y).map_or(String::new(), |id| format!("e{id}"));
+        self.choose(pick(w, &eye, x, y).map_or(String::new(), |(_, id)| format!("e{id}")));
     }
 
     fn drag(&mut self, app: &mut App, aspect: f64, x: f64, y: f64) {
         let eye = self.eye(app, aspect);
         let w = &mut app.engine.world;
-        let Some(i) = self.index(w) else { return };
         let Some(pull) = &mut self.pull else { return };
-        let (axis, was) = (pull.axis, &pull.was);
-        let at = three(&was[POS..]);
+        let Some((_, first)) = pull.was.first() else { return };
+        let (axis, at) = (pull.axis, three(&first[POS..]));
         let round = |v: f64, step: f64| if self.snap { (v / step).round() * step } else { v };
         pull.moved = true;
-        let p = &mut w.ents[i].p;
-        match self.tool {
-            Tool::Move => p[POS + axis] = fixed(round(at[axis] + along(&eye, at, axis, x, y) - pull.start, 0.25)),
-            Tool::Size => {
-                let more = (along(&eye, at, axis, x, y) - pull.start) * 2.0;
-                let new = |k: usize| fixed(round(real(was[SIZE + k]) + more, 0.25).max(0.05));
-                if was[SHAPE_P] >> 16 == 2 {
-                    let all = new(0);
-                    p[SIZE..SIZE + 3].fill(all);
-                } else {
-                    p[SIZE + axis] = new(axis);
-                }
-            }
-            _ => {
-                let k = [PITCH, YAW, ROLL][axis];
-                p[k] = fixed(round(real(was[k]) + (x * aspect - y - pull.start) * 180.0, 15.0));
+        // The first one goes to its place, and the others as far as it went.
+        let by = match self.tool {
+            Tool::Move => round(at[axis] + along(&eye, at, axis, x, y) - pull.start, 0.25) - at[axis],
+            Tool::Size => round(real(first[SIZE + axis]) + (along(&eye, at, axis, x, y) - pull.start) * 2.0, 0.25) - real(first[SIZE + axis]),
+            _ => round(real(first[[PITCH, YAW, ROLL][axis]]) + (x * aspect - y - pull.start) * 180.0, 15.0) - real(first[[PITCH, YAW, ROLL][axis]]),
+        };
+        for (i, was) in &pull.was {
+            let p = &mut w.ents[*i].p;
+            match self.tool {
+                Tool::Move => p[POS + axis] = fixed(real(was[POS + axis]) + by),
+                Tool::Size if was[SHAPE_P] >> 16 == 2 => p[SIZE..SIZE + 3].fill(fixed((real(was[SIZE]) + by).max(0.05))),
+                Tool::Size => p[SIZE + axis] = fixed((real(was[SIZE + axis]) + by).max(0.05)),
+                _ => p[[PITCH, YAW, ROLL][axis]] = fixed(real(was[[PITCH, YAW, ROLL][axis]]) + by),
             }
         }
     }
@@ -788,42 +1062,57 @@ impl Editor {
     // Lets go: what was dragged goes into the file.
     fn up(&mut self, app: &mut App) -> bool {
         let Some(pull) = self.pull.take() else { return false };
-        let Some(i) = self.index(&app.engine.world) else { return false };
         if !pull.moved {
             return false;
         }
-        let p = app.engine.world.ents[i].p.clone();
-        let (name, value) = match self.tool {
-            // A child keeps its place by its offset, not by its position.
-            Tool::Move if p[PARENT] != 0 => {
-                app.engine.world.ents[i].p = pull.was;
-                self.note = "부모가 있는 물체는 속성 창의 off로 옮깁니다.".into();
-                return false;
-            }
-            Tool::Move => ("pos", triple(three(&p[POS..]))),
-            Tool::Size => ("size", triple(three(&p[SIZE..]))),
-            _ => (["pitch", "yaw", "roll"][pull.axis], number(real(p[[PITCH, YAW, ROLL][pull.axis]]))),
-        };
-        let ok = self.set(app, name, &value);
-        if !ok {
-            app.engine.world.ents[i].p = pull.was;
+        let ents = &mut app.engine.world.ents;
+        // A child keeps its place by its offset, not by its position.
+        let child = self.tool == Tool::Move && pull.was.iter().any(|(i, _)| ents[*i].p[PARENT] != 0);
+        let mut values: Vec<(i64, (String, String))> = Vec::new();
+        for (i, _) in &pull.was {
+            let p = &ents[*i].p;
+            let turn = [PITCH, YAW, ROLL][pull.axis];
+            let (name, value) = match self.tool {
+                Tool::Move => ("pos", triple(three(&p[POS..]))),
+                Tool::Size => ("size", triple(three(&p[SIZE..]))),
+                _ => (["pitch", "yaw", "roll"][pull.axis], number(real(p[turn]))),
+            };
+            values.push((ents[*i].id, (name.into(), value)));
         }
-        ok
+        if child {
+            self.note = "부모가 있는 물체는 속성 창의 off로 옮깁니다.".into();
+        } else {
+            self.read(app);
+            if self.write_all(|id| values.iter().filter(|v| v.0 == id).map(|v| v.1.clone()).collect()) {
+                return true;
+            }
+        }
+        for (i, was) in pull.was {
+            app.engine.world.ents[i].p = was;
+        }
+        false
     }
 
     // ---- what the windows show ----
 
     // The box around what is selected, and the handles of the tool. The world is seen as the picture was drawn.
     pub fn paint(&self, w: &World, frame: &mut Frame) {
-        let Some(i) = self.index(w) else { return };
         let eye = Eye::of(w, frame.width as f64 / frame.height as f64);
-        let (at, axes, half) = frame_of(w, i);
-        let corner = |n: usize| (0..3).fold(at, |p, k| add(p, axes[k], if n >> k & 1 == 1 { half[k] } else { -half[k] }));
-        for (a, b) in (0..8).flat_map(|n| (0..3).map(move |k| (n, n | 1 << k))).filter(|(a, b)| a != b) {
-            if let (Some(a), Some(b)) = (eye.place(corner(a)), eye.place(corner(b))) {
-                line(frame, a, b, [255, 170, 40], 1);
+        if !self.no_grid && !self.playing {
+            grid(w, &eye, &View::of(w), frame);
+        }
+        let Some(i) = self.index(w) else { return };
+        for id in self.ids().into_iter().rev() {
+            let Ok(k) = usize::try_from(w.index(id)) else { continue };
+            let (at, axes, half) = frame_of(w, k);
+            let corner = |n: usize| (0..3).fold(at, |p, k| add(p, axes[k], if n >> k & 1 == 1 { half[k] } else { -half[k] }));
+            for (a, b) in (0..8).flat_map(|n| (0..3).map(move |k| (n, n | 1 << k))).filter(|(a, b)| a != b) {
+                if let (Some(a), Some(b)) = (eye.place(corner(a)), eye.place(corner(b))) {
+                    line(frame, a, b, if k == i { [255, 170, 40] } else { [255, 225, 150] }, 1);
+                }
             }
         }
+        let at = three(&w.ents[i].p[POS..]);
         if self.tool == Tool::Select || self.playing {
             return;
         }
@@ -853,8 +1142,10 @@ impl Editor {
 
     pub fn scene(&mut self, app: &mut App) -> Scene {
         self.read(app);
-        if self.id() > 0 && self.index(&app.engine.world).is_none() {
-            self.selected.clear();
+        let there = |id: i64| app.engine.world.index(id) >= 0;
+        self.also.retain(|id| there(*id));
+        if self.id() > 0 && !there(self.id()) {
+            self.choose(String::new());
         }
         let w = &app.engine.world;
         let row = |key: &str, label: &str, depth| Row { key: key.into(), label: label.into(), depth };
@@ -885,9 +1176,11 @@ impl Editor {
         }
         below(w, &order, 0, 1, &mut rows);
         let title = rows.iter().find(|r| r.key == self.selected && !r.key.is_empty()).map(|r| r.label.clone()).unwrap_or_default();
+        let title = if self.also.is_empty() { title } else { format!("{title} 외 {}개", self.also.len()) };
+        let marked = if self.id() > 0 { self.ids().iter().map(|i| format!("e{i}")).collect() } else { vec![self.selected.clone()] };
         let props = self.props(app);
         Scene {
-            rows, title, props, prefabs, assets: crate::assets::rows(app), selected: self.selected.clone(), playing: self.playing, undo: self.done > 0, redo: self.done < self.changes.len(),
+            rows, marked, grid: !self.no_grid, title, props, prefabs, assets: crate::assets::rows(app), selected: self.selected.clone(), playing: self.playing, undo: self.done > 0, redo: self.done < self.changes.len(),
             tool: self.tool, snap: self.snap, free: self.view.is_some() && !self.playing, note: self.note.clone(),
         }
     }
@@ -898,7 +1191,13 @@ impl Editor {
             let own: Vec<String> = self.span().map(|(a, b)| data::fields(&self.text[a..b])).unwrap_or_default().into_iter()
                 .map(|f| f.name.split('.').next().unwrap_or_default().to_string()).collect();
             let all = pairs(&show(&app.engine.peek(format!("get @{}", self.id()).as_bytes()).text));
+            let w = &app.engine.world;
             let mut out = Vec::new();
+            if let Some(i) = self.index(w) {
+                out.push(plain("이름", "name".into(), show(&w.ents[i].name), !w.ents[i].name.is_empty()));
+                let tags = tags_of(w, w.ents[i].tags);
+                out.push(plain("이름", "tags".into(), tags.join(" "), tags.len() > given(w, i).len()));
+            }
             for (group, names) in GROUPS {
                 for name in names {
                     if let Some((n, v)) = all.iter().find(|a| a.0 == *name) {
@@ -925,6 +1224,15 @@ impl Editor {
         let group = if self.selected.starts_with("p:") { "원형에 적힌 값" } else { "파일에 적힌 값" };
         if self.selected.is_empty() { Vec::new() } else { fields.into_iter().map(|f| plain(group, f.name, f.value, true)).collect() }
     }
+}
+
+fn tags_of(w: &World, tags: u64) -> Vec<String> {
+    (0..w.tags.len()).filter(|t| tags >> t & 1 == 1).map(|t| show(&w.tags[t])).collect()
+}
+
+// The tags that a thing has from its prefab.
+fn given(w: &World, i: usize) -> Vec<String> {
+    usize::try_from(w.ents[i].prefab).ok().and_then(|p| w.prefabs.get(p)).map(|p| tags_of(w, p.tags)).unwrap_or_default()
 }
 
 fn label(w: &World, e: &rattle_engine::world::Entity) -> String {
@@ -1108,6 +1416,79 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         assert!(b.ed.pull.is_some());
         b.go(Edit::Drag(0.725, 0.44));
         assert!(b.go(Edit::Up) && b.text().contains("yaw=15"), "{}", b.text());
+    }
+
+    #[test]
+    fn several_at_once() {
+        let mut b = Bench::new("several");
+        b.go(Edit::Select("e3".into()));
+        b.go(Edit::Also("e2".into()));
+        assert_eq!(b.ed.scene(&mut b.app).marked, ["e2", "e3"]);
+        // Only the part that was changed is for both.
+        assert!(b.go(Edit::Set("pos".into(), "0,2,0".into())) && b.go(Edit::Set("mass".into(), "4".into())));
+        assert!(b.text().contains("spawn b from ball pos=0,2,0 mass=4\nspawn #x pos=3,2,0 mass=4\n"), "{}", b.text());
+        assert!(b.go(Edit::Undo) && b.go(Edit::Undo) && b.text() == TEXT);
+        // Dragged as one.
+        b.go(Edit::Tool(Tool::Move));
+        b.go(Edit::Snap(true));
+        b.go(Edit::Down(0.56, 0.5));
+        b.go(Edit::Drag(0.66, 0.5));
+        assert!(b.go(Edit::Up) && b.text().contains("ball pos=1.25,1,0\nspawn #x pos=4.25,1,0\n"), "{}", b.text());
+        assert!(b.go(Edit::Copy) && b.text().contains("spawn b1 from ball pos=2.25,1,0\nspawn #x pos=5.25,1,0\n"), "{}", b.text());
+        assert_eq!(b.ed.scene(&mut b.app).marked.len(), 2);
+        assert!(b.go(Edit::Remove) && !b.text().contains("b1") && b.ed.scene(&mut b.app).rows.last().unwrap().key == "e3");
+        // Out again, by the mouse.
+        b.go(Edit::Undo);
+        b.go(Edit::Select("e3".into()));
+        b.go(Edit::Also("e1".into()));
+        b.go(Edit::Also("e1".into()));
+        assert_eq!(b.ed.ids(), [3]);
+        b.go(Edit::Also("e3".into()));
+        assert!(b.ed.selected.is_empty());
+        b.go(Edit::Mark(0.62, 0.5));
+        assert_eq!(b.ed.ids(), [2]);
+    }
+
+    #[test]
+    fn names_and_tags() {
+        let mut b = Bench::new("names");
+        b.go(Edit::Select("e2".into()));
+        assert_eq!((b.has("name"), b.has("tags")), ("b".into(), "ball".into()));
+        assert!(b.go(Edit::Set("name".into(), "hero".into())));
+        assert!(b.text().contains("spawn hero from ball pos") && b.text().contains("self.hp = @hero.hp;"), "{}", b.text());
+        assert!(b.go(Edit::Set("tags".into(), "#ball #red, big".into())) && b.text().contains("spawn hero from ball #red #big pos=0,1,0\n"), "{}", b.text());
+        assert!(b.go(Edit::Set("tags".into(), "big".into())) && b.text().contains("spawn hero from ball #big pos=0,1,0\n") && b.ed.note.contains("원형"));
+        for bad in ["floor", "9a", "a b", "", "한글"] {
+            assert!(!b.go(Edit::Set("name".into(), bad.into())), "{bad}");
+        }
+        b.go(Edit::Select("e3".into()));
+        assert!(b.go(Edit::Set("name".into(), "post".into())) && b.go(Edit::Set("tags".into(), "".into())));
+        assert!(b.text().contains("spawn post pos=3,1,0\n"), "{}", b.text());
+    }
+
+    #[test]
+    fn drops_things_where_the_mouse_is() {
+        let mut b = Bench::new("drop");
+        std::fs::write(&b.path, format!("model m {{ body size=1,2,1; }}\ntexture t 16 {{ color = 0xff0000; }}\n{TEXT}")).unwrap();
+        b.open();
+        assert!(b.go(Edit::Drop("p:ball".into(), 0.5, 0.6)));
+        let at = |b: &mut Bench| three(&b.app.engine.world.ents.last().unwrap().p[POS..]);
+        // The ground's top is at 0, and the ball's middle half its size above.
+        let p = at(&mut b);
+        assert!(p[0].abs() < 0.01 && (p[1] - 0.5).abs() < 0.01, "{p:?}");
+        assert!(b.go(Edit::Drop("model m".into(), 0.4, 0.62)) && (at(&mut b)[1] - 1.0).abs() < 0.01, "{}", b.text());
+        assert!(b.go(Edit::Drop("texture t".into(), 0.75, 0.5)) && b.text().contains("spawn #x pos=3,1,0 tex=t color=0xffffff\n"), "{}", b.text());
+        assert!(!b.go(Edit::Drop("texture t".into(), 0.5, 0.01)));
+        // The grid lies on the ground and not on what stands there.
+        let mut f = Frame { width: 200, height: 200, bgr: vec![0; 200 * 200 * 3] };
+        b.ed.choose(String::new());
+        b.ed.paint(&b.app.engine.world, &mut f);
+        let lit = |x: usize, y: usize| f.bgr[(y * 200 + x) * 3] > 0;
+        assert!((130..200).any(|y| lit(100, y)) && !(0..95).any(|y| lit(100, y)));
+        b.go(Edit::Grid(false));
+        let mut f = Frame { width: 200, height: 200, bgr: vec![0; 200 * 200 * 3] };
+        b.ed.paint(&b.app.engine.world, &mut f);
+        assert!(f.bgr.iter().all(|c| *c == 0));
     }
 
     #[test]

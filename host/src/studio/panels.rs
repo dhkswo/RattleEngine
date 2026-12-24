@@ -22,6 +22,7 @@ pub enum Low {
     Log,
     Files,
     Assets,
+    Pace,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -58,6 +59,8 @@ pub struct Docks {
     pub picture: HWND,
     pub about: HWND,
     pub preview: Preview,
+    pub graph: play::Frame,
+    pub carried: Option<String>, // an asset or a prefab on its way to the picture
     pub scene: Scene,
     pub rows: Vec<Row>, // of the list, without what is folded
     pub props: Vec<PropRow>, // of the inspector; a heading has only a group
@@ -141,6 +144,8 @@ fn is_on(u: &Ui, id: usize) -> bool {
         TURN => s.tool == Tool::Turn,
         SIZE => s.tool == Tool::Size,
         SNAP => s.snap,
+        GRID => s.grid,
+        TAB_PACE => u.docks.low == Low::Pace,
         TAB_LOG => u.docks.low == Low::Log,
         TAB_FILES => u.docks.low == Low::Files,
         TAB_ASSETS => u.docks.low == Low::Assets,
@@ -196,6 +201,7 @@ pub fn make_docks(make: &Maker, main: HWND, dpi: i32, saved: &str) -> Docks {
         let names = [
             ("기록", TAB_LOG), ("파일", TAB_FILES), ("에셋", TAB_ASSETS), ("속성", TAB_PROPS), ("AI 대화", CHAT), ("문제만", TROUBLE), ("지우기", CLEAR),
             ("열기", OPEN_FILE), ("새 게임", NEW), ("메모장으로", NOTEPAD), ("듣기", LISTEN), ("고른 물체에 입히기", USE),
+            ("성능", TAB_PACE),
         ];
         let low_buttons = names.iter().map(|(t, id)| make.button(main, t, *id)).collect();
         let filter = make.one_line(main);
@@ -207,7 +213,7 @@ pub fn make_docks(make: &Maker, main: HWND, dpi: i32, saved: &str) -> Docks {
         Docks {
             sizes: numbers.try_into().unwrap_or([230, 310, 200, 400]), pulled: None, low: Low::Log, chat: false, low_buttons, filter, trouble: false,
             log: String::new(), files_list, files: Vec::new(), file: String::new(), assets_list, assets: Vec::new(), asset: String::new(), picture, about,
-            preview: Preview::default(),
+            preview: Preview::default(), graph: play::Frame::default(), carried: None,
             // Not as any game is, so that the first look at one sets every button.
             scene: Scene { undo: true, redo: true, ..Scene::default() }, rows: Vec::new(), props: Vec::new(), folded: Vec::new(), search, list, title, props_list, meaning, editor,
             editing: String::new(), was: String::new(), brushes: [CreateSolidBrush(rgb(BACK)), CreateSolidBrush(rgb(PANEL))],
@@ -250,7 +256,7 @@ pub fn refresh_docks(shared: &Shared) {
         let Some((list, props_list, title, changed, more)) = with(|u| {
             let d = &mut u.docks;
             let rows = visible(&scene.rows, &d.folded, &search);
-            let changed = rows != d.rows || old.selected != scene.selected;
+            let changed = rows != d.rows || old.marked != scene.marked;
             let found = scene.selected != old.selected;
             d.rows = rows;
             let mut props: Vec<PropRow> = Vec::new();
@@ -287,7 +293,7 @@ pub fn refresh_docks(shared: &Shared) {
         }
         refresh_low(shared);
         set_text(title, if scene.title.is_empty() { "목록이나 화면에서 고르세요" } else { &scene.title });
-        if (old.tool, old.snap, old.free, old.playing, old.undo, old.redo) != (scene.tool, scene.snap, scene.free, scene.playing, scene.undo, scene.redo) {
+        if (old.tool, old.snap, old.grid, old.free, old.playing, old.undo, old.redo) != (scene.tool, scene.snap, scene.grid, scene.free, scene.playing, scene.undo, scene.redo) {
             let Some((buttons, view)) = with(|u| (u.buttons.clone(), u.view)) else { return };
             for b in buttons {
                 match GetDlgCtrlID(b) as usize {
@@ -338,9 +344,20 @@ fn refresh_low(shared: &Shared) {
             with(|u| u.docks.assets = new);
             show(assets_list, n);
         }
+        if low == Low::Pace {
+            let paces: Vec<play::Pace> = lock(&shared.pace).iter().copied().collect();
+            let most = shared.max_fps.load(Ordering::Relaxed);
+            let time = 1_000_000 / if most > 0 { most as u32 } else { 60 };
+            let graph = assets::graph(&paces, time);
+            with(|u| u.docks.graph = graph);
+            set_text(about, &lines(&assets::figures(&paces, time)));
+            InvalidateRect(picture, null(), 0);
+        }
         let made = lock(&shared.preview).clone();
         if made.key == key && made.key != had {
-            set_text(about, &lines(&made.text));
+            if low == Low::Assets {
+                set_text(about, &lines(&made.text));
+            }
             with(|u| u.docks.preview = made);
             InvalidateRect(picture, null(), 1);
             arrange_main();
@@ -376,10 +393,14 @@ pub fn filter_log() {
 }
 
 pub fn picture_window_paint(dc: HDC, r: &RECT) {
-    fill_rect(dc, r, PANEL);
+    if with(|u| u.docks.low) != Some(Low::Pace) {
+        fill_rect(dc, r, PANEL);
+    }
     with(|u| {
-        let f = &u.docks.preview.frame;
-        if f.width > 0 {
+        let f = if u.docks.low == Low::Pace { &u.docks.graph } else { &u.docks.preview.frame };
+        if u.docks.low == Low::Pace {
+            stretch(dc, f, *r);
+        } else if f.width > 0 {
             let k = (r.right as f64 / f.width as f64).min(r.bottom as f64 / f.height as f64);
             let (w, h) = ((f.width as f64 * k) as i32, (f.height as f64 * k) as i32);
             stretch(dc, f, RECT { left: (r.right - w) / 2, top: (r.bottom - h) / 2, right: w, bottom: h });
@@ -428,10 +449,22 @@ pub fn notified(b: LPARAM) -> LRESULT {
                     }
                 }
             }
+            LVN_BEGINDRAG if is_list => {
+                let d = &*(b as *const NMLISTVIEW);
+                let main = with(|u| {
+                    let key = rows_of(u, which).get(d.iItem.max(0) as usize).map(|r| r.key.clone()).unwrap_or_default();
+                    let fits = ["p:", "texture ", "model ", "anim "].iter().any(|k| key.starts_with(k)) && which != Which::Files;
+                    u.docks.carried = Some(key).filter(|_| fits);
+                    u.docks.carried.as_ref().map(|_| u.main)
+                });
+                if let Some(Some(main)) = main {
+                    SetCapture(main);
+                }
+            }
             LVN_ITEMCHANGED => {
                 let d = &*(b as *const NMLISTVIEW);
                 if d.iItem >= 0 && d.uNewState & LVIS_SELECTED != 0 && d.uOldState & LVIS_SELECTED == 0 {
-                    if is_list {
+                    if is_list && !held(VK_CONTROL) {
                         select(&shared, which, d.iItem as usize);
                     } else if let Some((meaning, name)) = with(|u| (u.docks.meaning, u.docks.props.get(d.iItem as usize).map(|p| p.name.clone()))) {
                         set_text(meaning, data::meaning(&name.unwrap_or_default()));
@@ -452,7 +485,16 @@ pub fn notified(b: LPARAM) -> LRESULT {
                 }
                 let row = with(|u| rows_of(u, which).get(d.iItem as usize).cloned()).flatten();
                 let Some(row) = row else { return 0 };
-                select(&shared, which, d.iItem as usize);
+                if which == Which::Things && held(VK_CONTROL) && row.key.starts_with('e') {
+                    if head.code == NM_CLICK {
+                        shared.send(Input::Edit(Edit::Also(row.key)));
+                    }
+                    return 0;
+                }
+                // The menu is for all that are chosen, if this is one of them.
+                if head.code != NM_RCLICK || with(|u| u.docks.scene.marked.contains(&row.key)) != Some(true) {
+                    select(&shared, which, d.iItem as usize);
+                }
                 if which != Which::Things {
                     if head.code == NM_DBLCLK && !row.key.is_empty() {
                         press(if which == Which::Files { OPEN_FILE } else if row.key.starts_with("sound") || row.key.starts_with("tune") { LISTEN } else { USE });
@@ -485,6 +527,10 @@ pub fn notified(b: LPARAM) -> LRESULT {
         }
         0
     }
+}
+
+fn held(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(key as i32) < 0 }
 }
 
 fn rows_of(u: &Ui, which: Which) -> &[Row] {
@@ -545,7 +591,7 @@ fn paint_of(u: &Ui, which: Which, at: usize) -> (u32, u32) {
         };
         return match rows_of(u, which).get(at) {
             Some(r) if r.key.is_empty() => (FAINT, PANEL),
-            Some(r) if r.key == *chosen => (0xffffff, PICKED),
+            Some(r) if r.key == *chosen || which == Which::Things && u.docks.scene.marked.contains(&r.key) => (0xffffff, PICKED),
             _ => (TEXT, PANEL),
         };
     }
@@ -653,7 +699,7 @@ pub fn mouse(w: HWND, m: u32, a: WPARAM, b: LPARAM) {
                 SetCapture(w);
                 // While the game runs, a click only gives it the keys.
                 if m == WM_LBUTTONDOWN && !playing {
-                    edit(Edit::Down(px, py));
+                    edit(if held(VK_CONTROL) { Edit::Mark(px, py) } else { Edit::Down(px, py) });
                 }
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
@@ -689,7 +735,7 @@ pub fn shortcut(key: usize, text: bool) -> bool {
     if shipping {
         return false;
     }
-    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+    let ctrl = held(VK_CONTROL);
     match key as u16 {
         VK_F5 => press(PLAY),
         VK_F6 => press(RUN),
@@ -721,19 +767,25 @@ pub fn pressed(shared: &Shared, main: HWND, id: usize) -> bool {
         TURN => edit(Edit::Tool(Tool::Turn)),
         SIZE => edit(Edit::Tool(Tool::Size)),
         SNAP => edit(Edit::Snap(!scene.snap)),
+        GRID => edit(Edit::Grid(!scene.grid)),
         GAME_VIEW => edit(Edit::GameCamera),
         UNDO => edit(Edit::Undo),
         REDO => edit(Edit::Redo),
-        TAB_LOG | TAB_FILES | TAB_ASSETS => {
+        TAB_LOG | TAB_FILES | TAB_ASSETS | TAB_PACE => {
             let first = with(|u| {
                 u.docks.low = match id {
                     TAB_LOG => Low::Log,
                     TAB_FILES => Low::Files,
+                    TAB_PACE => Low::Pace,
                     _ => Low::Assets,
                 };
                 // Something to see at once.
                 u.docks.assets.iter().position(|r| !r.key.is_empty()).filter(|_| id == TAB_ASSETS && u.docks.asset.is_empty())
             });
+            // The words beside the picture are the asset's or the pace's.
+            if let Some((about, text)) = with(|u| (u.docks.about, u.docks.preview.text.clone())).filter(|_| id == TAB_ASSETS) {
+                set_text(about, &lines(&text));
+            }
             if let Some(Some(at)) = first {
                 select(shared, Which::Assets, at);
             }
@@ -853,14 +905,17 @@ pub fn arrange_docks(r: &RECT) {
     for (i, b) in buttons.iter().take(3).enumerate() {
         place(*b, x + i as i32 * s(56), y + gap, s(53), s(24));
     }
-    place(status, x + s(176), y + gap + s(3), width - s(180), s(20));
+    place(buttons[12], x + s(168), y + gap, s(53), s(24));
+    place(status, x + s(232), y + gap + s(3), width - s(236), s(20));
     let y = y + gap + s(28);
     let inside = r.bottom - gap - y;
     for (w, on) in [(log, Low::Log), (command, Low::Log), (filter, Low::Log), (buttons[5], Low::Log), (buttons[6], Low::Log), (files_list, Low::Files),
-        (buttons[7], Low::Files), (buttons[8], Low::Files), (buttons[9], Low::Files), (assets_list, Low::Assets), (picture, Low::Assets), (about, Low::Assets)]
+        (buttons[7], Low::Files), (buttons[8], Low::Files), (buttons[9], Low::Files), (assets_list, Low::Assets)]
     {
         show(w, on == low);
     }
+    show(picture, matches!(low, Low::Assets | Low::Pace));
+    show(about, matches!(low, Low::Assets | Low::Pace));
     show(buttons[10], low == Low::Assets && wav);
     show(buttons[11], low == Low::Assets && !wav);
     match low {
@@ -877,6 +932,11 @@ pub fn arrange_docks(r: &RECT) {
             for (i, b) in buttons[7..10].iter().enumerate() {
                 place(*b, x + width - s(90), y + i as i32 * s(30), s(90), s(26));
             }
+        }
+        Low::Pace => {
+            let half = (width - gap) * 3 / 5;
+            place(picture, x, y, half, inside);
+            place(about, x + half + gap, y, width - half - gap, inside);
         }
         Low::Assets => {
             let side = s(180).min(width / 4);
@@ -895,7 +955,7 @@ pub fn arrange_docks(r: &RECT) {
         show(w, !chat);
     }
     show(talk, chat);
-    for w in [&buttons[..5], &[status, search]].concat() {
+    for w in [&buttons[..5], &[status, search, buttons[12]]].concat() {
         show(w, true);
     }
     if chat {
@@ -922,6 +982,24 @@ pub fn pull(w: HWND, m: u32, b: LPARAM) -> bool {
         if m == WM_SETCURSOR {
             GetCursorPos(&mut at);
             ScreenToClient(w, &mut at);
+        }
+        // An asset on its way from a list to the picture.
+        if let Some((Some(key), view, shared)) = with(|u| (u.docks.carried.clone(), u.view, u.shared.clone())) {
+            let mut v: RECT = zeroed();
+            GetClientRect(view, &mut v);
+            MapWindowPoints(w, view, &mut at, 1);
+            let over = at.x >= 0 && at.y >= 0 && at.x < v.right && at.y < v.bottom;
+            if m == WM_LBUTTONUP {
+                with(|u| u.docks.carried = None);
+                ReleaseCapture();
+                if over {
+                    shared.send(Input::Edit(Edit::Drop(key, at.x as f64 / v.right as f64, at.y as f64 / v.bottom as f64)));
+                    SetFocus(view);
+                }
+            } else {
+                SetCursor(LoadCursorW(null_mut(), if over { IDC_CROSS } else { IDC_NO }));
+            }
+            return true;
         }
         let mut r: RECT = zeroed();
         GetClientRect(w, &mut r);

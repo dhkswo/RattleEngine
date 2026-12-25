@@ -1,0 +1,148 @@
+// Effects: many small shapes that a program places anew for each picture. A particle has no state. Where it is follows
+// from how long the effect has run, so saves stay small and an AI's picture and a person's screen agree.
+
+use alloc::vec::Vec;
+
+use crate::compile::Code;
+use crate::fixed::{clamp, div, max, min, mul, ONE, V3};
+use crate::make::work;
+use crate::noise;
+use crate::text::{fail, Fail, Out};
+use crate::vm::Machine;
+use crate::world::World;
+
+pub struct Effect {
+    pub span: i64, // seconds that a particle lives
+    pub count: i64,
+    pub code: Code,
+}
+
+pub const EFFECT_NAMES: [&[u8]; 15] = [b"p", b"t", b"i", b"r1", b"r2", b"r3", b"x", b"y", b"z", b"size", b"color", b"glow", b"cube", b"yaw", b"soft"];
+pub const MOST: i64 = 200; // particles of an effect
+const MOST_WORK: i64 = 2000; // operations for a particle
+
+pub struct Particle {
+    pub at: V3, // from the entity
+    pub size: i64,
+    pub color: i64,
+    pub glow: bool,
+    pub square: bool,
+    pub yaw: i64,
+    pub soft: i64, // under 0 = solid, else a haze that covers so much of what is behind its middle
+}
+
+// Particle `i` at `p` of its life. `round` counts its lives, and `seed` tells entities apart, so that no two look the same.
+fn particle(w: &mut World, m: &mut Machine, e: &Effect, i: i64, p: i64, round: i64, seed: i64, color: i64) -> Result<Particle, Fail> {
+    let dice = seed * 4096 + round;
+    m.locals = [0; 32];
+    m.locals[0] = p;
+    m.locals[1] = mul(p, e.span);
+    m.locals[2] = i * ONE;
+    m.locals[3] = noise::hash(i * 4, dice);
+    m.locals[4] = noise::hash(i * 4 + 1, dice);
+    m.locals[5] = noise::hash(i * 4 + 2, dice);
+    m.locals[9] = ONE / 5;
+    m.locals[10] = color;
+    m.locals[14] = -ONE;
+    work(w, m, &e.code)?;
+    let v = &m.locals;
+    Ok(Particle {
+        at: [limit(v[6]), limit(v[7]), limit(v[8])],
+        size: clamp(v[9], 0, 100 * ONE),
+        color: clamp(v[10] >> 16, 0, 16777215) * ONE,
+        glow: v[11] != 0,
+        square: v[12] != 0,
+        yaw: v[13],
+        soft: clamp(v[14], -1, ONE),
+    })
+}
+
+fn limit(v: i64) -> i64 {
+    clamp(v, -1000 * ONE, 1000 * ONE)
+}
+
+// All that show after `time` seconds. A burst starts all at once and ends after one life. Else they start one after the
+// other, for ever; `warm` is for an effect that has always been there.
+pub fn cloud(w: &mut World, e: &Effect, time: i64, burst: bool, warm: bool, seed: i64, color: i64) -> Vec<Particle> {
+    let mut out = Vec::new();
+    let mut m = Machine::new();
+    let lives = div(time, max(e.span, 1));
+    let mut i = 0;
+    while i < e.count {
+        let at = if burst { lives } else { lives - i * ONE / e.count };
+        if if burst { at < ONE } else { warm || at >= 0 } {
+            // One that divides by 0 at some moment is only missing.
+            if let Ok(q) = particle(w, &mut m, e, i, at & (ONE - 1), at >> 16, seed, color) {
+                if q.size > 0 && q.soft != 0 {
+                    out.push(q);
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+const STEPS: i64 = 16;
+
+// Tries every particle through its life. Gives the warnings, and the lowest and highest corner.
+pub fn describe(w: &mut World, e: &Effect, all_lines: bool, out: &mut Out) -> Result<(i64, V3, V3), Fail> {
+    let (mut lo, mut hi) = ([i64::MAX; 3], [i64::MIN; 3]);
+    let mut m = Machine::new();
+    let (mut largest, mut last) = (0, 0);
+    let mut step = 0;
+    while step < STEPS {
+        let mut i = 0;
+        while i < e.count {
+            let q = particle(w, &mut m, e, i, step * (ONE - 1) / (STEPS - 1), step, 1, 0)?;
+            let mut k = 0;
+            while k < 3 && q.size > 0 {
+                lo[k] = min(lo[k], q.at[k] - q.size / 2);
+                hi[k] = max(hi[k], q.at[k] + q.size / 2);
+                k += 1;
+            }
+            largest = max(largest, q.size);
+            if step == STEPS - 1 && (q.soft < 0 || q.soft > ONE / 20) {
+                last = max(last, q.size);
+            }
+            i += 1;
+        }
+        step += 1;
+    }
+    let each = m.spent / (STEPS * e.count);
+    if each > MOST_WORK {
+        return Err(fail(b"budget", 0, b"effect", b"at most 2000 operations for a particle, since it runs for each picture"));
+    }
+    let mut warnings = 0;
+    if largest == 0 {
+        out.s(b"warn no particle ever has a size\n");
+        return Ok((1, [0; 3], [0; 3]));
+    }
+    if last * 3 > largest {
+        out.s(b"warn particles end with size ");
+        out.num(last);
+        out.s(b" and vanish at once; let size or soft go to 0 as p goes to 1\n");
+        warnings += 1;
+    }
+    if all_lines {
+        out.s(b"particles=");
+        out.int(e.count);
+        out.key(b"largest");
+        out.num(largest);
+        corner(out, b"low", lo);
+        corner(out, b"high", hi);
+        out.key(b"work");
+        out.int(each);
+        out.nl();
+    }
+    Ok((warnings, lo, hi))
+}
+
+fn corner(out: &mut Out, name: &[u8], v: V3) {
+    out.key(name);
+    out.num(v[0]);
+    out.c(44);
+    out.num(v[1]);
+    out.c(44);
+    out.num(v[2]);
+}

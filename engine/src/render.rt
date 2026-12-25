@@ -2,8 +2,9 @@
 
 use alloc::vec::Vec;
 
+use crate::effect;
 use crate::fixed::{self, abs, clamp, div, max, min, mul, ONE, V3};
-use crate::physics::{hit_ball, hit_box};
+use crate::physics::{hit_ball, hit_box, sort_pairs};
 use crate::make::Bank;
 use crate::noise::channels;
 use crate::rig::{self, Model};
@@ -46,6 +47,37 @@ pub struct Camera {
     pub ortho: bool,
 }
 
+// A ball of haze: thickest in the middle, nothing at the rim.
+#[derive(Clone, Copy)]
+pub struct Puff {
+    pub center: V3,
+    pub r: i64,
+    pub color: V3, // linear
+    pub cover: i64, // of what is behind the middle
+    pub glow: bool,
+}
+
+fn ball(id: i64, center: V3, r: i64) -> Item {
+    Item {
+        id,
+        shape: 2,
+        center,
+        half: [r, r, r],
+        turned: false,
+        axes: [[ONE, 0, 0], [0, ONE, 0], [0, 0, ONE]],
+        round: r,
+        color: [0, 0, 0],
+        glow: false,
+        mesh: 0,
+        skin: 0,
+        tile: 0,
+        holes: false,
+        rough: ONE,
+        metal: 0,
+        bump: 0,
+    }
+}
+
 fn texture(w: &World, bank: &Bank, value: i64) -> (usize, bool) {
     match w.slot(value, TEXTURE) {
         Some(slot) => (slot + 1, bank.textures[slot].holes),
@@ -54,12 +86,22 @@ fn texture(w: &World, bank: &Bank, value: i64) -> (usize, bool) {
 }
 
 pub fn items(w: &World, bank: &Bank) -> Vec<Item> {
+    things(w, bank).0
+}
+
+// What is solid, and what is haze.
+pub fn things(w: &World, bank: &Bank) -> (Vec<Item>, Vec<Puff>) {
     let mut out = Vec::new();
+    let mut puffs = Vec::new();
     let mut scratch = World::new();
+    let mut left = MOST_PARTICLES;
     let mut i = 0;
     while i < w.ents.len() {
         let p = &w.ents[i].p;
         let shape = p[SHAPE_P] >> 16;
+        if p[VISIBLE] != 0 && p[FX] != 0 && !w.ents[i].dead {
+            particles(w, bank, &mut scratch, &mut out, &mut puffs, i, &mut left);
+        }
         if p[VISIBLE] != 0 && shape != 0 && !w.ents[i].dead {
             let center = [p[POS], p[POS + 1], p[POS + 2]];
             let turned = p[YAW] != 0 || p[PITCH] != 0 || p[ROLL] != 0;
@@ -95,7 +137,52 @@ pub fn items(w: &World, bank: &Bank) -> Vec<Item> {
         }
         i += 1;
     }
-    out
+    (out, puffs)
+}
+
+const MOST_PARTICLES: i64 = 4000; // in a picture
+
+fn particles(w: &World, bank: &Bank, scratch: &mut World, out: &mut Vec<Item>, puffs: &mut Vec<Puff>, i: usize, left: &mut i64) {
+    let p = &w.ents[i].p;
+    let effect = match w.slot(p[FX], EFFECT) {
+        Some(slot) => &bank.effects[slot],
+        None => return,
+    };
+    let (id, rate) = (w.ents[i].id, w.settings[RATE] >> 16);
+    let age = if p[FX] == p[FX_SHOWN] { p[FX_AGE] } else { 0 };
+    // What burned when the game began has always burned.
+    let warm = w.tick - (age >> 16) <= 1;
+    let turned = p[YAW] != 0 || p[PITCH] != 0 || p[ROLL] != 0;
+    let axes = rig::axes(p[PITCH], p[YAW], p[ROLL]);
+    let all = effect::cloud(scratch, effect, age / rate, p[BURST] != 0, warm, id, p[COLOR_P]);
+    let mut k = 0;
+    while k < all.len() && *left > 0 {
+        let q = &all[k];
+        let at = if turned { rig::from_local(&axes, q.at) } else { q.at };
+        let r = max(mul(q.size, p[SCALE]) / 2, 1);
+        let center = fixed::along([p[POS], p[POS + 1], p[POS + 2]], at, p[SCALE]);
+        let glow = q.glow || p[GLOW] != 0;
+        if q.soft >= 0 {
+            puffs.push(Puff { center, r, color: linears(q.color), cover: q.soft, glow });
+        } else {
+            let mut it = ball(id, center, r);
+            it.color = channels(q.color);
+            it.glow = glow;
+            it.rough = p[ROUGH];
+            it.metal = p[METAL];
+            if q.square {
+                it.shape = 1;
+                it.round = mul(r, 113580) + 66;
+                it.turned = q.yaw != 0;
+                if it.turned {
+                    it.axes = rig::axes(0, q.yaw, 0);
+                }
+            }
+            out.push(it);
+        }
+        *left -= 1;
+        k += 1;
+    }
 }
 
 // One item for each part of a model, posed by the entity's anim.
@@ -687,6 +774,8 @@ pub struct Scene {
     wide: i64, // of a pixel at distance 1, or anywhere if ortho
     pub air: Air,
     sides: Vec<Vec<usize>>, // for each lamp, the items that may keep its light from something; none without shadows
+    puffs: Vec<Puff>, // the farthest first
+    haze: Board,
 }
 
 pub fn scene(w: &World, bank: &Bank, width: i64, height: i64) -> Scene {
@@ -695,7 +784,7 @@ pub fn scene(w: &World, bank: &Bank, width: i64, height: i64) -> Scene {
 
 // Without `sort` every ray tries every item: slow, and the measure for what the sorted picture must be.
 pub fn sorted(w: &World, bank: &Bank, width: i64, height: i64, sort: bool) -> Scene {
-    let all = items(w, bank);
+    let (all, puffs) = things(w, bank);
     let camera = camera(w, width * ONE / height);
     let s = &w.settings;
     let sun = fixed::normal([s[SUN], s[SUN + 1], s[SUN + 2]]);
@@ -709,8 +798,17 @@ pub fn sorted(w: &World, bank: &Bank, width: i64, height: i64, sort: bool) -> Sc
     let shade = shade(&all, sun, sort);
     let wide = camera.high * 2 / height;
     let air = air(w, sun);
+    let puffs = veils(&puffs, &camera, &air, s[FOG]);
+    let mut spans = Vec::with_capacity(puffs.len());
+    i = 0;
+    while i < puffs.len() {
+        let it = ball(0, puffs[i].center, puffs[i].r);
+        spans.push(if sort { seen(&camera, &it, width, height) } else { [0, width / PATCH, 0, height / PATCH] });
+        i += 1;
+    }
+    let haze = board(&spans, width / PATCH + 1, height / PATCH + 1);
     let sides = if s[SHADOWS] == 0 { Vec::new() } else { beside(&all, &air.lamps) };
-    Scene { all, camera, width, height, tiles, shade, sun, wide, air, sides }
+    Scene { all, camera, width, height, tiles, shade, sun, wide, air, sides, puffs, haze }
 }
 
 // What the pixel before met and what shaded it, each plus 1, or 0.
@@ -719,11 +817,39 @@ struct Before {
     shade: usize,
 }
 
-fn color(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Before, o: V3, d: V3) -> V3 {
+fn color(w: &World, bank: &Bank, scene: &Scene, x: usize, y: usize, before: &mut Before, o: V3, d: V3) -> V3 {
+    let (behind, t) = solid(w, bank, scene, scene.tiles.cell(x, y), before, o, d);
+    let some = scene.haze.cell(x, y);
+    let mut v = [0, 0, 0];
+    let mut any = false;
+    let mut i = 0;
+    while i < some.len() {
+        let p = &scene.puffs[some[i]];
+        let to = fixed::sub(p.center, o);
+        let b = fixed::dot(to, d);
+        let off = fixed::along(to, d, -b);
+        // Also thinner where it meets what is behind it, so that no edge shows there.
+        let free = if t == i64::MAX { ONE } else { clamp(div(t - b + p.r, p.r), 0, ONE) };
+        if b > 0 && free > 0 && within(off, p.r) {
+            if !any {
+                any = true;
+                v = [linear(behind[0]), linear(behind[1]), linear(behind[2])];
+            }
+            let x = div(fixed::length(off), p.r);
+            let k = ONE - mul(x, x);
+            v = between(v, p.color, mul(mul(p.cover, mul(k, k)), free));
+        }
+        i += 1;
+    }
+    if any { shown(v) } else { behind }
+}
+
+// What a ray meets first, and how far away.
+fn solid(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Before, o: V3, d: V3) -> (V3, i64) {
     let hit = trace(w, bank, &scene.all, some, before.item, o, d);
     before.item = hit.item;
     if hit.item == 0 {
-        return if scene.camera.ortho { channels(w.settings[SKY]) } else { shown(sky(&scene.air, d, true)) };
+        return (if scene.camera.ortho { channels(w.settings[SKY]) } else { shown(sky(&scene.air, d, true)) }, i64::MAX);
     }
     let it = &scene.all[hit.item - 1];
     let at = fixed::along(o, d, hit.t);
@@ -739,11 +865,11 @@ fn color(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Bef
     }
     let fog = w.settings[FOG];
     if it.glow && fog == 0 {
-        return base;
+        return (base, hit.t);
     }
     let own = [linear(base[0]), linear(base[1]), linear(base[2])];
     if it.glow {
-        return shown(hazy(&scene.air, own, hit.t, fog));
+        return (shown(hazy(&scene.air, own, hit.t, fog)), hit.t);
     }
     let mut lit = false;
     if fixed::dot(n, scene.sun) > 0 && fixed::dot(hit.n, scene.sun) > 0 {
@@ -759,7 +885,7 @@ fn color(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Bef
         i += 1;
     }
     let v = surface(it, &scene.air, own, at, n, d, scene.sun, lit, hidden);
-    shown(if fog == 0 { curve(v) } else { hazy(&scene.air, curve(v), hit.t, fog) })
+    (shown(if fog == 0 { curve(v) } else { hazy(&scene.air, curve(v), hit.t, fog) }), hit.t)
 }
 
 // ---- light ----
@@ -866,6 +992,50 @@ fn behind(w: &World, bank: &Bank, scene: &Scene, lamp: usize, at: V3, n: V3) -> 
         k += 1;
     }
     false
+}
+
+// The puffs as they look from here, the farthest first: lit all over alike, fogged, and fading before they fill the view.
+pub fn veils(puffs: &Vec<Puff>, c: &Camera, a: &Air, fog: i64) -> Vec<Puff> {
+    let mut order = Vec::with_capacity(puffs.len());
+    let mut i = 0;
+    while i < puffs.len() {
+        order.push([-fixed::dot(fixed::sub(puffs[i].center, c.at), c.forward), i as i64]);
+        i += 1;
+    }
+    let order = sort_pairs(order);
+    let mut out = Vec::with_capacity(puffs.len());
+    i = 0;
+    while i < order.len() {
+        let mut p = puffs[order[i][1] as usize];
+        let ahead = -order[i][0];
+        if !p.glow {
+            let mut light = between(a.from_ground, a.from_sky, ONE / 2);
+            light = fixed::along(light, a.sunshine, ONE / 2);
+            let mut k = 0;
+            while k < a.lamps.len() {
+                let l = &a.lamps[k];
+                let to = fixed::sub(l.at, p.center);
+                if within(to, l.reach) {
+                    let x = div(fixed::length(to), l.reach);
+                    let left = ONE - mul(x, x);
+                    light = fixed::along(light, l.color, mul(left, left) * 3 / 4);
+                }
+                k += 1;
+            }
+            p.color = curve(times(p.color, light));
+        }
+        if fog > 0 {
+            p.color = hazy(a, p.color, max(ahead, 0), fog);
+        }
+        if !c.ortho {
+            p.cover = mul(p.cover, clamp(div(ahead, p.r) - ONE / 2, 0, ONE));
+        }
+        if p.cover > 0 {
+            out.push(p);
+        }
+        i += 1;
+    }
+    out
 }
 
 pub fn air(w: &World, sun: V3) -> Air {
@@ -1008,12 +1178,11 @@ pub fn smooth(w: &World, bank: &Bank, scene: &Scene, flat: &Vec<u8>) -> Vec<u8> 
         while x < width {
             let at = y as usize * line + x as usize * 3;
             if x > 0 && unlike(flat, at, at - 3) || x + 1 < width && unlike(flat, at, at + 3) || y > 0 && unlike(flat, at, at - line) || y + 1 < height && unlike(flat, at, at + line) {
-                let some = scene.tiles.cell((x / PATCH) as usize, (y / PATCH) as usize);
                 let mut sum = [0i64; 3];
                 let mut k = 0;
                 while k < 4 {
                     let (o, d) = ray(&scene.camera, x * 2 + (k & 1), y * 2 + (k >> 1), width * 2, height * 2);
-                    let v = color(w, bank, scene, some, &mut before, o, d);
+                    let v = color(w, bank, scene, (x / PATCH) as usize, (y / PATCH) as usize, &mut before, o, d);
                     sum = [sum[0] + v[0], sum[1] + v[1], sum[2] + v[2]];
                     k += 1;
                 }
@@ -1042,7 +1211,7 @@ pub fn rows(w: &World, bank: &Bank, scene: &Scene, from: i64, to: i64) -> Vec<u8
         let mut x = 0;
         while x < scene.width {
             let (o, d) = ray(&scene.camera, x, y, scene.width, scene.height);
-            let v = color(w, bank, scene, scene.tiles.cell((x / PATCH) as usize, (y / PATCH) as usize), &mut before, o, d);
+            let v = color(w, bank, scene, (x / PATCH) as usize, (y / PATCH) as usize, &mut before, o, d);
             out.push(v[0] as u8);
             out.push(v[1] as u8);
             out.push(v[2] as u8);

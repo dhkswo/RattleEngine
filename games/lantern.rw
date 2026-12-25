@@ -32,3 +32,22 @@ spawn jewel shape=mesh mesh=gem pos=0.7,1.7,0.6 size=0.8,1.2,0.8 color=0x40c8ff 
 
 rule turn on tick { @jewel.yaw += 1.5; @jewel.pos.y = 1.7 + sin(tick() * 2) * 0.15; }
 rule flicker on tick #lamp { self.light = 7 + noise(tick() / 9, self.id, 0) * 0.8; }
+
+// Particles: help assets, EFFECT.
+effect fire 0.9 60 {
+  let a = r1 * 360; let d = 0.3 * r2 * (1 - p * 0.8);
+  x = cos(a) * d; z = sin(a) * d; y = p * (0.6 + r3 * 0.8);
+  size = 0.5 * (1 - p); color = blend(0xffd870, 0xd03010, p); glow = 1; soft = 0.7;
+}
+effect smoke 3 30 { x = p * 0.8 + (r1 - 0.5) * 0.6 * p; z = (r2 - 0.5) * 0.6 * p; y = 1 + p * 2.6; size = 0.4 + p; color = blend(0x504848, 0x8a7a78, p); soft = 0.35 * min(p * 5, 1) * (1 - p); }
+effect sparkle 0.7 40 {
+  let a = r1 * 360; let up = r2 * 180 - 90; let d = 1.6 * (1 - (1 - p) * (1 - p));
+  x = cos(a) * cos(up) * d; z = sin(a) * cos(up) * d; y = sin(up) * d - p * p * 0.8;
+  size = 0.12 * (1 - p); color = blend(0xffffff, 0x40c8ff, p); glow = 1; cube = 1; yaw = p * 360;
+}
+spawn logs pos=1.6,0.1,5 size=0.8,0.2,0.3 yaw=30 tex=plank tile=1 color=0x806050
+spawn camp shape=none fx=fire pos=1.6,0.2,5 color=0xff9040 light=6
+spawn plume shape=none fx=smoke pos=1.6,0.2,5
+prefab flash shape=none fx=sparkle burst=1 ttl=45
+rule crackle on tick { @camp.light = 5.5 + noise(tick() / 5, 7, 0); }
+rule glitter on tick when every(90) { spawn(flash, @jewel.pos.x, @jewel.pos.y, @jewel.pos.z); }

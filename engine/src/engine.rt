@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use crate::compile::{self, Code, Op, Parser, Rule};
 use crate::dump;
+use crate::effect::{self, Effect};
 use crate::fixed::{self, ONE};
 use crate::lexer::*;
 use crate::make::{self, Bank};
@@ -167,6 +168,8 @@ impl Engine {
             self.make(p, MODEL, d)?;
         } else if eq(name, b"anim") {
             self.make(p, CLIP, d)?;
+        } else if eq(name, b"effect") {
+            self.make(p, EFFECT, d)?;
         } else if eq(name, b"sound") {
             self.make(p, SOUND, d)?;
         } else if eq(name, b"tune") {
@@ -346,6 +349,17 @@ impl Engine {
             warnings = rig::describe_model(w, &made, false, &mut d.out)?;
             slot = self.bank.models.len();
             self.bank.models.push(made);
+        } else if kind == EFFECT {
+            span = seconds(p, 60)?;
+            let c = p.now();
+            let count = literal(p)? >> 16;
+            if count < 1 || count > effect::MOST {
+                return Err(p.error_at(b"bad_value", c, b"1 to 200 particles"));
+            }
+            let made = Effect { span, count, code: p.program(w, &effect::EFFECT_NAMES)? };
+            warnings = effect::describe(w, &made, false, &mut d.out)?.0;
+            slot = self.bank.effects.len();
+            self.bank.effects.push(made);
         } else if kind == SOUND {
             span = seconds(p, 60)?;
             p.sounding = true;
@@ -494,6 +508,8 @@ impl Engine {
             let (rgb, width, height) = if kind == TEXTURE {
                 let t = &self.bank.textures[slot];
                 (t.rgb(), t.levels[0].size, t.levels[0].size)
+            } else if kind == EFFECT {
+                self.moments(at)?
             } else {
                 self.sheet(at, kind)?
             };
@@ -510,6 +526,8 @@ impl Engine {
             sound::describe(&self.bank.sounds[slot], true, &mut d.out)
         } else if kind == MODEL {
             rig::describe_model(w, &self.bank.models[slot], true, &mut d.out)?
+        } else if kind == EFFECT {
+            effect::describe(w, &self.bank.effects[slot], true, &mut d.out)?.0
         } else {
             rig::describe_clip(w, &self.bank, &self.bank.clips[slot], true, &mut d.out)?
         };
@@ -573,6 +591,49 @@ impl Engine {
         Ok(())
     }
 
+    // An empty world whose camera sees `n` places in a row.
+    fn stage(&self, n: i64, step: i64, high: i64, middle: i64) -> World {
+        let mut w = self.world.clone();
+        w.ents = Vec::new();
+        w.settings = defaults(&SETTING);
+        w.settings[ORTHO] = high;
+        w.settings[CAM] = step * (n - 1) / 2;
+        w.settings[LOOK] = w.settings[CAM];
+        w.settings[LOOK + 1] = middle;
+        w.settings[CAM + 1] = middle + 20 * ONE;
+        w.settings[CAM + 2] = 100 * ONE;
+        w.settings[SKY] = 3158064 * ONE;
+        w.settings[AMBIENT] = ONE / 2;
+        w
+    }
+
+    // An effect: a burst at seven moments, then as it is when it goes on for ever.
+    fn moments(&mut self, at: i64) -> Result<(Vec<u8>, usize, usize), Fail> {
+        let e = &self.bank.effects[self.world.assets[at as usize].slot];
+        let mut quiet = Out::new();
+        let (_, lo, hi) = effect::describe(&mut self.world, e, false, &mut quiet)?;
+        let reach = fixed::max(fixed::max(-lo[0], hi[0]), fixed::max(-lo[2], hi[2]));
+        let step = fixed::max(reach * 5 / 2, ONE / 10);
+        let high = fixed::max((hi[1] - lo[1]) * 5 / 4, step);
+        let span = e.span;
+        let mut w = self.stage(8, step, high, (lo[1] + hi[1]) / 2);
+        let mut i = 0;
+        while i < 8 {
+            let mut f = w.blank();
+            f.p[POS] = step * i;
+            f.p[SHAPE_P] = 0;
+            f.p[FX] = (at + 1) * ONE;
+            f.p[FX_SHOWN] = f.p[FX];
+            f.p[BURST] = if i < 7 { ONE } else { 0 };
+            // At 60 ticks a second.
+            f.p[FX_AGE] = if i < 7 { (span * 60 * (2 * i + 1) / 14) >> 16 << 16 } else { 0 };
+            w.add(b"", -1, f);
+            i += 1;
+        }
+        let width = fixed::clamp(240 * step * 8 / high, 16, 1920);
+        Ok((render::picture(&w, &self.bank, width, 240), width as usize, 240))
+    }
+
     // A model from four sides, or an anim's eight steps from the left, side by side.
     fn sheet(&mut self, at: i64, kind: u8) -> Result<(Vec<u8>, usize, usize), Fail> {
         let clip = kind == CLIP;
@@ -587,17 +648,7 @@ impl Engine {
         let step = fixed::max(reach * 5 / 2, ONE / 100);
         let high = fixed::max((hi[1] - lo[1]) * 5 / 4, step);
         let n = if clip { 8 } else { 4 };
-        let mut w = self.world.clone();
-        w.ents = Vec::new();
-        w.settings = defaults(&SETTING);
-        w.settings[ORTHO] = high;
-        w.settings[CAM] = step * (n - 1) / 2;
-        w.settings[LOOK] = w.settings[CAM];
-        w.settings[LOOK + 1] = (lo[1] + hi[1]) / 2;
-        w.settings[CAM + 1] = w.settings[LOOK + 1] + 20 * ONE;
-        w.settings[CAM + 2] = 100 * ONE;
-        w.settings[SKY] = 3158064 * ONE;
-        w.settings[AMBIENT] = ONE / 2;
+        let mut w = self.stage(n, step, high, (lo[1] + hi[1]) / 2);
         let mut i = 0;
         while i < n {
             let mut f = w.blank();
@@ -1612,7 +1663,7 @@ fn rows(table: &[Row], out: &mut Out, letters: bool) {
 }
 
 fn prop(r: &Prop, out: &mut Out) {
-    let kinds: [&[u8]; 11] = [b"num", b"int", b"bool", b"body", b"shape", b"color", b"entity", b"mesh", b"texture", b"model", b"anim"];
+    let kinds: [&[u8]; 12] = [b"num", b"int", b"bool", b"body", b"shape", b"color", b"entity", b"mesh", b"texture", b"model", b"anim", b"effect"];
     out.s(r.name);
     out.key(b"kind");
     out.s(kinds[r.kind as usize]);

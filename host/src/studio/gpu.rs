@@ -1,5 +1,5 @@
 // Draws a picture with the graphics card, by OpenGL 3.3: the things as boxes, balls and meshes, a map of the sun's shadows,
-// then what corners keep from the light, and the glow around bright things. The light has the formulas of `engine/src/render.rt`.
+// then haze, what corners keep from the light, and the glow around bright things. The light has the formulas of `engine/src/render.rt`.
 // The picture comes back as pixels, so that the editor's lines and everything else work as they do without a card.
 use crate::play::Frame;
 use rattle_engine::engine::Engine;
@@ -310,6 +310,44 @@ void main() {
   result = max(1.0 - sum / 16.0 * 2.6, 0.0);
 }";
 
+// A ball of haze, on a square that just covers it.
+const PUFF_VS: &str = "#version 330
+layout(location=0) in vec4 ball; layout(location=1) in vec4 paint; layout(location=2) in float glows;
+uniform vec3 right, up, forward; uniform vec4 lens; uniform float flat_;
+out vec3 place; flat out vec4 puff; flat out vec4 color; flat out float bright;
+void main() {
+  vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : -1.0, gl_VertexID == 2 || gl_VertexID > 3 ? 1.0 : -1.0);
+  puff = ball; color = paint; bright = glows;
+  float far = length(ball.xyz), r = ball.w;
+  if (flat_ > 0.5) {
+    place = ball.xyz + (right * c.x + up * c.y) * r;
+    gl_Position = vec4(dot(place, right) / lens.x, dot(place, up) / lens.y, 0.0, 1.0);
+  } else if (far < r * 1.1) {
+    place = forward + right * c.x * lens.x + up * c.y * lens.y;
+    gl_Position = vec4(c, 0.0, 1.0);
+  } else {
+    vec3 d = ball.xyz / far, x = normalize(cross(abs(d.y) > 0.9 ? vec3(1, 0, 0) : vec3(0, 1, 0), d)), y = cross(d, x);
+    place = ball.xyz + (x * c.x + y * c.y) * r * far / sqrt(far * far - r * r);
+    gl_Position = vec4(dot(place, right) / lens.x, dot(place, up) / lens.y, 0.0, dot(place, forward));
+  }
+}";
+
+// As `color` in render.rt has it.
+const PUFF_FS: &str = "#version 330
+in vec3 place; flat in vec4 puff; flat in vec4 color; flat in float bright;
+uniform sampler2D deep; uniform vec3 forward; uniform vec4 lens; uniform float flat_;
+layout(location=0, index=0) out vec4 result; layout(location=0, index=1) out vec4 hide;
+void main() {
+  float z = texelFetch(deep, ivec2(gl_FragCoord.xy), 0).r, n = lens.z, f = lens.w, r = puff.w;
+  vec3 d = flat_ > 0.5 ? forward : normalize(place), o = flat_ > 0.5 ? place - forward * dot(place, forward) : vec3(0.0);
+  float t = flat_ > 0.5 ? n + z * (f - n) : 2.0 * f * n / (f + n - (z * 2.0 - 1.0) * (f - n)) / dot(d, forward);
+  vec3 to = puff.xyz - o; float b = dot(to, d); vec3 off = to - d * b;
+  float k = 1.0 - dot(off, off) / (r * r), free = z >= 1.0 ? 1.0 : clamp((t - b + r) / r, 0.0, 1.0);
+  if (b <= 0.0 || k <= 0.0) discard;
+  float much = color.a * k * k * free;
+  result = vec4(color.rgb, bright) * much; hide = vec4(much);
+}";
+
 // Halves a picture, and only what is bright the first time; or adds a smaller one to a larger one.
 const GLOW_FS: &str = "#version 330
 in vec2 uv; uniform sampler2D from; uniform float how; out vec4 result;
@@ -380,6 +418,7 @@ struct Sheets {
     one: u32,
     corners: u32,
     last: u32,
+    hazy: u32,
     steps: Vec<(u32, u32, i32, i32)>, // framebuffer, texture, size
     color: u32,
     deep: u32,
@@ -398,12 +437,14 @@ pub struct Gpu {
     map_program: Program,
     sky: Program,
     corners: Program,
+    puff: Program,
     glow: Program,
     last: Program,
     cube: Shape,
     balls: Vec<Shape>,
     meshes: Vec<(Vec<[i64; 3]>, usize, Shape)>,
     things: u32, // the buffer of them
+    puffs: (u32, u32), // an array and its buffer
     skins: HashMap<usize, (u64, u32)>, // by slot: what it was made from, and the texture
     empty: u32,
     map: u32,
@@ -534,19 +575,30 @@ impl Gpu {
             let map_program = program(&more, THING_VS, &[&head, SKIN, MAP_FS].concat())?;
             let sky = program(&more, WHOLE_VS, &[&head, LIGHT, SKY_FS].concat())?;
             let corners = program(&more, WHOLE_VS, CORNERS_FS)?;
+            let puff = program(&more, PUFF_VS, PUFF_FS)?;
             let glow = program(&more, WHOLE_VS, GLOW_FS)?;
             let last = program(&more, WHOLE_VS, LAST_FS)?;
             let mut things = 0;
             (more.GenBuffers)(1, &mut things);
             let mut empty = 0;
             (more.GenVertexArrays)(1, &mut empty);
+            let mut puffs = (0, 0);
+            (more.GenVertexArrays)(1, &mut puffs.0);
+            (more.GenBuffers)(1, &mut puffs.1);
+            (more.BindVertexArray)(puffs.0);
+            (more.BindBuffer)(ARRAY_BUFFER, puffs.1);
+            for (k, (from, many)) in [(0, 4), (4, 4), (8, 1)].into_iter().enumerate() {
+                (more.EnableVertexAttribArray)(k as u32);
+                (more.VertexAttribPointer)(k as u32, many, FLOAT, 0, 9 * 4, (from * 4) as *const c_void);
+                (more.VertexAttribDivisor)(k as u32, 1);
+            }
             let cube = shape(&more, things, &cube());
             let balls = CORNERS.iter().map(|c| shape(&more, things, &ball(c.0))).collect();
 
             let (map, map_frames) = depths(&more, MAP, PARTS)?;
             let (lamp_map, lamp_frames) = depths(&more, SIDE, MOST_LAMPS * 6)?;
             Ok(Gpu {
-                window, context, more, name, soft, thing, map_program, sky, corners, glow, last, cube, balls, meshes: Vec::new(), things, skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
+                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
                 sheets: Sheets::default(),
             })
         }
@@ -569,7 +621,8 @@ impl Gpu {
         let camera = render::camera(w, width as i64 * ONE / height as i64);
         let sun = rattle_engine::fixed::normal([w.settings[SUN], w.settings[SUN + 1], w.settings[SUN + 2]]);
         let air = render::air(w, sun);
-        let items = render::items(w, bank);
+        let (items, puffs) = render::things(w, bank);
+        let puffs = render::veils(&puffs, &camera, &air, w.settings[FOG]);
         let eye = three(camera.at);
         let (right, up, forward, sun) = (three(camera.right), three(camera.up), three(camera.forward), three(sun));
         let (wide, high) = (real(camera.wide), real(camera.high));
@@ -859,6 +912,36 @@ impl Gpu {
             glDepthMask(0);
             (m.ActiveTexture)(GL_TEXTURE0);
 
+            // ---- haze ----
+            if !puffs.is_empty() {
+                let list: Vec<f32> = puffs
+                    .iter()
+                    .flat_map(|p| {
+                        let (at, color) = (small(along(three(p.center), eye, -1.0)), small(three(p.color)));
+                        [at[0], at[1], at[2], real(p.r) as f32, color[0], color[1], color[2], real(p.cover) as f32, if p.glow { 0.6 } else { 0.0 }]
+                    })
+                    .collect();
+                (m.BindFramebuffer)(FRAMEBUFFER, s.hazy);
+                glViewport(0, 0, size.0, size.1);
+                let p = &self.puff;
+                (m.UseProgram)(p.id);
+                glBindTexture(GL_TEXTURE_2D, s.deep);
+                p.whole(m, "deep", 0);
+                p.three(m, "right", &small(right));
+                p.three(m, "up", &small(up));
+                p.three(m, "forward", &small(forward));
+                p.four(m, "lens", &lens);
+                p.one(m, "flat_", flat);
+                (m.BindVertexArray)(self.puffs.0);
+                (m.BindBuffer)(ARRAY_BUFFER, self.puffs.1);
+                (m.BufferData)(ARRAY_BUFFER, (list.len() * 4) as isize, list.as_ptr().cast(), STREAM_DRAW);
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_ONE, 0x88FA); // GL_ONE_MINUS_SRC1_COLOR: how much stays is an output of its own
+                (m.DrawArraysInstanced)(GL_TRIANGLES, 0, 6, puffs.len() as i32);
+                glDisable(GL_BLEND);
+                (m.BindVertexArray)(self.empty);
+            }
+
             (m.BindFramebuffer)(FRAMEBUFFER, s.corners);
             glViewport(0, 0, (size.0 / 2).max(1), (size.1 / 2).max(1));
             let p = &self.corners;
@@ -976,11 +1059,11 @@ impl Gpu {
             glDeleteTextures(gone.made.len() as i32, gone.made.as_ptr());
             let mut s = Sheets { size, ..Sheets::default() };
             // Framebuffers and render buffers are used again.
-            let mut frames = [gone.many, gone.one, gone.corners, gone.last];
+            let mut frames = [gone.many, gone.one, gone.corners, gone.last, gone.hazy];
             if gone.many == 0 {
-                (m.GenFramebuffers)(4, frames.as_mut_ptr());
+                (m.GenFramebuffers)(5, frames.as_mut_ptr());
             }
-            [s.many, s.one, s.corners, s.last] = frames;
+            [s.many, s.one, s.corners, s.last, s.hazy] = frames;
             s.buffers = gone.buffers;
             if s.buffers.is_empty() {
                 s.buffers = vec![0; 3];
@@ -1019,6 +1102,9 @@ impl Gpu {
             (m.BindFramebuffer)(FRAMEBUFFER, s.one);
             (m.FramebufferTexture2D)(FRAMEBUFFER, COLOR0, GL_TEXTURE_2D, s.color, 0);
             (m.FramebufferTexture2D)(FRAMEBUFFER, DEPTH_AT, GL_TEXTURE_2D, s.deep, 0);
+            whole(m)?;
+            (m.BindFramebuffer)(FRAMEBUFFER, s.hazy);
+            (m.FramebufferTexture2D)(FRAMEBUFFER, COLOR0, GL_TEXTURE_2D, s.color, 0);
             whole(m)?;
             (m.BindFramebuffer)(FRAMEBUFFER, s.corners);
             (m.FramebufferTexture2D)(FRAMEBUFFER, COLOR0, GL_TEXTURE_2D, s.corners_tex, 0);

@@ -47,7 +47,7 @@ pub struct Mesh {
 #[derive(Clone)]
 pub struct Asset {
     pub name: Vec<u8>,
-    pub kind: u8, // TEXTURE, MODEL, CLIP, SOUND or TUNE
+    pub kind: u8, // TEXTURE, MODEL, CLIP, EFFECT, SOUND or TUNE
     pub span: i64, // a clip's seconds, else 0
     pub slot: usize, // index in the bank's list for this kind
     pub source: Vec<u8>,

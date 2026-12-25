@@ -105,8 +105,17 @@ do @floor.bump = 1;                                            // the texture's 
 world sky=0x1c2a52 horizon=0xb8674e fog=60 ambient=0.35        // dusk; half of a color is lost to the horizon's after 60 units
 ```
 
+Particles are an `effect`: a program that places each of COUNT particles at any moment of its life, `p` = 0..1.
+
+```
+effect fire 0.8 40 { x = (r1 - 0.5) * 0.6 * (1 - p); z = (r2 - 0.5) * 0.6 * (1 - p); y = p * (1 + r3); size = 0.4 * (1 - p); color = blend(0xffd060, 0xc02010, p); glow = 1; soft = 0.7; }
+effect pop 0.5 30 { let a = r1 * 360; x = cos(a) * p * 2; z = sin(a) * p * 2; y = r2 * p * 3 - p * p * 2; size = 0.15 * (1 - p); }   // without soft: solid balls
+spawn torch shape=none fx=fire pos=0,1,0                       // goes on for ever; the entity's color is what `color` starts with
+prefab burst shape=none fx=pop burst=1 ttl=30                  // all at once, one life; spawn(burst, x, y, z) where something breaks
+```
+
 1. Define it. The reply counts warnings, such as copies that meet at a seam.
-2. `asset NAME` describes it in text. `asset NAME a.png` writes it for you to look at: a model from four sides, an anim in eight steps. You can't hear a sound, so read `asset NAME`: level and pitch over time. `asset NAME a.wav` and `mix a.wav` are for people.
+2. `asset NAME` describes it in text. `asset NAME a.png` writes it for you to look at: a model from four sides, an anim in eight steps, an effect as a burst at seven moments and then as it goes on. You can't hear a sound, so read `asset NAME`: level and pitch over time. `asset NAME a.wav` and `mix a.wav` are for people.
 3. Define it again to change it. Everything that uses the name changes with it, also in a running game.
 
 `games/workshop.rw` has one of each. A program can't read entities, globals, keys or `rand`; use `noise`, `hash` and `cells`.
@@ -138,4 +147,5 @@ Give each hero `player=1`, `player=2`; `key()` and `on press` then hear only tha
 - An anim that stands on the ground should keep `lowest_point` in `asset NAME` near `at_rest`, or the feet sink or float.
 - Sounds don't change the game: `hash` ignores them. `mix` lists what was played.
 - A shared game is not encrypted and has no password. Use it on a local network or a VPN.
+- Particles touch nothing and don't change the `hash`. They move with their entity and leave no trail. A picture shows at most 4000.
 - A model's parts are rigid: joints turn, skin doesn't bend.

@@ -177,7 +177,7 @@ fn merge_sort(items: Vec<Span>) -> Vec<Span> {
     from
 }
 
-fn sort_pairs(pairs: Vec<[i64; 2]>) -> Vec<[i64; 2]> {
+pub fn sort_pairs(pairs: Vec<[i64; 2]>) -> Vec<[i64; 2]> {
     let mut spans = Vec::new();
     let mut i = 0;
     while i < pairs.len() {

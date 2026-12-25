@@ -471,7 +471,7 @@ pub fn notified(b: LPARAM) -> LRESULT {
                 let main = with(|u| {
                     let key = rows_of(u, which).get(d.iItem.max(0) as usize).map(|r| r.key.clone()).unwrap_or_default();
                     let thing = which == Which::Things && is_thing(&key) && !u.docks.scene.playing;
-                    let fits = thing || ["p:", "texture ", "model ", "anim "].iter().any(|k| key.starts_with(k)) && which != Which::Files;
+                    let fits = thing || ["p:", "texture ", "model ", "anim ", "effect "].iter().any(|k| key.starts_with(k)) && which != Which::Files;
                     u.docks.carried = Some(key).filter(|_| fits);
                     u.docks.carried.as_ref().map(|_| u.main)
                 });
@@ -653,10 +653,12 @@ pub fn menu(owner: HWND, names: &[(&str, bool)]) -> Option<usize> {
 
 // ---- changing a value ----
 
-const CHOICES: [(&str, &[&str]); 7] = [
+const CHOICES: [(&str, &[&str]); 8] = [
     ("body", &["none", "static", "dynamic", "kinematic"]), ("shape", &["none", "box", "sphere", "mesh", "model"]),
-    ("sensor", &["0", "1"]), ("visible", &["0", "1"]), ("glow", &["0", "1"]), ("once", &["0", "1"]), ("over", &["0", "1"]),
+    ("sensor", &["0", "1"]), ("visible", &["0", "1"]), ("glow", &["0", "1"]), ("once", &["0", "1"]), ("burst", &["0", "1"]), ("over", &["0", "1"]),
 ];
+
+const NAMED: [(&str, &str); 4] = [("tex", "texture"), ("model", "model"), ("anim", "anim"), ("fx", "effect")];
 
 fn change(at: usize) {
     close_editor(true);
@@ -670,6 +672,19 @@ fn change(at: usize) {
             shared.send(Input::Edit(Edit::Set(prop.name, choices[i].into())));
         }
         return;
+    }
+    // The assets that fit, by name.
+    if let Some((_, kind)) = NAMED.iter().find(|n| n.0 == prop.name) {
+        let rows = with(|u| u.docks.scene.assets.clone()).unwrap_or_default();
+        let mut names = vec!["none"];
+        names.extend(rows.iter().filter_map(|r| r.key.strip_prefix(kind)?.strip_prefix(' ')));
+        if names.len() > 1 {
+            let all: Vec<(&str, bool)> = names.iter().map(|n| (*n, true)).collect();
+            if let Some(i) = menu(list, &all) {
+                shared.send(Input::Edit(Edit::Set(prop.name, names[i].into())));
+            }
+            return;
+        }
     }
     unsafe {
         if matches!(prop.name.as_str(), "color" | "sky" | "horizon") {

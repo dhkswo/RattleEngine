@@ -48,6 +48,7 @@ const THINGS: usize = 16;
 const UNDO: usize = 17;
 const REDO: usize = 18;
 const GRID: usize = 19;
+const MARKS: usize = 25;
 const LIST: usize = 20;
 const PROPS: usize = 21;
 const VALUE: usize = 22;
@@ -252,7 +253,7 @@ pub fn main(game: Option<String>) {
         let view = make.control(main, "RattleView", "", 0, 0);
         let names = [
             ("열기", OPEN), ("▶ 실행", PLAY), ("일시정지", RUN), ("한 틱", STEP), ("선택", SELECT), ("이동", MOVE), ("회전", TURN), ("크기", SIZE),
-            ("맞춤", SNAP), ("격자", GRID), ("게임 카메라", GAME_VIEW), ("+ 추가", THINGS), ("되돌리기", UNDO), ("다시", REDO), ("쉬핑으로 보기", SHIP),
+            ("맞춤", SNAP), ("격자", GRID), ("표시", MARKS), ("게임 카메라", GAME_VIEW), ("+ 추가", THINGS), ("되돌리기", UNDO), ("다시", REDO), ("쉬핑으로 보기", SHIP),
             ("exe로 내보내기", EXPORT), ("설정", SETTINGS),
         ];
         let buttons = names.iter().map(|(t, id)| make.button(main, t, *id)).collect();
@@ -436,12 +437,12 @@ fn arrange_main() {
             place(view, 0, 0, r.right, r.bottom);
         } else {
             // Files and playing at the left, tools next to them, and what opens other windows at the right.
-            let widths = [52, 92, 76, 56, 50, 50, 50, 50, 50, 50, 88, 64, 72, 48, 100, 108, 52];
-            let gaps = [14, 3, 3, 14, 3, 3, 3, 14, 3, 3, 14, 3, 3, 0, 3, 3, 0];
+            let widths = [52, 92, 76, 56, 50, 50, 50, 50, 50, 50, 50, 88, 64, 72, 48, 100, 108, 52];
+            let gaps = [14, 3, 3, 14, 3, 3, 3, 14, 3, 3, 3, 14, 3, 3, 0, 3, 3, 0];
             let mut x = s(8);
             for (i, b) in buttons.iter().enumerate() {
-                if i == 14 {
-                    let rest: i32 = (14..17).map(|k| widths[k] + gaps[k]).sum();
+                if i == 15 {
+                    let rest: i32 = (15..18).map(|k| widths[k] + gaps[k]).sum();
                     x = (r.right - s(rest + 8)).max(x + s(14));
                 }
                 place(*b, x, s(7), s(widths[i]), s(28));

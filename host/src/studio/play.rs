@@ -10,7 +10,9 @@ use rattle_engine::schema::{CAM, LOOK, PITCH, PLAYER, POS, RATE, ROLL, YAW};
 use rattle_engine::world::World;
 use rattle_engine::{render, sound};
 
+use crate::chat::Settings;
 use crate::edit::{Edit, Editor, Scene};
+use crate::gpu::Gpu;
 use crate::mcp::Server;
 use crate::pack::Packed;
 use crate::session::App;
@@ -73,6 +75,8 @@ pub struct Shared {
     pub audio: Mutex<VecDeque<Vec<i16>>>, // a tick of left, right each
     pub size: Mutex<(usize, usize)>, // of the view on screen
     pub quit: AtomicBool,
+    pub use_gpu: AtomicBool, // if there is one that works
+    pub drawer: Mutex<String>, // what draws, for people
     pub max_fps: AtomicI64, // pictures a second at most; 0 for as many as this computer can
     pub ai_until: AtomicI64, // ms since `start`; until then the game waits, since the AI is working in it
     pub start: Instant,
@@ -97,6 +101,8 @@ impl Shared {
             audio: Mutex::default(),
             size: Mutex::new((960, 540)),
             quit: AtomicBool::new(false),
+            use_gpu: AtomicBool::new(false),
+            drawer: Mutex::default(),
             max_fps: AtomicI64::new(60),
             ai_until: AtomicI64::new(-1),
             start: Instant::now(),
@@ -197,6 +203,105 @@ pub fn draw(e: &mut Engine, width: usize, height: usize) -> Frame {
     Frame { width, height, bgr }
 }
 
+// Draws with the graphics card if it works and the person hasn't turned it off, or else with all cores.
+struct Painter {
+    card: Option<Result<Gpu, String>>, // None before the first try
+    drawn: bool, // once at least
+    settings: Settings,
+}
+
+// Stands in the settings folder from the first use of the card until it has drawn. If a driver takes the program down
+// with it, the next start finds the file and leaves the card alone until the person turns it on again.
+pub const TRYING: &str = "gpu-trying.txt";
+
+impl Painter {
+    // Whether the card draws the next picture.
+    fn by_card(&mut self, shared: &Shared) -> bool {
+        let wanted = shared.use_gpu.load(Ordering::Relaxed);
+        if !wanted {
+            // What went wrong is forgotten too, so that turning it on is a new try.
+            if self.card.take().is_some() || lock(&shared.drawer).is_empty() {
+                *lock(&shared.drawer) = "CPU (설정에서 그래픽 카드를 껐습니다)".into();
+            }
+            return false;
+        }
+        if self.card.is_none() {
+            let card = if self.settings.folder.join(TRYING).exists() {
+                Err("지난번에 그래픽 카드를 쓰다가 프로그램이 꺼졌습니다. 다시 써 보려면 설정에서 껐다가 켜세요".to_string())
+            } else {
+                let _ = self.settings.write(TRYING, "");
+                self.drawn = false;
+                // Tests have no card, and say so.
+                let soft_too = std::env::var_os("RATTLE_SOFT_GPU").is_some();
+                let card = Gpu::new().and_then(|g| if g.soft && !soft_too { Err("쓸 수 있는 그래픽 카드가 없습니다".into()) } else { Ok(g) });
+                if card.is_err() {
+                    self.settled();
+                }
+                card
+            };
+            *lock(&shared.drawer) = match &card {
+                Ok(g) => format!("그래픽 카드 {}", g.name),
+                Err(why) => format!("CPU ({why})"),
+            };
+            self.card = Some(card);
+        }
+        if let Some(Ok(card)) = &self.card {
+            card.answer();
+        }
+        matches!(self.card, Some(Ok(_)))
+    }
+
+    fn settled(&self) {
+        let _ = std::fs::remove_file(self.settings.folder.join(TRYING));
+    }
+
+    fn draw(&mut self, shared: &Shared, e: &mut Engine, width: usize, height: usize) -> Frame {
+        if let Some(Ok(card)) = &mut self.card {
+            let eye = e.eye;
+            let old = aim(&mut e.world, &eye);
+            let done = card.draw(e, width, height);
+            e.world.settings = old;
+            if !std::mem::replace(&mut self.drawn, true) || done.is_err() {
+                self.settled();
+            }
+            match done {
+                Ok(frame) => return frame,
+                Err(why) => {
+                    *lock(&shared.drawer) = format!("CPU (그래픽 카드가 멈췄습니다: {why})");
+                    self.card = Some(Err(why));
+                }
+            }
+        }
+        draw(e, width, height)
+    }
+}
+
+// For a look at a card, also from a script. The answer goes to a file beside the picture, since this program has no console.
+#[cfg(windows)]
+pub fn one_picture(game: &str, out: &str, w: &str, h: &str) {
+    let answer = (|| {
+        let mut app = App::new();
+        let r = app.run(format!("open {game}").as_bytes());
+        if !r.ok {
+            return Err(show(&r.text));
+        }
+        app.run(b"step 30");
+        let (w, h) = (w.parse().map_err(|_| "width")?, h.parse().map_err(|_| "height")?);
+        let mut gpu = Gpu::new()?;
+        let mut f = gpu.draw(&app.engine, w, h)?;
+        let start = Instant::now();
+        for _ in 0..10 {
+            f = gpu.draw(&app.engine, w, h)?;
+        }
+        let ms = start.elapsed().as_secs_f64() * 100.0;
+        let stride = (w * 3 + 3) & !3;
+        let rgb: Vec<u8> = f.bgr.chunks(stride).flat_map(|row| row[..w * 3].chunks(3).flat_map(|p| [p[2], p[1], p[0]])).collect();
+        std::fs::write(out, rattle_engine::png::encode(&rgb, w, h)).map_err(|e| e.to_string())?;
+        Ok(format!("{} software={} ms={ms:.2}", gpu.name, gpu.soft))
+    })();
+    let _ = std::fs::write(format!("{out}.txt"), answer.unwrap_or_else(|e: String| format!("error: {e}")));
+}
+
 // The number in the settings: 0 or 10 to 500.
 pub fn read_fps(text: &str) -> Option<i64> {
     let text = text.trim();
@@ -274,6 +379,8 @@ fn number(v: i64) -> String {
     show(&out.b)
 }
 
+const MOST_LINES: usize = 2160;
+
 struct Game {
     shared: Arc<Shared>,
     running: bool,
@@ -294,6 +401,8 @@ struct Game {
 pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
     let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), ticked: Duration::ZERO, wrote: false, quiet: false, sounded: 0 };
     let (mut frames, mut second, mut fps) = (0, Instant::now(), 0);
+    let mut painter = Painter { card: None, drawn: false, settings: Settings::new() };
+    let mut carded = false;
     let mut drawn = (u64::MAX, (0, 0), 0, g.editor.looks());
     let mut rough = false; // the last picture was drawn quickly, and wants a better one once nothing moves
     let mut shown = Instant::now(); // when the windows last got to know the scene
@@ -333,6 +442,12 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
         let goes = g.running && !ai && !app.engine.world.over;
         let part = if goes { g.part(app, most) } else { ONE };
         let state = (app.engine.world.hash() ^ app.engine.world.tick as u64, size, part, g.editor.looks());
+        let card = size.0 > 0 && size.1 > 0 && painter.by_card(&shared);
+        if card != carded {
+            carded = card;
+            g.lines = if card { MOST_LINES } else { 180 };
+            drawn.0 = u64::MAX;
+        }
         let mut draw_ms = None;
         let t = Instant::now();
         // A little early is fine: a thread never wakes up on the dot.
@@ -341,8 +456,8 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
             drawn = state;
             next = (next + period).max(t);
             // A picture that stands still may take longer.
-            rough = !goes && !better;
-            let height = if goes { g.lines } else if better { 900 } else { 360 }.min(size.1).max(1);
+            rough = !goes && !better && !card;
+            let height = if goes { g.lines } else if card { MOST_LINES } else if better { 900 } else { 360 }.min(size.1).max(1);
             let now = if part < ONE { Some(g.before.blend(&mut app.engine.world, part)) } else { None };
             let e = &mut app.engine;
             let eye = e.eye;
@@ -353,7 +468,7 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
                 }
                 None => aim(&mut e.world, &eye),
             };
-            let mut frame = draw(e, (height * size.0 / size.1).max(1), height);
+            let mut frame = painter.draw(&shared, e, (height * size.0 / size.1).max(1), height);
             if g.debug {
                 g.editor.paint(&e.world, &old, &mut frame);
             }
@@ -378,9 +493,9 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
             let time = Duration::from_micros(1_000_000 / if most > 0 { most as u64 } else { 60 });
             if !goes {
                 // This one says nothing about the pictures of a running game.
-            } else if took > time * 17 / 20 && g.lines > 120 {
-                g.lines -= g.lines / 8;
-            } else if took < time / 2 && g.lines < 720 {
+            } else if took > time * 17 / 20 && height > 120 {
+                g.lines = height - height / 8;
+            } else if took < time / 2 && g.lines < if card { MOST_LINES } else { 720 } {
                 g.lines += g.lines / 8;
             }
         }
@@ -708,6 +823,27 @@ mod tests {
         assert!(seen[0] < seen[1] && seen[1] < seen[2], "{seen:?}");
         shared.send(Input::Quit);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn draws_without_a_card() {
+        let mut app = App::new();
+        app.load_game("../games/lantern.rw", &mut Vec::new());
+        let folder = std::env::temp_dir().join(format!("rattle-gpu-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let shared = Shared::new(App::new());
+        shared.use_gpu.store(true, Ordering::Relaxed);
+        let mut p = Painter { card: None, drawn: false, settings: Settings { folder: folder.clone() } };
+        assert!(!p.by_card(&shared) && lock(&shared.drawer).starts_with("CPU ("));
+        assert!(!folder.join(TRYING).exists(), "no card is no crash");
+        assert_eq!(p.draw(&shared, &mut app.engine, 16, 9).bgr.len(), 48 * 9);
+        // The file that a crash leaves behind keeps the card off until it is turned off and on.
+        std::fs::write(folder.join(TRYING), "").unwrap();
+        p.card = None;
+        assert!(!p.by_card(&shared) && lock(&shared.drawer).contains("지난번에") && folder.join(TRYING).exists());
+        shared.use_gpu.store(false, Ordering::Relaxed);
+        assert!(!p.by_card(&shared) && p.card.is_none() && lock(&shared.drawer).contains("껐습니다"));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

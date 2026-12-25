@@ -49,6 +49,7 @@ const UNDO: usize = 17;
 const REDO: usize = 18;
 const GRID: usize = 19;
 const MARKS: usize = 25;
+const CARD: usize = 26;
 const LIST: usize = 20;
 const PROPS: usize = 21;
 const VALUE: usize = 22;
@@ -289,6 +290,7 @@ pub fn main(game: Option<String>) {
             make.button(options, "저장", SAVE),
             label("최대 FPS (10에서 500, 0은 무제한. 높이면 움직임이 부드러워지고, 느린 PC에서는 그만큼 그림이 흐려집니다)"),
             make.button(options, "Claude 로그인", SIGN_IN),
+            make.button(options, "", CARD),
         ];
         let instructions = make.many_lines(options, false);
         let custom = make.one_line(options);
@@ -297,6 +299,8 @@ pub fn main(game: Option<String>) {
         let most = play::read_fps(&settings.read("max-fps.txt")).unwrap_or(60);
         shared.max_fps.store(packed.as_ref().map_or(most, |p| p.fps), Ordering::Relaxed);
         set_text(fps, &most.to_string());
+        shared.use_gpu.store(settings.read("gpu.txt").trim() != "off", Ordering::Relaxed);
+        set_text(settings_rest[7], card_words(&shared));
         set_text(instructions, &lines(&settings.read("instructions.md")));
         set_text(custom, settings.read("custom.txt").trim());
         set_text(claude, settings.read("claude-path.txt").trim());
@@ -936,6 +940,10 @@ unsafe extern "system" fn chat_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
 
 // ---- settings ----
 
+fn card_words(shared: &Shared) -> &'static str {
+    if shared.use_gpu.load(Ordering::Relaxed) { "그래픽 카드로 그리기: 켜짐" } else { "그래픽 카드로 그리기: 꺼짐" }
+}
+
 unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     if let Some(done) = painted(m, a, b) {
         return done;
@@ -953,6 +961,7 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                     place(instructions, s(8), s(30), full, high - s(266));
                     place(rest[5], s(8), high - s(226), full, s(20));
                     place(fps, s(8), high - s(204), s(80), s(26));
+                    place(rest[7], s(98), high - s(205), s(240), s(28));
                     place(rest[1], s(8), high - s(166), full, s(20));
                     place(custom, s(8), high - s(144), full - s(78), s(26));
                     place(rest[2], wide - s(78), high - s(145), s(70), s(28));
@@ -982,6 +991,18 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                         message(w, &why);
                     }
                 }
+            }
+            WM_COMMAND if a & 0xffff == CARD => {
+                let Some((chat, shared, button)) = with(|u| (u.chat.clone(), u.shared.clone(), u.settings_rest[7])) else { return 0 };
+                let on = !shared.use_gpu.load(Ordering::Relaxed);
+                if let Some(chat) = chat {
+                    let _ = chat.settings.write("gpu.txt", if on { "on" } else { "off" });
+                    if on {
+                        let _ = std::fs::remove_file(chat.settings.folder.join(play::TRYING));
+                    }
+                }
+                shared.use_gpu.store(on, Ordering::Relaxed);
+                set_text(button, card_words(&shared));
             }
             WM_COMMAND if a & 0xffff == SAVE => {
                 let Some((Some(chat), shared, instructions, custom, claude, fps)) =

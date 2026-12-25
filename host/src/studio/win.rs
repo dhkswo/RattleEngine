@@ -50,6 +50,7 @@ const REDO: usize = 18;
 const GRID: usize = 19;
 const MARKS: usize = 25;
 const CARD: usize = 26;
+const QUALITY: usize = 27;
 const LIST: usize = 20;
 const PROPS: usize = 21;
 const VALUE: usize = 22;
@@ -291,6 +292,7 @@ pub fn main(game: Option<String>) {
             label("최대 FPS (10에서 500, 0은 무제한. 높이면 움직임이 부드러워지고, 느린 PC에서는 그만큼 그림이 흐려집니다)"),
             make.button(options, "Claude 로그인", SIGN_IN),
             make.button(options, "", CARD),
+            make.button(options, "", QUALITY),
         ];
         let instructions = make.many_lines(options, false);
         let custom = make.one_line(options);
@@ -301,6 +303,8 @@ pub fn main(game: Option<String>) {
         set_text(fps, &most.to_string());
         shared.use_gpu.store(settings.read("gpu.txt").trim() != "off", Ordering::Relaxed);
         set_text(settings_rest[7], card_words(&shared));
+        shared.quality.store(QUALITIES.iter().position(|q| q.0 == settings.read("quality.txt").trim()).unwrap_or(0) as i64, Ordering::Relaxed);
+        set_text(settings_rest[8], quality_words(&shared));
         set_text(instructions, &lines(&settings.read("instructions.md")));
         set_text(custom, settings.read("custom.txt").trim());
         set_text(claude, settings.read("claude-path.txt").trim());
@@ -940,6 +944,12 @@ unsafe extern "system" fn chat_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
 
 // ---- settings ----
 
+const QUALITIES: [(&str, &str); 4] = [("auto", "그림 품질: 자동"), ("low", "그림 품질: 낮음"), ("middle", "그림 품질: 보통"), ("high", "그림 품질: 높음")];
+
+fn quality_words(shared: &Shared) -> &'static str {
+    QUALITIES[shared.quality.load(Ordering::Relaxed) as usize & 3].1
+}
+
 fn card_words(shared: &Shared) -> &'static str {
     if shared.use_gpu.load(Ordering::Relaxed) { "그래픽 카드로 그리기: 켜짐" } else { "그래픽 카드로 그리기: 꺼짐" }
 }
@@ -962,6 +972,7 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                     place(rest[5], s(8), high - s(226), full, s(20));
                     place(fps, s(8), high - s(204), s(80), s(26));
                     place(rest[7], s(98), high - s(205), s(240), s(28));
+                    place(rest[8], s(346), high - s(205), s(160), s(28));
                     place(rest[1], s(8), high - s(166), full, s(20));
                     place(custom, s(8), high - s(144), full - s(78), s(26));
                     place(rest[2], wide - s(78), high - s(145), s(70), s(28));
@@ -1003,6 +1014,15 @@ unsafe extern "system" fn settings_window(w: HWND, m: u32, a: WPARAM, b: LPARAM)
                 }
                 shared.use_gpu.store(on, Ordering::Relaxed);
                 set_text(button, card_words(&shared));
+            }
+            WM_COMMAND if a & 0xffff == QUALITY => {
+                let Some((chat, shared, button)) = with(|u| (u.chat.clone(), u.shared.clone(), u.settings_rest[8])) else { return 0 };
+                let next = (shared.quality.load(Ordering::Relaxed) + 3) & 3; // auto, high, middle, low
+                if let Some(chat) = chat {
+                    let _ = chat.settings.write("quality.txt", QUALITIES[next as usize].0);
+                }
+                shared.quality.store(next, Ordering::Relaxed);
+                set_text(button, quality_words(&shared));
             }
             WM_COMMAND if a & 0xffff == SAVE => {
                 let Some((Some(chat), shared, instructions, custom, claude, fps)) =

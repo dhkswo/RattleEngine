@@ -6,6 +6,7 @@ use rattle_engine::render::Scene;
 pub struct Gpu {
     pub name: String,
     pub soft: bool,
+    pub shadowed: usize,
 }
 
 impl Gpu {

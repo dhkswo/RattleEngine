@@ -200,7 +200,7 @@ vec3 sky(vec3 d, float disc) {
 const THING_FS: &str = "
 uniform sampler2DArrayShadow map; uniform vec3 map_right, map_up, map_sun; uniform vec3 map_mids[3]; uniform vec4 map_sizes[3]; uniform float shadows;
 uniform vec3 forward; uniform float flat_lens;
-uniform sampler2DArrayShadow lamp_map; uniform int lamps; uniform vec4 lamp_at[16]; uniform vec3 lamp_color[16];
+uniform sampler2DArrayShadow lamp_map; uniform int lamps, shadowed; uniform vec4 lamp_at[16]; uniform vec3 lamp_color[16];
 uniform samplerBuffer probes; uniform float indirect;
 uniform samplerBuffer around; uniform sampler2DArray smalls; uniform float pixel; flat in vec2 mirror;
 out vec4 result;
@@ -214,7 +214,7 @@ vec3 shine(vec3 own, vec3 f0, vec3 n, vec3 d, vec3 from, float rough, float meta
 }
 // The sides are +x -x +y -y +z -z, with the axes that `SIDES` has.
 float reached(int i, vec3 place, vec3 n) {
-  if (shadows < 0.5) return 1.0;
+  if (shadows < 0.5 || i >= shadowed) return 1.0;
   vec3 p = place - lamp_at[i].xyz; float far = lamp_at[i].w;
   p += n * length(p) * (3.0 / 256.0);
   vec3 a = abs(p); vec3 v; int side;
@@ -561,6 +561,7 @@ pub struct Gpu {
     puffs: (u32, u32), // an array and its buffer
     around: (u32, u32), // what mirrors show: a texture and its buffer
     probes: (u32, u32),
+    pub shadowed: usize, // how many lamps throw shadows
     smalls: u32,
     small: Vec<(usize, u64)>, // by layer: the slot of a texture, and what it was made from
     skins: HashMap<usize, (u64, u32)>, // by slot: what it was made from, and the texture
@@ -733,7 +734,7 @@ impl Gpu {
             let (map, map_frames) = depths(&more, MAP, PARTS)?;
             let (lamp_map, lamp_frames) = depths(&more, SIDE, MOST_LAMPS * 6)?;
             Ok(Gpu {
-                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, probes, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
+                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, probes, shadowed: usize::MAX, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
                 sheets: Sheets::default(),
             })
         }
@@ -872,7 +873,7 @@ impl Gpu {
         let mut lit = Vec::new();
         for (i, lamp) in air.lamps.iter().enumerate() {
             let (at, reach) = (along(three(lamp.at), eye, -1.0), real(lamp.reach));
-            lit.push(shadows && inside(at, reach));
+            lit.push(shadows && i < self.shadowed && inside(at, reach));
             for t in all.iter().filter(|t| lit[i] && !t.it.glow && t.it.id != lamp.id) {
                 let to = along(t.mid, at, -1.0);
                 let r = real(t.it.round).max(0.001);
@@ -1024,6 +1025,7 @@ impl Gpu {
             glBindTexture(TEXTURE_ARRAY, self.lamp_map);
             p.whole(m, "lamp_map", 2);
             p.whole(m, "lamps", air.lamps.len() as i32);
+            p.whole(m, "shadowed", self.shadowed.min(MOST_LAMPS) as i32);
             if !air.lamps.is_empty() {
                 let at: Vec<f32> = air.lamps.iter().flat_map(|l| small(along(three(l.at), eye, -1.0)).into_iter().chain([real(l.reach) as f32])).collect();
                 let color: Vec<f32> = air.lamps.iter().flat_map(|l| small(three(l.color))).collect();
@@ -1425,7 +1427,7 @@ impl Program {
 const NAMES: &[&str] = &[
     "right", "up", "forward", "lens", "flat_", "map_right", "map_up", "map_sun", "map_mid", "map_size", "to_map", "skin", "skinned", "top", "low", "sun", "sunshine",
     "from_sky", "from_ground", "fog", "map", "map_mids", "map_sizes", "shadows", "flat_lens", "lamps", "lamp_at", "lamp_color", "lamp_map", "plain", "deep", "near_by", "from",
-    "how", "corners", "glow", "around", "smalls", "pixel", "probes", "indirect",
+    "how", "corners", "glow", "around", "smalls", "pixel", "probes", "indirect", "shadowed",
 ];
 
 fn program(m: &More, vs: &str, fs: &str) -> Result<Program, String> {

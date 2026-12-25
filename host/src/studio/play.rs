@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use rattle_engine::bounce::Probes;
 use rattle_engine::engine::{Engine, aim};
 use rattle_engine::fixed::ONE;
-use rattle_engine::schema::{CAM, LOOK, PITCH, PLAYER, POS, RATE, ROLL, YAW};
+use rattle_engine::schema::{CAM, INDIRECT, LOOK, PITCH, PLAYER, POS, RATE, ROLL, YAW};
 use rattle_engine::world::World;
 use rattle_engine::{render, sound};
 
@@ -78,6 +78,8 @@ pub struct Shared {
     pub quit: AtomicBool,
     pub use_gpu: AtomicBool, // if there is one that works
     pub drawer: Mutex<String>, // what draws, for people
+    pub quality: AtomicI64, // 3 = all of the light, 2 and 1 = less, 0 = as much as this computer can
+    pub graded: AtomicI64, // what the last picture had
     pub max_fps: AtomicI64, // pictures a second at most; 0 for as many as this computer can
     pub ai_until: AtomicI64, // ms since `start`; until then the game waits, since the AI is working in it
     pub start: Instant,
@@ -104,6 +106,8 @@ impl Shared {
             quit: AtomicBool::new(false),
             use_gpu: AtomicBool::new(false),
             drawer: Mutex::default(),
+            quality: AtomicI64::new(0),
+            graded: AtomicI64::new(3),
             max_fps: AtomicI64::new(60),
             ai_until: AtomicI64::new(-1),
             start: Instant::now(),
@@ -205,7 +209,33 @@ struct Painter {
     card: Option<Result<Gpu, String>>, // None before the first try
     drawn: bool, // once at least
     light: Option<Probes>, // that bounced in the picture before
+    grade: Grade,
     settings: Settings,
+}
+
+// How much of the light is worked out, if the person leaves that to the studio. Before pictures get smaller than people
+// would like, mirrors and most lamps' shadows go. Bounced light stays, since a dark room without it is another room.
+struct Grade {
+    plain: bool,
+    since: Instant,
+    wait: Duration, // before the next try with all of it; longer each time that it was too much
+}
+
+impl Grade {
+    fn new() -> Grade {
+        Grade { plain: false, since: Instant::now(), wait: Duration::from_secs(10) }
+    }
+
+    // `late` and `early`: the last picture took too long, or little of its time. True if it changed.
+    fn judge(&mut self, late: bool, early: bool, now: Instant) -> bool {
+        if !self.plain && late {
+            self.wait = (self.wait * 2).min(Duration::from_secs(600));
+        } else if !(self.plain && early && now.duration_since(self.since) >= self.wait) {
+            return false;
+        }
+        (self.plain, self.since) = (!self.plain, now);
+        true
+    }
 }
 
 // Stands in the settings folder from the first use of the card until it has drawn. If a driver takes the program down
@@ -257,8 +287,24 @@ impl Painter {
     fn draw(&mut self, shared: &Shared, e: &mut Engine, width: usize, height: usize, goes: bool) -> Frame {
         let eye = e.eye;
         let old = aim(&mut e.world, &eye);
+        let quality = match shared.quality.load(Ordering::Relaxed) {
+            0 if self.grade.plain => 2,
+            0 => 3,
+            q => q,
+        };
+        shared.graded.store(quality, Ordering::Relaxed);
+        if quality == 1 {
+            e.world.settings[INDIRECT] = 0;
+        }
+        if let Some(Ok(card)) = &mut self.card {
+            card.shadowed = [0, 0, 4, usize::MAX][quality as usize & 3];
+        }
         let light = self.light.take().filter(|_| goes);
         let mut scene = render::next_scene(&e.world, &e.bank, width as i64, height as i64, &light);
+        if quality < 3 {
+            scene.mirrors.of.fill(0);
+            scene.mirrors.seen.clear();
+        }
         let frame = self.paint(shared, e, &scene, width, height);
         self.light = scene.probes.take();
         e.world.settings = old;
@@ -416,7 +462,7 @@ struct Game {
 pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
     let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), ticked: Duration::ZERO, wrote: false, quiet: false, sounded: 0 };
     let (mut frames, mut second, mut fps) = (0, Instant::now(), 0);
-    let mut painter = Painter { card: None, drawn: false, light: None, settings: Settings::new() };
+    let mut painter = Painter { card: None, drawn: false, light: None, grade: Grade::new(), settings: Settings::new() };
     let mut carded = false;
     let mut drawn = (u64::MAX, (0, 0), 0, g.editor.looks());
     let mut rough = false; // the last picture was drawn quickly, and wants a better one once nothing moves
@@ -456,7 +502,7 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
         let period = Duration::from_micros(if most > 0 { 1_000_000 / most as u64 } else { 0 });
         let goes = g.running && !ai && !app.engine.world.over;
         let part = if goes { g.part(app, most) } else { ONE };
-        let state = (app.engine.world.hash() ^ app.engine.world.tick as u64, size, part, g.editor.looks());
+        let state = (app.engine.world.hash() ^ app.engine.world.tick as u64 ^ (shared.quality.load(Ordering::Relaxed) as u64) << 60, size, part, g.editor.looks());
         let card = size.0 > 0 && size.1 > 0 && painter.by_card(&shared);
         if card != carded {
             carded = card;
@@ -506,8 +552,12 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
             }
             // As sharp as this computer can draw in time.
             let time = Duration::from_micros(1_000_000 / if most > 0 { most as u64 } else { 60 });
+            // Below so many rows, less light is better than a coarser picture.
+            let fine = if card { 540 } else { 240 };
             if !goes {
                 // This one says nothing about the pictures of a running game.
+            } else if painter.grade.judge(took > time * 17 / 20 && height <= fine, took < time / 3 && height >= size.1.min(fine * 2), Instant::now()) {
+                // The next picture shows what that changed.
             } else if took > time * 17 / 20 && height > 120 {
                 g.lines = height - height / 8;
             } else if took < time / 2 && g.lines < if card { MOST_LINES } else { 720 } {
@@ -841,6 +891,30 @@ mod tests {
     }
 
     #[test]
+    fn less_light_when_it_takes_too_long() {
+        let mut g = Grade::new();
+        let at = Duration::from_secs;
+        let t = g.since;
+        assert!(!g.judge(false, true, t) && !g.plain);
+        assert!(g.judge(true, false, t) && g.plain);
+        // Not back at once, and each time later.
+        assert!(!g.judge(true, false, t + at(5)) && !g.judge(false, true, t + at(19)) && g.plain);
+        assert!(g.judge(false, true, t + at(21)) && !g.plain);
+        assert!(g.judge(true, false, t + at(22)) && !g.judge(false, true, t + at(50)) && g.judge(false, true, t + at(63)));
+        // Less light is another picture, and all of it the same again.
+        let mut app = App::new();
+        app.load_game("../games/lantern.rw", &mut Vec::new());
+        let shared = Shared::new(App::new());
+        let mut p = Painter { card: None, drawn: false, light: None, grade: Grade::new(), settings: Settings::new() };
+        let mut draw = |q: i64| {
+            shared.quality.store(q, Ordering::Relaxed);
+            p.draw(&shared, &mut app.engine, 64, 36, false).bgr
+        };
+        let all = [draw(1), draw(2), draw(3), draw(0)];
+        assert!(all[0] != all[1] && all[1] != all[2] && all[2] == all[3]);
+    }
+
+    #[test]
     fn draws_without_a_card() {
         let mut app = App::new();
         app.load_game("../games/lantern.rw", &mut Vec::new());
@@ -848,7 +922,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let shared = Shared::new(App::new());
         shared.use_gpu.store(true, Ordering::Relaxed);
-        let mut p = Painter { card: None, drawn: false, light: None, settings: Settings { folder: folder.clone() } };
+        let mut p = Painter { card: None, drawn: false, light: None, grade: Grade::new(), settings: Settings { folder: folder.clone() } };
         assert!(!p.by_card(&shared) && lock(&shared.drawer).starts_with("CPU ("));
         assert!(!folder.join(TRYING).exists(), "no card is no crash");
         assert_eq!(p.draw(&shared, &mut app.engine, 16, 9, false).bgr.len(), 48 * 9);

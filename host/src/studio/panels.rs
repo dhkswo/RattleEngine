@@ -358,7 +358,7 @@ fn refresh_low(shared: &Shared) {
             let time = 1_000_000 / if most > 0 { most as u32 } else { 60 };
             let graph = assets::graph(&paces, time);
             with(|u| u.docks.graph = graph);
-            set_text(about, &lines(&format!("{}그리는 것  {}\n", assets::figures(&paces, time), lock(&shared.drawer))));
+            set_text(about, &lines(&format!("{}그림 품질  {}\n그리는 것  {}\n", assets::figures(&paces, time), ["", "낮음", "보통", "높음"][shared.graded.load(Ordering::Relaxed) as usize & 3], lock(&shared.drawer))));
             InvalidateRect(picture, null(), 0);
         }
         if low == Low::Past

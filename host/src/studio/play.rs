@@ -715,7 +715,8 @@ mod tests {
         let mut app = App::new();
         app.load_game("../games/courtyard.rw", &mut Vec::new());
         let f = draw(&mut app.engine, 81, 45);
-        let rgb = render::picture(&app.engine.world, &app.engine.bank, 81, 45);
+        let (world, bank) = (&app.engine.world, &app.engine.bank);
+        let rgb = render::rows(world, bank, &render::scene(world, bank, 81, 45), 0, 45);
         for (i, p) in rgb.chunks_exact(3).enumerate() {
             let at = i / 81 * 244 + i % 81 * 3;
             assert_eq!([f.bgr[at + 2], f.bgr[at + 1], f.bgr[at]], p);

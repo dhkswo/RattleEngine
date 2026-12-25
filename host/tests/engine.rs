@@ -523,7 +523,7 @@ fn messages() {
 #[test]
 fn fuzz() {
     let mut lines: Vec<String> = Vec::new();
-    for g in ["courtyard", "platformer", "workshop", "tag"] {
+    for g in ["courtyard", "platformer", "workshop", "tag", "lantern"] {
         let text = std::fs::read_to_string(format!("../games/{g}.rw")).unwrap();
         let mut held = String::new();
         for l in text.lines() {
@@ -579,6 +579,62 @@ fn fuzz() {
     assert!(failed > 10000 && failed < 50000, "{failed}");
 }
 
+// The color of the pixel in the middle.
+fn middle(e: &Engine) -> [i64; 3] {
+    use rattle_engine::render;
+    let rgb = render::rows(&e.world, &e.bank, &render::scene(&e.world, &e.bank, 33, 33), 0, 33);
+    let at = (16 * 33 + 16) * 3;
+    [rgb[at] as i64, rgb[at + 1] as i64, rgb[at + 2] as i64]
+}
+
+#[test]
+fn light() {
+    let mut e = Engine::new();
+    good(&mut e, "world cam=0,0,5 look=0,0,0 sun=0,0,1 ambient=0 shadows=0 sky=0x000000\nspawn a size=2,2,2 color=0xffffff rough=1");
+    let day = middle(&e);
+    good(&mut e, "world sun=0,0,-1");
+    let night = middle(&e);
+    assert!(day[0] > 180 && night[0] < 30, "{day:?} {night:?}");
+    // A red lamp before it, which doesn't reach the wall behind the camera or a thing too far away.
+    good(&mut e, "spawn lamp shape=sphere size=0.1,0.1,0.1 pos=0.5,0.5,2.5 color=0xff0000 light=4");
+    let red = middle(&e);
+    assert!(red[0] > night[0] + 60 && red[1] < night[1] + 5, "{red:?}");
+    good(&mut e, "do @lamp.light = 1;");
+    assert_eq!(middle(&e), night);
+    // Fog turns what is far into the horizon's color.
+    good(&mut e, "world horizon=0x0000ff fog=2");
+    let near = middle(&e);
+    good(&mut e, "world fog=0.5");
+    let far = middle(&e);
+    assert!(near[2] > 100 && far[2] > 240 && far[0] < 20, "{near:?} {far:?}");
+    // A metal shows its own color only in what it reflects, and a night has nothing to reflect.
+    good(&mut e, "world horizon=0x000000 fog=0 ambient=0.5\ndo @a.metal = 1; @a.rough = 0;");
+    assert!(middle(&e)[0] < 10);
+    let dump = good(&mut e, "dump");
+    let mut twin = Engine::new();
+    rebuild(&mut twin, &dump);
+    assert_eq!(twin.world.hash(), e.world.hash());
+    assert_eq!(middle(&twin), middle(&e));
+    err(&mut e, "world fog=-1", "bad_value");
+    err(&mut e, "spawn b rough=2", "bad_value");
+}
+
+// Every side of a mesh is there, from every direction, also in shadow and as a shadow.
+#[test]
+fn meshes_are_drawn() {
+    let mut e = Engine::new();
+    good(&mut e, "world shadows=0\nmesh gem v 0 0.5 0 0.5 0 0 0 0 0.5 -0.5 0 0 0 0 -0.5 0 -0.5 0 f 0 2 1 0 3 2 0 4 3 0 1 4 5 1 2 5 2 3 5 3 4 5 4 1");
+    let sky = middle(&e);
+    good(&mut e, "spawn a shape=mesh mesh=gem size=2,2,2 color=0xff0000");
+    for (x, y, z) in [(4, 1, 1), (-4, 1, 1), (1, 1, 4), (1, 1, -4), (1, -4, 1), (1, 4, 1)] {
+        good(&mut e, &format!("world cam={x},{y},{z} look=0,0,0"));
+        let p = middle(&e);
+        assert!(p != sky && p[0] > p[1] + 20, "{x} {y} {z}: {p:?}");
+    }
+    good(&mut e, "world cam=0,0.2,6 look=0,1.5,0");
+    assert!(middle(&e)[0] < 200, "the ray passes above");
+}
+
 // Sorting the items by tiles of the picture and by the sun's view only saves time.
 #[test]
 fn sorted_pictures_show_the_same() {
@@ -590,11 +646,12 @@ fn sorted_pictures_show_the_same() {
         let mut e = Engine::new();
         good(&mut e, "model man { body size=0.5,0.9,0.3 at=0,0.1,0; arm of body size=0.14,0.8,0.14 at=0.4,0.2,0; }");
         good(&mut e, "texture net 16 { color = 0xffffff; a = u < 0.5; }");
+        good(&mut e, "mesh gem v 0 0.5 0 0.5 0 0 0 0 0.5 -0.5 0 0 0 0 -0.5 0 -0.5 0 f 0 2 1 0 3 2 0 4 3 0 1 4 5 1 2 5 2 3 5 3 4 5 4 1");
         // Every fourth round is about huge and thin things, every fifth about a camera in the middle of them.
         let big = if round % 4 == 0 { 60 } else { 4 };
         let space = if round % 5 == 0 { 2 } else { 12 };
         for i in 0..1 + round % 30 {
-            let shape = ["shape=box", "shape=sphere", "shape=box tex=net", "shape=model model=man", "shape=box glow=1"][n(0, 5) as usize];
+            let shape = ["shape=box", "shape=sphere", "shape=box tex=net", "shape=model model=man", "shape=box glow=1", "shape=mesh mesh=gem", "shape=sphere light=6 metal=1"][n(0, 7) as usize];
             let turn = if i % 2 == 0 { format!("yaw={} pitch={} roll={}", n(-180, 180), n(-90, 90), n(-180, 180)) } else { String::new() };
             good(&mut e, &format!("spawn {shape} {turn} size={},{},{} pos={},{},{} color=0x{:06x}", n(0, big) + 0.02, n(0, 4) + 0.02, n(0, big) + 0.02, n(-space, space), n(-space, space), n(-space, space), i * 7919 + 0x404040));
         }
@@ -611,9 +668,10 @@ fn sorted_pictures_show_the_same() {
             good(&mut e, &format!("world ortho={}", n(2, 40)));
         }
         let (wide, high) = (50 + round as i64 % 17, 30 + round as i64 % 9);
-        let fast = render::picture(&e.world, &e.bank, wide, high);
+        let fast = render::rows(&e.world, &e.bank, &render::scene(&e.world, &e.bank, wide, high), 0, high);
         let all = render::sorted(&e.world, &e.bank, wide, high, false);
         assert!(fast == render::rows(&e.world, &e.bank, &all, 0, high), "round {round}");
+        assert!(render::picture(&e.world, &e.bank, wide, high) == render::smooth(&e.world, &e.bank, &all, &fast), "round {round}");
         // A guess, right or wrong, doesn't change what a ray meets.
         let all = render::items(&e.world, &e.bank);
         let every = render::every(&all);

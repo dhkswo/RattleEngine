@@ -107,16 +107,50 @@ fn halved(from: &Level) -> Level {
 }
 
 impl Texture {
-    // `u` and `v` count copies. `width` is how much of a copy one pixel of the view covers.
-    pub fn at(&self, u: i64, v: i64, width: i64) -> [u8; 4] {
+    fn level(&self, width: i64) -> usize {
         let mut k = 0;
         while k + 1 < self.levels.len() && mul(width, self.levels[k].size as i64 * ONE) > ONE + ONE / 2 {
             k += 1;
         }
-        let l = &self.levels[k];
+        k
+    }
+
+    // How many texels a side has at the level that `at` reads.
+    pub fn size_at(&self, width: i64) -> usize {
+        self.levels[self.level(width)].size
+    }
+
+    // `u` and `v` count copies. `width` is how much of a copy one pixel of the view covers.
+    pub fn at(&self, u: i64, v: i64, width: i64) -> [u8; 4] {
+        let l = &self.levels[self.level(width)];
         let x = (((u & (ONE - 1)) * l.size as i64) >> 16) as usize;
         let y = (((v & (ONE - 1)) * l.size as i64) >> 16) as usize;
         l.px[y * l.size + x]
+    }
+
+    // The same, but near by, where a texel covers several pixels, colors go over into each other.
+    pub fn soft(&self, u: i64, v: i64, width: i64) -> [u8; 4] {
+        let l = &self.levels[0];
+        let n = l.size as i64;
+        if width * n >= ONE {
+            return self.at(u, v, width);
+        }
+        // From the middle of one texel to the middle of the next, in 256 steps.
+        let x = (((u & (ONE - 1)) * n) >> 8) + 128 + (n - 1) * 256;
+        let y = (((v & (ONE - 1)) * n) >> 8) + 128 + (n - 1) * 256;
+        let (x0, y0) = (((x >> 8) % n) as usize, ((y >> 8) % n) as usize);
+        let (x1, y1) = ((x0 + 1) % l.size, (y0 + 1) % l.size);
+        let (fx, fy) = (x & 255, y & 255);
+        let (a, b, c, d) = (l.px[y0 * l.size + x0], l.px[y0 * l.size + x1], l.px[y1 * l.size + x0], l.px[y1 * l.size + x1]);
+        let mut out = a;
+        let mut k = 0;
+        while k < 4 {
+            let top = a[k] as i64 * (256 - fx) + b[k] as i64 * fx;
+            let low = c[k] as i64 * (256 - fx) + d[k] as i64 * fx;
+            out[k] = ((top * (256 - fy) + low * fy) >> 16) as u8;
+            k += 1;
+        }
+        out
     }
 
     pub fn rgb(&self) -> Vec<u8> {

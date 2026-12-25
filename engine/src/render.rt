@@ -12,18 +12,21 @@ use crate::world::World;
 
 pub struct Item {
     pub id: i64,
-    shape: i64,
-    center: V3,
-    half: V3,
-    turned: bool,
-    axes: [V3; 3], // where its own x, y and z point
-    round: i64, // bounding radius
-    color: V3,  // 0..255 each, plain integers
-    glow: bool,
-    mesh: usize,
-    skin: usize, // index + 1 in Bank.textures; 0 = plain
-    tile: i64,
-    holes: bool,
+    pub shape: i64,
+    pub center: V3,
+    pub half: V3,
+    pub turned: bool,
+    pub axes: [V3; 3], // where its own x, y and z point
+    pub round: i64, // bounding radius
+    pub color: V3,  // 0..255 each, plain integers
+    pub glow: bool,
+    pub mesh: usize,
+    pub skin: usize, // index + 1 in Bank.textures; 0 = plain
+    pub tile: i64,
+    pub holes: bool,
+    pub rough: i64,
+    pub metal: i64,
+    pub bump: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -34,13 +37,13 @@ pub struct Hit {
 }
 
 pub struct Camera {
-    at: V3,
-    forward: V3,
-    right: V3,
-    up: V3,
-    high: i64, // half height of the view: at distance 1, or in units if ortho
-    wide: i64,
-    ortho: bool,
+    pub at: V3,
+    pub forward: V3,
+    pub right: V3,
+    pub up: V3,
+    pub high: i64, // half height of the view: at distance 1, or in units if ortho
+    pub wide: i64,
+    pub ortho: bool,
 }
 
 fn texture(w: &World, bank: &Bank, value: i64) -> (usize, bool) {
@@ -84,6 +87,9 @@ pub fn items(w: &World, bank: &Bank) -> Vec<Item> {
                     skin,
                     tile: p[TILE],
                     holes,
+                    rough: p[ROUGH],
+                    metal: p[METAL],
+                    bump: p[BUMP],
                 });
             }
         }
@@ -123,6 +129,9 @@ fn parts(w: &World, bank: &Bank, scratch: &mut World, out: &mut Vec<Item>, i: us
                 skin,
                 tile: mul(q[PART_TILE], p[SCALE]),
                 holes,
+                rough: p[ROUGH],
+                metal: p[METAL],
+                bump: p[BUMP],
             });
         }
         k += 1;
@@ -187,8 +196,9 @@ fn into_local(it: &Item, v: V3) -> V3 {
     [fixed::dot(v, it.axes[0]), fixed::dot(v, it.axes[1]), fixed::dot(v, it.axes[2])]
 }
 
-// The texture at a point of the surface. `at` and `n` are from the center, in the item's own axes.
-fn skin(it: &Item, bank: &Bank, at: V3, n: V3, wide: i64) -> [u8; 4] {
+// Where a point of the surface is on the texture, and how many units one copy covers.
+// `at` and `n` are from the center, in the item's own axes.
+fn unwrap_at(it: &Item, at: V3, n: V3) -> (i64, i64, i64) {
     let (mut u, mut v, mut du, dv);
     if it.shape == 2 {
         u = mul(fixed::atan2(at[0], at[2]) + 180 * ONE, ONE / 360 + 1);
@@ -230,7 +240,50 @@ fn skin(it: &Item, bank: &Bank, at: V3, n: V3, wide: i64) -> [u8; 4] {
         }
         du = it.tile;
     }
+    (u, v, du)
+}
+
+fn skin(it: &Item, bank: &Bank, at: V3, n: V3, wide: i64) -> [u8; 4] {
+    let (u, v, du) = unwrap_at(it, at, n);
     bank.textures[it.skin - 1].at(u, v, div(wide, du))
+}
+
+// The directions in which u and v grow, in the item's own axes.
+fn grain(it: &Item, n: V3) -> (V3, V3) {
+    if it.shape == 2 {
+        return ([n[2], 0, -n[0]], [mul(n[0], n[1]), mul(n[1], n[1]) - ONE, mul(n[2], n[1])]);
+    }
+    let (ax, ay, az) = (abs(n[0]), abs(n[1]), abs(n[2]));
+    let side = |v: i64| if v > 0 { ONE } else { -ONE };
+    if ax >= ay && ax >= az {
+        ([0, 0, -side(n[0])], [0, -ONE, 0])
+    } else if ay >= az {
+        ([ONE, 0, 0], [0, 0, side(n[1])])
+    } else {
+        ([side(n[2]), 0, 0], [0, -ONE, 0])
+    }
+}
+
+fn bright(p: [u8; 4]) -> i64 {
+    (p[0] as i64 * 77 + p[1] as i64 * 151 + p[2] as i64 * 28) * ONE / (255 * 256)
+}
+
+// The texture's color, and the normal bent by its bright and dark parts.
+fn relief(it: &Item, bank: &Bank, at: V3, n: V3, wide: i64) -> ([u8; 4], V3) {
+    let (u, v, du) = unwrap_at(it, at, n);
+    let t = &bank.textures[it.skin - 1];
+    let width = div(wide, du);
+    let p = t.soft(u, v, width);
+    if it.bump == 0 {
+        return (p, n);
+    }
+    // From one texel to the next, so that far away, where a texel is an average, the surface is flat.
+    let step = ONE / t.size_at(width) as i64;
+    let here = bright(p);
+    let (hu, hv) = (bright(t.soft(u + step, v, width)) - here, bright(t.soft(u, v + step, width)) - here);
+    let (tu, tv) = grain(it, n);
+    let k = it.bump * 2;
+    (p, fixed::normal(fixed::along(fixed::along(n, tu, -mul(hu, k)), tv, -mul(hv, k))))
 }
 
 // Whether the ray passes the bounding sphere in front of `reach`.
@@ -295,8 +348,8 @@ fn hit_mesh(w: &World, it: &Item, o: V3, d: V3) -> Option<(i64, V3)> {
         if facing > 0 {
             let s = fixed::sub(start, a);
             let q = fixed::cross(s, d);
-            let u = -fixed::dot(e2, q);
-            let v = fixed::dot(e1, q);
+            let u = fixed::dot(e2, q);
+            let v = -fixed::dot(e1, q);
             if u >= -1 && v >= -1 && u + v <= facing + 1 {
                 let t = div(fixed::dot(n, s), facing);
                 if t >= 0 && t < best {
@@ -630,8 +683,9 @@ pub struct Scene {
     height: i64,
     tiles: Board,
     shade: Shade,
-    sun: V3,
+    pub sun: V3,
     wide: i64, // of a pixel at distance 1, or anywhere if ortho
+    pub air: Air,
 }
 
 pub fn scene(w: &World, bank: &Bank, width: i64, height: i64) -> Scene {
@@ -653,7 +707,8 @@ pub fn sorted(w: &World, bank: &Bank, width: i64, height: i64, sort: bool) -> Sc
     let tiles = board(&spans, width / PATCH + 1, height / PATCH + 1);
     let shade = shade(&all, sun, sort);
     let wide = camera.high * 2 / height;
-    Scene { all, camera, width, height, tiles, shade, sun, wide }
+    let air = air(w, sun);
+    Scene { all, camera, width, height, tiles, shade, sun, wide, air }
 }
 
 // What the pixel before met and what shaded it, each plus 1, or 0.
@@ -666,35 +721,254 @@ fn color(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Bef
     let hit = trace(w, bank, &scene.all, some, before.item, o, d);
     before.item = hit.item;
     if hit.item == 0 {
-        return channels(w.settings[SKY]);
+        return if scene.camera.ortho { channels(w.settings[SKY]) } else { shown(sky(&scene.air, d, true)) };
     }
     let it = &scene.all[hit.item - 1];
     let at = fixed::along(o, d, hit.t);
     let mut base = it.color;
+    let mut n = hit.n;
     if it.skin > 0 {
         let wide = if scene.camera.ortho { scene.wide } else { mul(scene.wide, hit.t) };
-        let p = skin(it, bank, into_local(it, fixed::sub(at, it.center)), into_local(it, hit.n), wide);
+        let (p, bent) = relief(it, bank, into_local(it, fixed::sub(at, it.center)), into_local(it, hit.n), wide);
         base = [base[0] * p[0] as i64 / 255, base[1] * p[1] as i64 / 255, base[2] * p[2] as i64 / 255];
-    }
-    if it.glow {
-        return base;
-    }
-    let ambient = w.settings[AMBIENT];
-    let mut light = ambient;
-    let facing = fixed::dot(hit.n, scene.sun);
-    if facing > 0 {
-        let above = fixed::along(at, hit.n, 655);
-        if w.settings[SHADOWS] == 0 || !shaded(w, bank, &scene.all, scene.shade.over(above), &mut before.shade, above, scene.sun) {
-            light += mul(ONE - ambient, facing);
+        if it.bump != 0 {
+            n = if it.turned { rig::from_local(&it.axes, bent) } else { bent };
         }
     }
-    let l = min(light, ONE);
-    [(base[0] * l) >> 16, (base[1] * l) >> 16, (base[2] * l) >> 16]
+    let fog = w.settings[FOG];
+    if it.glow && fog == 0 {
+        return base;
+    }
+    let own = [linear(base[0]), linear(base[1]), linear(base[2])];
+    if it.glow {
+        return shown(hazy(&scene.air, own, hit.t, fog));
+    }
+    let mut lit = false;
+    if fixed::dot(n, scene.sun) > 0 && fixed::dot(hit.n, scene.sun) > 0 {
+        let above = fixed::along(at, hit.n, 655);
+        lit = w.settings[SHADOWS] == 0 || !shaded(w, bank, &scene.all, scene.shade.over(above), &mut before.shade, above, scene.sun);
+    }
+    let v = surface(it, &scene.air, own, at, n, d, scene.sun, lit);
+    shown(if fog == 0 { curve(v) } else { hazy(&scene.air, curve(v), hit.t, fog) })
+}
+
+// ---- light ----
+//
+// Colors are added and multiplied as amounts of light: the square of what a screen is told, near enough to its 2.2.
+// `host/src/studio/gpu.rs` has the same formulas for graphics cards. A change here belongs there too.
+
+const MOST_LAMPS: usize = 16;
+
+pub struct Lamp {
+    pub at: V3,
+    pub color: V3,
+    pub reach: i64,
+}
+
+// What lights the things of a picture.
+pub struct Air {
+    pub top: V3, // the sky's color
+    pub low: V3, // and near the horizon
+    pub sun: V3,
+    pub sunshine: V3,
+    pub from_sky: V3, // what falls on what looks up, and on what looks down
+    pub from_ground: V3,
+    pub lamps: Vec<Lamp>, // the nearest first
+}
+
+fn linear(c: i64) -> i64 {
+    (c * c * ONE + 65024) / 65025
+}
+
+fn linears(color: i64) -> V3 {
+    let c = channels(color);
+    [linear(c[0]), linear(c[1]), linear(c[2])]
+}
+
+// Back to 0..255.
+fn shown(v: V3) -> V3 {
+    let one = |x: i64| fixed::isqrt((clamp(x, 0, ONE) * 65025) >> 16);
+    [one(v[0]), one(v[1]), one(v[2])]
+}
+
+// Very bright light fades to white instead of stopping there.
+fn curve(v: V3) -> V3 {
+    let knee = ONE * 3 / 4;
+    let one = |x: i64| if x <= knee { x } else { knee + div(ONE - knee, ONE + div(ONE - knee, x - knee)) };
+    [one(v[0]), one(v[1]), one(v[2])]
+}
+
+fn times(a: V3, b: V3) -> V3 {
+    [mul(a[0], b[0]), mul(a[1], b[1]), mul(a[2], b[2])]
+}
+
+fn between(a: V3, b: V3, t: i64) -> V3 {
+    [a[0] + mul(b[0] - a[0], t), a[1] + mul(b[1] - a[1], t), a[2] + mul(b[2] - a[2], t)]
+}
+
+pub fn air(w: &World, sun: V3) -> Air {
+    let s = &w.settings;
+    let top = linears(s[SKY]);
+    let dim = mul(s[AMBIENT], s[AMBIENT]);
+    // A blue sky makes shadows a little blue, but doesn't change how bright they are.
+    let most = max(max(top[0], max(top[1], top[2])), ONE / 64);
+    // Paler, as air is. A night stays dark.
+    let low = if s[HORIZON] < 0 { between(top, [ONE, ONE, ONE], most * 2 / 5) } else { linears(s[HORIZON]) };
+    let tint = between([ONE, ONE, ONE], [div(top[0], most), div(top[1], most), div(top[2], most)], ONE * 3 / 10);
+    let from_sky = [mul(tint[0], dim) * 5 / 4, mul(tint[1], dim) * 5 / 4, mul(tint[2], dim) * 5 / 4];
+    let from_ground = [dim * 3 / 4, dim * 7 / 10, dim * 13 / 20];
+    let rest = ONE - dim;
+    let sunshine = [rest * 21 / 20, rest, rest * 9 / 10];
+    let mut lamps: Vec<Lamp> = Vec::new();
+    let cam = [s[CAM], s[CAM + 1], s[CAM + 2]];
+    let mut i = 0;
+    while i < w.ents.len() {
+        let p = &w.ents[i].p;
+        if p[LIGHT] > 0 && p[VISIBLE] != 0 && !w.ents[i].dead {
+            let lamp = Lamp { at: [p[POS], p[POS + 1], p[POS + 2]], color: linears(p[COLOR_P]), reach: p[LIGHT] };
+            let far = fixed::length(fixed::sub(lamp.at, cam));
+            let mut k = lamps.len();
+            while k > 0 && fixed::length(fixed::sub(lamps[k - 1].at, cam)) > far {
+                k -= 1;
+            }
+            lamps.insert(k, lamp);
+            lamps.truncate(MOST_LAMPS);
+        }
+        i += 1;
+    }
+    Air { top, low, sun, sunshine, from_sky, from_ground, lamps }
+}
+
+// The sky in a direction.
+fn sky(a: &Air, d: V3, disc: bool) -> V3 {
+    if d[1] <= 0 {
+        // Below, the ground that isn't there.
+        return between(a.low, [a.low[0] * 3 / 5, a.low[1] * 3 / 5, a.low[2] * 3 / 5], min(-d[1] * 2, ONE));
+    }
+    let up = min(d[1], ONE);
+    let v = between(a.low, a.top, mul(up, 2 * ONE - up));
+    let x = fixed::dot(d, a.sun);
+    if !disc || x <= 0 || a.sun[1] <= 0 {
+        return v;
+    }
+    let shine = peak(x, 300 * ONE) / 4 + clamp((x - 65490) * 2600, 0, 2 * ONE);
+    [min(v[0] + shine, ONE), min(v[1] + shine, ONE), min(v[2] + shine * 9 / 10, ONE)]
+}
+
+fn hazy(a: &Air, v: V3, t: i64, fog: i64) -> V3 {
+    between(a.low, v, fixed::exp2(-div(t, fog)))
+}
+
+// About x to the power of p, for x from 0 to 1.
+fn peak(x: i64, p: i64) -> i64 {
+    div(x, p - mul(p, x) + x)
+}
+
+// Light that comes from a direction and goes to the eye: by the matt color, and by the shine.
+fn shine(it: &Item, own: V3, f0: V3, n: V3, d: V3, from: V3) -> V3 {
+    let facing = min(fixed::dot(n, from), ONE);
+    if facing <= 0 {
+        return [0, 0, 0];
+    }
+    let half = fixed::normal(fixed::sub(from, d));
+    let rough = max(it.rough, ONE / 8);
+    let r2 = mul(rough, rough);
+    let p = max(div(2 * ONE, mul(r2, r2)) - 2 * ONE, ONE / 4);
+    let spot = mul(peak(clamp(fixed::dot(n, half), 0, ONE), p), (p + 8 * ONE) / 8);
+    let dull = ONE - it.metal;
+    let one = |k: usize| mul(mul(own[k], dull) + mul(f0[k], spot), facing);
+    [one(0), one(1), one(2)]
+}
+
+fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool) -> V3 {
+    let f0 = between([ONE / 25, ONE / 25, ONE / 25], own, it.metal);
+    // From everywhere: the sky and the ground.
+    let up = (n[1] + ONE) / 2;
+    let around = between(a.from_ground, a.from_sky, up);
+    let mut v = times(own, around);
+    let dull = ONE - it.metal;
+    v = [mul(v[0], dull), mul(v[1], dull), mul(v[2], dull)];
+    // The sky as a mirror has it, more so along the surface. What is rough has only a trace of it.
+    let toward = clamp(-fixed::dot(n, d), 0, ONE);
+    let edge = ONE - toward;
+    let e2 = mul(edge, edge);
+    let smooth = ONE - it.rough;
+    let clear = mul(smooth, smooth);
+    let much = clear + mul(it.metal, (ONE - clear) / 2);
+    if much > 655 {
+        let back = fixed::along(d, n, 2 * toward);
+        let seen = between(between(a.low, a.top, up), sky(a, back, false), smooth);
+        let rim = mul(mul(mul(e2, e2), edge), smooth);
+        let mut k = 0;
+        while k < 3 {
+            v[k] += mul(mul(seen[k], f0[k] + mul(ONE - f0[k], rim)), much);
+            k += 1;
+        }
+    }
+    if lit {
+        let s = times(shine(it, own, f0, n, d, sun), a.sunshine);
+        v = [v[0] + s[0], v[1] + s[1], v[2] + s[2]];
+    }
+    let mut i = 0;
+    while i < a.lamps.len() {
+        let lamp = &a.lamps[i];
+        let to = fixed::sub(lamp.at, at);
+        if abs(to[0]) < lamp.reach && abs(to[1]) < lamp.reach && abs(to[2]) < lamp.reach {
+            let far = fixed::length(to);
+            if far < lamp.reach && far > 0 {
+                let x = div(far, lamp.reach);
+                let left = ONE - mul(x, x);
+                let much = mul(left, left) * 3 / 2;
+                let s = times(shine(it, own, f0, n, d, fixed::normal(to)), lamp.color);
+                v = [v[0] + mul(s[0], much), v[1] + mul(s[1], much), v[2] + mul(s[2], much)];
+            }
+        }
+        i += 1;
+    }
+    v
 }
 
 // Rows of RGB, top first.
 pub fn picture(w: &World, bank: &Bank, width: i64, height: i64) -> Vec<u8> {
-    rows(w, bank, &scene(w, bank, width, height), 0, height)
+    let scene = scene(w, bank, width, height);
+    smooth(w, bank, &scene, &rows(w, bank, &scene, 0, height))
+}
+
+// Where a pixel is unlike the next ones there is an edge, and four rays make it smooth.
+pub fn smooth(w: &World, bank: &Bank, scene: &Scene, flat: &Vec<u8>) -> Vec<u8> {
+    let (width, height) = (scene.width, scene.height);
+    let mut out = flat.clone();
+    let mut before = Before { item: 0, shade: 0 };
+    let line = width as usize * 3;
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let at = y as usize * line + x as usize * 3;
+            if x > 0 && unlike(flat, at, at - 3) || x + 1 < width && unlike(flat, at, at + 3) || y > 0 && unlike(flat, at, at - line) || y + 1 < height && unlike(flat, at, at + line) {
+                let some = scene.tiles.cell((x / PATCH) as usize, (y / PATCH) as usize);
+                let mut sum = [0i64; 3];
+                let mut k = 0;
+                while k < 4 {
+                    let (o, d) = ray(&scene.camera, x * 2 + (k & 1), y * 2 + (k >> 1), width * 2, height * 2);
+                    let v = color(w, bank, scene, some, &mut before, o, d);
+                    sum = [sum[0] + v[0], sum[1] + v[1], sum[2] + v[2]];
+                    k += 1;
+                }
+                out[at] = ((sum[0] + 2) / 4) as u8;
+                out[at + 1] = ((sum[1] + 2) / 4) as u8;
+                out[at + 2] = ((sum[2] + 2) / 4) as u8;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+fn unlike(px: &Vec<u8>, a: usize, b: usize) -> bool {
+    let gap = |k: usize| abs(px[a + k] as i64 - px[b + k] as i64);
+    gap(0) + gap(1) + gap(2) > 48
 }
 
 // Some rows of the picture, so that a host with threads can share the work.

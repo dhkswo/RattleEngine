@@ -96,6 +96,15 @@ tune theme 120 { pluck 0.5 "c4 . e4 . g4 . e4 ."; hop 0.2 "x . . . x . . ."; } /
 rule band on start { music(theme, 0.5); }                                      // loops; play(hop, 1, self) plays once
 ```
 
+How things look in the light (`games/lantern.rw`):
+
+```
+spawn coin shape=sphere color=0xffc24a metal=1 rough=0.2       // mirrors the sky; rough=1 is dull
+spawn lamp shape=sphere size=0.3,0.3,0.3 color=0xffc070 glow=1 light=7   // lights what is within 7 units; also in a prefab
+do @floor.bump = 1;                                            // the texture's bright parts stand out; 0 = flat
+world sky=0x1c2a52 horizon=0xb8674e fog=60 ambient=0.35        // dusk; half of a color is lost to the horizon's after 60 units
+```
+
 1. Define it. The reply counts warnings, such as copies that meet at a seam.
 2. `asset NAME` describes it in text. `asset NAME a.png` writes it for you to look at: a model from four sides, an anim in eight steps. You can't hear a sound, so read `asset NAME`: level and pitch over time. `asset NAME a.wav` and `mix a.wav` are for people.
 3. Define it again to change it. Everything that uses the name changes with it, also in a running game.

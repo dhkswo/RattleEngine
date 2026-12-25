@@ -17,8 +17,9 @@ pub const MESH: u8 = 7; // mesh name
 pub const TEXTURE: u8 = 8; // texture name; assets are kept as their index + 1, so 0 is none
 pub const MODEL: u8 = 9;
 pub const CLIP: u8 = 10;
-pub const SOUND: u8 = 11;
-pub const TUNE: u8 = 12;
+pub const EFFECT: u8 = 11;
+pub const SOUND: u8 = 12; // this and the next are heard, not seen
+pub const TUNE: u8 = 13;
 
 pub struct Prop {
     pub name: &'static [u8],
@@ -81,9 +82,13 @@ pub const ROUGH: usize = 47;
 pub const METAL: usize = 48;
 pub const BUMP: usize = 49;
 pub const LIGHT: usize = 50;
-pub const PROPS: usize = 51;
+pub const FX: usize = 51;
+pub const BURST: usize = 52;
+pub const FX_AGE: usize = 53;
+pub const FX_SHOWN: usize = 54;
+pub const PROPS: usize = 55;
 
-pub static PROP: [Prop; 51] = [
+pub static PROP: [Prop; 55] = [
     p(b"pos.x", NUM, 0, -16000, 16000, b"center, world units"),
     p(b"pos.y", NUM, 0, -16000, 16000, b"center, y is up"),
     p(b"pos.z", NUM, 0, -16000, 16000, b"center, +z is toward the default camera"),
@@ -135,6 +140,10 @@ pub static PROP: [Prop; 51] = [
     p(b"metal", NUM, 0, 0, 1, b"1 = a metal: no color of its own but in what it reflects"),
     p(b"bump", NUM, 32768, 0, 4, b"how deep tex looks, its bright parts as the high ones; 0 = flat"),
     p(b"light", NUM, 0, 0, 1000, b"a lamp of this color that reaches so many units, or 0; what stands in its light throws a shadow, itself aside. The nearest 16 count"),
+    p(b"fx", EFFECT, 0, 0, 4096, b"effect name or none: particles around the entity, turned and scaled with it, also if shape=none"),
+    p(b"burst", BOOL, 0, 0, 1, b"1 = all particles of fx start at once and live once; 0 = they come one by one, for ever"),
+    p(b"fxage", INT, 0, 0, 100000000, b"ticks since fx started; 0 starts it again"),
+    ro(b"fxshown", EFFECT, b"the effect that fxage belongs to"),
 ];
 
 pub const GRAVITY: usize = 0;
@@ -353,7 +362,7 @@ pub static EVENT: [Row; 12] = [
     r(b"end", 9, b"", b"end() ran; step refuses until load or `raw over 0`"),
 ];
 
-pub static COMMAND: [Row; 46] = [
+pub static COMMAND: [Row; 47] = [
     r(b"help", 0, b"help [commands|props|world|funcs|events|syntax|parts|assets|network|errors|NAME]", b"these tables"),
     r(b"world", 0, b"world SETTING=EXPR...", b"changes settings; with no argument prints them"),
     r(b"seed", 0, b"seed N", b"restarts rand()"),
@@ -364,6 +373,7 @@ pub static COMMAND: [Row; 46] = [
     r(b"texture", 0, b"texture NAME SIZE { STATEMENTS }", b"runs once per pixel of a SIZE x SIZE picture; help assets"),
     r(b"model", 0, b"model NAME { PART [of PART] PROP=E...; ... }", b"shapes on a skeleton; help parts, help assets"),
     r(b"anim", 0, b"anim NAME SECONDS { STATEMENTS }", b"runs for each pose of a model; help assets"),
+    r(b"effect", 0, b"effect NAME SECONDS COUNT { STATEMENTS }", b"particles; runs for each of them and each picture; help assets"),
     r(b"sound", 0, b"sound NAME SECONDS { STATEMENTS }", b"runs once per sample, 22050 a second; help assets"),
     r(b"tune", 0, b"tune NAME BPM { SOUND [VOLUME] \"NOTES\"; ... }", b"music from notes; help assets"),
     r(b"mix", 0, b"mix [FILE.wav]", b"all that has played since the start, as text or as a file"),
@@ -430,6 +440,10 @@ pub static ASSETS: &[&[u8]] = &[
     b"ANIM reads p (0..1 through the clip) and t (seconds). Sets PART.x y z pitch yaw roll scale, on top of the rest pose. Pitch swings a hanging limb back.",
     b"ANIM anim walk 0.6 { leg_l.pitch = sin(p * 360) * 35; leg_r.pitch = -leg_l.pitch; body.y = abs(sin(p * 360)) * 0.04; }",
     b"ANIM loops if p = 0 and p = 1 give the same pose. It fits every model that has the parts it names.",
+    b"EFFECT reads p (0..1 through a particle's life), t (seconds), i (0 to COUNT-1) and r1 r2 r3 (random, 0..1, new for each life). Sets x y z (from the entity), size, color (the entity's), glow, cube (1 = a box, else a ball), yaw, soft (if set, a haze that hides so much of what is behind it, 0..1).",
+    b"EFFECT effect fire 0.8 40 { let a = r1 * 360; x = cos(a) * 0.3 * (1 - p) * r2; z = sin(a) * 0.3 * (1 - p) * r2; y = p * (1 + r3); size = 0.3 * (1 - p); color = blend(0xffd060, 0xc02010, p); glow = 1; soft = 0.7; }",
+    b"EFFECT effect boom 0.6 30 { let a = r1 * 360; let up = r2 * 180 - 90; let d = 3 * (1 - (1 - p) * (1 - p)); x = cos(a) * cos(up) * d; z = sin(a) * cos(up) * d; y = sin(up) * d; size = 0.25 * (1 - p); color = 0xffa030; glow = 1; }",
+    b"EFFECT particles touch nothing. Soft ones and those that glow throw no shadow. End with size or soft at 0, or they vanish at once.",
     b"SOUND reads t (seconds), hz and len (of the note; 440 and SECONDS if played alone). Sets out, -1..1. sine saw square tri white low work only here.",
     b"SOUND sound jump 0.25 { out = square(300 + t * 1600) * (1 - t * 4) * 0.4; }",
     b"SOUND sound pluck 0.6 { out = low(saw(hz), 3000 * exp2(-t * 6) + 300) * exp2(-t * 7) * min((0.6 - t) * 20, 1); }",
@@ -438,6 +452,7 @@ pub static ASSETS: &[&[u8]] = &[
     b"TUNE tune theme 120 { pluck 0.5 \"c4 . e4 . g4 . e4 . | a3 . c4 . e4 . c4 .\"; hit 0.4 \"x . . . x . . . x . . . x . . .\"; }",
     b"USE in rules: play(jump, 1, self); music(theme, 0.5); stop(theme); mix FILE.wav writes what was heard",
     b"USE spawn hero shape=model model=hero anim=walk size=0.6,1.4,0.6; in rules: self.anim = walk; self.pace = 2;",
+    b"USE spawn camp shape=none fx=fire light=6 color=0xff9040; prefab bang shape=none fx=boom burst=1 ttl=40, then in rules: spawn(bang, x, y, z);",
     b"USE spawn wall size=8,3,1 tex=brick tile=2 color=0xffffff",
     b"CHECK asset NAME, then asset NAME FILE.png and look at it",
 ];

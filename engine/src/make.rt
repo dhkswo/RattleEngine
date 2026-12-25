@@ -4,6 +4,7 @@
 use alloc::vec::Vec;
 
 use crate::compile::Code;
+use crate::effect::Effect;
 use crate::fixed::{abs, clamp, max, min, mul, ONE};
 use crate::noise::channels;
 use crate::rig::{Clip, Model};
@@ -18,6 +19,7 @@ pub struct Bank {
     pub textures: Vec<Texture>,
     pub models: Vec<Model>,
     pub clips: Vec<Clip>,
+    pub effects: Vec<Effect>,
     pub sounds: Vec<Sound>, // and tunes
 }
 
@@ -34,7 +36,7 @@ pub struct Level {
 
 impl Bank {
     pub fn new() -> Bank {
-        Bank { textures: Vec::new(), models: Vec::new(), clips: Vec::new(), sounds: Vec::new() }
+        Bank { textures: Vec::new(), models: Vec::new(), clips: Vec::new(), effects: Vec::new(), sounds: Vec::new() }
     }
 }
 

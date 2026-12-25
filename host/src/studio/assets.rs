@@ -5,7 +5,7 @@ use crate::edit::Row;
 use crate::play::{Frame, PACES, Pace};
 use crate::session::App;
 
-pub const KINDS: [(&str, &str); 5] = [("texture", "텍스처"), ("model", "모델"), ("anim", "애니메이션"), ("sound", "소리"), ("tune", "음악")];
+pub const KINDS: [(&str, &str); 6] = [("texture", "텍스처"), ("model", "모델"), ("anim", "애니메이션"), ("effect", "효과"), ("sound", "소리"), ("tune", "음악")];
 
 #[derive(Clone, Default)]
 pub struct Preview {

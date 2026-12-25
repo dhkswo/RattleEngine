@@ -80,7 +80,7 @@ fn due(w: &mut World) {
     }
 }
 
-// Moves each entity's anim on, and starts a fade where a rule has changed it.
+// Moves each entity's anim and effect on, and starts a fade where a rule has changed the anim.
 fn animate(w: &mut World) {
     let rate = w.settings[RATE] >> 16;
     let mut i = 0;
@@ -100,6 +100,13 @@ fn animate(w: &mut World) {
                 p[PHASE] = if p[ONCE] != 0 { clamp(next, 0, ONE) } else { next & (ONE - 1) };
             }
             p[MIX] = min(p[MIX] + ONE * 20 / 3 / rate, ONE);
+        }
+        let p = &mut w.ents[i].p;
+        if p[FX] != p[FX_SHOWN] {
+            p[FX_SHOWN] = p[FX];
+            p[FX_AGE] = 0;
+        } else if p[FX] != 0 {
+            p[FX_AGE] = min(p[FX_AGE] + ONE, 100000000 * ONE);
         }
         i += 1;
     }

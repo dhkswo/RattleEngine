@@ -550,7 +550,7 @@ fn fuzz() {
         }
     }
     for l in ["step 20", "do @player.vel = 1000, -1000, 1000;", "do spawn(spark, 16000, -16000, 0);", "state", "diff", "look 20 9", "map xz 0 0 9 9 1", "press jump 2",
-        "shot a.png 16 9", "dump", "check", "help rule", "ray 0 9 0 0 -1 0", "eval 1073741824 * 1073741824 * -9, sqrt(1073741823), 1/0.00002", "world fov=5 ortho=4000", "raw tick 5", "raw spawn q id=900 mesh=9 shape=mesh", "raw next 1000", "raw contact 1 9", "raw due 9 respawn 77", "do @player.mesh = 4; @player.shape = mesh;", "get @player", "asset", "asset brick", "asset hero a.png", "asset walk", "do @guide.anim = wave; @guide.pace = -3;", "raw spawn z shape=model model=hero shown=walk back=wave mix=0.5 id=950", "get @player", "events 5", "rules"] {
+        "shot a.png 16 9", "dump", "check", "help rule", "effect puff 1 30 { x = r1 / p; size = p; soft = r2; }", "raw spawn fz fx=puff fxshown=puff fxage=99999999 burst=0 id=960", "do @player.fx = puff; @player.burst = 1;", "asset puff a.png", "ray 0 9 0 0 -1 0", "eval 1073741824 * 1073741824 * -9, sqrt(1073741823), 1/0.00002", "world fov=5 ortho=4000", "raw tick 5", "raw spawn q id=900 mesh=9 shape=mesh", "raw next 1000", "raw contact 1 9", "raw due 9 respawn 77", "do @player.mesh = 4; @player.shape = mesh;", "get @player", "asset", "asset brick", "asset hero a.png", "asset walk", "do @guide.anim = wave; @guide.pace = -3;", "raw spawn z shape=model model=hero shown=walk back=wave mix=0.5 id=950", "get @player", "events 5", "rules"] {
         lines.push(l.to_string());
     }
     let words: Vec<&str> = "0 1 -1 0.5 16000 -16000 1073741823 0.00001 99999999999 ( ) { } , ; = . * / % && @player @1 #hero #new $score self other box sphere mesh dynamic kinematic pos vel size mass bounce parent=@player ttl=1 shape=mesh rand( destroy( spawn( hero hat while if".split(' ').collect();
@@ -711,4 +711,70 @@ fn sorted_pictures_show_the_same() {
         }
     }
     assert!(hits > 8000, "{hits}");
+}
+
+#[test]
+fn effects() {
+    let mut e = Engine::new();
+    let fire = "effect fire 1 20 { y = p * 2; size = 0.4 * (1 - p); color = 0xff0000; glow = 1; }";
+    assert_eq!(good(&mut e, fire), "ok warnings=0\n");
+    for (text, code) in [
+        ("effect f 1 0 { }", "bad_value"), ("effect f 1 201 { }", "bad_value"), ("effect f 0 9 { }", "bad_value"), ("effect f 1 9 { vel = 1; }", "bad_name"),
+        ("effect f 1 9 { size = 1 / p; }", "div_zero"), ("effect f 1 9 { let i2 = 0; while i2 < 900 { i2 += 1; } }", "budget"), ("spawn q tex=fire", "bad_value"),
+    ] {
+        err(&mut e, text, code);
+    }
+    assert!(good(&mut e, "effect f 1 9 { size = 0; }").contains("warn no particle"));
+    assert!(good(&mut e, "effect f 1 9 { size = 1; }").contains("vanish at once"));
+    assert_eq!(good(&mut e, "effect f 1 9 { size = 1; soft = 1 - p; }"), "ok warnings=0\n");
+    let told = good(&mut e, "asset fire");
+    assert!(told.contains("particles=20") && told.contains("largest=0.4"), "{told}");
+    assert!(e.run(b"asset fire a.png").file.starts_with(b"\x89PNG"));
+
+    let count = |e: &Engine| {
+        let (solid, soft) = rattle_engine::render::things(&e.world, &e.bank);
+        (solid.len(), soft.len())
+    };
+    // One that was there from the start burns in full. One that starts later grows.
+    good(&mut e, "spawn a shape=none fx=fire");
+    assert_eq!(count(&e), (20, 0));
+    good(&mut e, "step 100\nspawn b shape=none fx=fire\nstep 30");
+    let (n, _) = count(&e);
+    assert!((29..=32).contains(&n), "{n}");
+    good(&mut e, "do destroy(@b); @a.fx = f;\nstep 60");
+    assert!((8..=9).contains(&count(&e).1));
+    // A burst is over after a life, and starts again on demand.
+    good(&mut e, "do @a.fx = fire; @a.burst = 1;\nstep 30");
+    assert_eq!(count(&e), (20, 0));
+    good(&mut e, "step 40");
+    assert_eq!(count(&e), (0, 0));
+    good(&mut e, "do @a.fxage = 0;\nstep 1");
+    assert_eq!(count(&e), (20, 0));
+    good(&mut e, "do @a.visible = 0;");
+    assert_eq!(count(&e), (0, 0));
+    // What is written out comes back the same, at the same moment.
+    good(&mut e, "do @a.visible = 1; @a.fx = f; @a.fxage = 7;\nstep 3");
+    let dump = good(&mut e, "dump");
+    let mut back = Engine::new();
+    let text: String = dump.lines().filter(|l| !l.starts_with("ok")).map(|l| format!("{l}\n")).collect();
+    good(&mut back, &text);
+    assert_eq!(good(&mut back, "dump"), dump);
+    assert_eq!(e.run(b"shot a.png 64 36").file, back.run(b"shot a.png 64 36").file);
+}
+
+#[test]
+fn soft_particles_hide_a_part() {
+    let mut e = Engine::new();
+    good(&mut e, "world shadows=0 cam=0,0,6 look=0,0,0\neffect mist 1 1 { size = 2; color = 0xffffff; soft = 0.5; glow = 1; }\nspawn wall pos=0,0,-3 size=20,20,1 color=0x000000");
+    let bare = middle(&e);
+    good(&mut e, "spawn m shape=none fx=mist");
+    let half = middle(&e);
+    assert!(bare[0] < 40 && (150..220).contains(&half[0]), "{bare:?} {half:?}");
+    // Nothing of it before a thing that is nearer, and nothing when it is behind the camera or around it.
+    good(&mut e, "do @wall.pos = 0, 0, 3;");
+    assert!(middle(&e)[0] < 40);
+    good(&mut e, "do @wall.pos = 0, 0, -3; @m.pos = 0, 0, 9;");
+    assert_eq!(middle(&e), bare);
+    good(&mut e, "do @m.pos = 0, 0, 6;");
+    assert_eq!(middle(&e), bare);
 }

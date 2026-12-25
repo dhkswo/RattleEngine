@@ -682,12 +682,12 @@ pub struct Editor {
 
 const GROUPS: [(&str, &[&str]); 4] = [
     ("변환", &["pos", "yaw", "pitch", "roll", "size", "scale"]),
-    ("모양", &["shape", "color", "tex", "tile", "bump", "rough", "metal", "light", "model", "mesh", "anim", "pace", "once", "glow", "visible"]),
+    ("모양", &["shape", "color", "tex", "tile", "bump", "rough", "metal", "light", "model", "mesh", "anim", "pace", "once", "fx", "burst", "glow", "visible"]),
     ("물리", &["body", "mass", "vel", "bounce", "friction", "grav", "drag", "sensor", "layer", "mask"]),
     ("연결", &["parent", "off", "player", "ttl"]),
 ];
 const LIVE: &str = "실행 중인 게임에만 바꿨습니다. 편집으로 돌아가면 사라집니다.";
-const HIDDEN: [&str; 8] = ["phase", "shown", "back", "back_phase", "mix", "ground", "id", "age"];
+const HIDDEN: [&str; 10] = ["fxage", "fxshown", "phase", "shown", "back", "back_phase", "mix", "ground", "id", "age"];
 
 // `pos.x=1 pos.y=2 pos.z=3 yaw=0` as pos=1,2,3 and yaw=0.
 fn pairs(text: &str) -> Vec<(String, String)> {
@@ -1131,10 +1131,11 @@ impl Editor {
                     "texture" => &[("tex", name), ("color", "0xffffff")],
                     "model" => &[("shape", "model"), ("model", name)],
                     "anim" => &[("anim", name)],
+                    "effect" => &[("fx", name)],
                     _ => &[],
                 };
                 if self.id() == 0 || values.is_empty() {
-                    self.note = "먼저 물체를 고르세요. 텍스처, 모델, 애니메이션을 입힐 수 있습니다.".into();
+                    self.note = "먼저 물체를 고르세요. 텍스처, 모델, 애니메이션, 효과를 입힐 수 있습니다.".into();
                     return false;
                 }
                 if self.playing {
@@ -1152,7 +1153,7 @@ impl Editor {
                 let eye = self.eye(app, aspect);
                 let (from, along) = eye.ray(x, y);
                 let under = pick(&app.engine.world, &eye, x, y);
-                let name = key.strip_prefix("p:").or(key.strip_prefix("model "));
+                let name = key.strip_prefix("p:").or(key.strip_prefix("model ")).or(key.strip_prefix("effect ").filter(|_| under.is_none()));
                 let Some(name) = name else {
                     let Some((_, id)) = under else {
                         self.note = "물체 위에 놓아 주세요.".into();
@@ -1171,6 +1172,8 @@ impl Editor {
                 let line = if key.starts_with("p:") {
                     let high = e.world.prefabs.iter().find(|p| p.name == name.as_bytes()).map_or(1.0, |p| real(p.p[SIZE + 1]));
                     format!("spawn {} from {name} pos={}", self.free_name(&e.world, name, ""), triple(add(at, AXIS[1], high / 2.0)))
+                } else if key.starts_with("effect ") {
+                    format!("spawn {} shape=none fx={name} pos={}", self.free_name(&e.world, name, ""), triple(at))
                 } else {
                     let Some(slot) = e.world.assets.iter().find(|a| a.name == name.as_bytes()).map(|a| a.slot) else { return false };
                     let m = &e.bank.models[slot];
@@ -2046,7 +2049,7 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
     #[test]
     fn drops_things_where_the_mouse_is() {
         let mut b = Bench::new("drop");
-        std::fs::write(&b.path, format!("model m {{ body size=1,2,1; }}\ntexture t 16 {{ color = 0xff0000; }}\n{TEXT}")).unwrap();
+        std::fs::write(&b.path, format!("model m {{ body size=1,2,1; }}\ntexture t 16 {{ color = 0xff0000; }}\neffect f 1 9 {{ y = p; }}\n{TEXT}")).unwrap();
         b.open();
         assert!(b.go(Edit::Drop("p:ball".into(), 0.5, 0.6)));
         let at = |b: &mut Bench| three(&b.app.engine.world.ents.last().unwrap().p[POS..]);
@@ -2066,6 +2069,9 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         let mut f = Frame { width: 200, height: 200, bgr: vec![0; 200 * 200 * 3] };
         b.ed.paint(&b.app.engine.world, &b.app.engine.world.settings, &mut f);
         assert!(f.bgr.iter().all(|c| *c == 0));
+        // An effect goes onto a thing, or stands on the ground by itself.
+        assert!(b.go(Edit::Drop("effect f".into(), 0.75, 0.5)) && b.text().contains("spawn #x pos=3,1,0 tex=t color=0xffffff fx=f\n"), "{}", b.text());
+        assert!(b.go(Edit::Drop("effect f".into(), 0.05, 0.9)) && b.text().contains(" shape=none fx=f pos="), "{}", b.text());
     }
 
     #[test]

@@ -197,6 +197,45 @@ pub fn files(custom: &str) -> Vec<Row> {
     out
 }
 
+// The rows that have every word that is looked for, in the name, the path or the kind, under the headings that they stand under.
+pub fn sift(rows: Vec<Row>, search: &str) -> Vec<Row> {
+    let words: Vec<String> = search.to_lowercase().split_whitespace().map(String::from).collect();
+    if words.is_empty() {
+        return rows;
+    }
+    let mut out: Vec<Row> = Vec::new();
+    let mut over: Vec<Row> = Vec::new(); // the headings of this row that aren't in `out` yet
+    let mut names: Vec<(i32, String)> = Vec::new(); // of all headings of this row
+    for r in rows {
+        names.retain(|n| n.0 < r.depth);
+        over.retain(|o| o.depth < r.depth);
+        if r.key.is_empty() {
+            names.push((r.depth, r.label.to_lowercase()));
+            over.push(r);
+            continue;
+        }
+        let all = names.iter().map(|n| n.1.as_str()).chain([r.key.to_lowercase().as_str(), &r.label.to_lowercase()]).collect::<Vec<_>>().join("\n");
+        if words.iter().all(|w| all.contains(w)) {
+            out.append(&mut over);
+            out.push(r);
+        }
+    }
+    // A heading that counts what is under it says how much of that is here.
+    for i in 0..out.len() {
+        let here = out[i + 1..].iter().take_while(|r| r.depth > out[i].depth).filter(|r| !r.key.is_empty()).count();
+        if out[i].key.is_empty()
+            && let Some((name, all)) = out[i].label.rsplit_once(" (")
+            && all.strip_suffix(')').is_some_and(|n| n.parse::<usize>().is_ok())
+        {
+            out[i].label = format!("{name} ({here}/{all}");
+        }
+    }
+    if out.is_empty() {
+        out.push(Row { key: String::new(), label: "찾은 것이 없습니다".into(), depth: 0 });
+    }
+    out
+}
+
 pub const NEW_GAME: &str = "// 화살표로 움직이고 스페이스로 뜁니다.
 world cam=0,8,12 look=0,0,0
 spawn floor body=static pos=0,-0.5,0 size=20,1,20 color=0x5a8f5a
@@ -233,6 +272,26 @@ mod tests {
         let f = look(&mut app, "texture brick").frame;
         assert!(rgb.chunks(3).zip(f.bgr.chunks(3)).all(|(a, b)| [a[2], a[1], a[0]] == b));
         assert!(picture(b"nothing").is_none() && inflate(&[3, 0]).is_some_and(|o| o.is_empty()) && inflate(&[0xff; 9]).is_none());
+    }
+
+    #[test]
+    fn finds_assets_and_files() {
+        let row = |key: &str, label: &str, depth| Row { key: key.into(), label: label.into(), depth };
+        let all = vec![
+            row("", "텍스처 (2)", 0), row("texture brick", "brick", 1), row("texture Grass", "Grass", 1), row("", "소리 (1)", 0), row("sound brick_hit", "brick_hit", 1),
+        ];
+        let found = |search: &str| sift(all.clone(), search).iter().map(|r| r.label.clone()).collect::<Vec<_>>().join(" ");
+        assert_eq!(sift(all.clone(), "  "), all);
+        assert_eq!(found("BRICK"), "텍스처 (1/2) brick 소리 (1/1) brick_hit");
+        assert_eq!(found("소리"), "소리 (1/1) brick_hit");
+        assert_eq!(found("bri tex"), "텍스처 (1/2) brick");
+        assert_eq!(found("grass 텍스처"), "텍스처 (1/2) Grass");
+        assert_eq!(found("nothing"), "찾은 것이 없습니다");
+        let files = vec![row("", "게임", 0), row("games/a.rw", "a.rw", 1), row("", "Custom", 0), row("", "deep", 1), row("Custom/deep/b.rw", "b.rw", 2), row("Custom/c.rw", "c.rw", 1)];
+        let found = |search: &str| sift(files.clone(), search).iter().map(|r| r.label.clone()).collect::<Vec<_>>().join(" ");
+        assert_eq!(found("b.rw"), "Custom deep b.rw");
+        assert_eq!(found("custom c.rw"), "Custom c.rw");
+        assert_eq!(found("게임"), "게임 a.rw");
     }
 
     #[test]

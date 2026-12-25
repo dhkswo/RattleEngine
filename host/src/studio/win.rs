@@ -394,6 +394,9 @@ fn typed(m: &MSG) -> bool {
         close_editor(false);
         return true;
     }
+    if seek_key(m.hwnd, m.wParam) {
+        return true;
+    }
     if m.wParam != VK_RETURN as usize {
         let mut class = [0u16; 16];
         unsafe { GetClassNameW(m.hwnd, class.as_mut_ptr(), 16) };
@@ -557,6 +560,11 @@ unsafe extern "system" fn main_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE if pull(w, m, b) => {}
             WM_SETCURSOR if a as HWND == w && pull(w, m, b) => return 1,
             WM_COMMAND if a >> 16 == EN_CHANGE as usize && with(|u| u.docks.filter == b as HWND) == Some(true) => filter_log(),
+            WM_COMMAND if a >> 16 == EN_CHANGE as usize && with(|u| u.docks.seek.contains(&(b as HWND))) == Some(true) => {
+                if let Some(shared) = with(|u| u.shared.clone()) {
+                    refresh_low(&shared);
+                }
+            }
             WM_COMMAND if a & 0xffff == VALUE && a >> 16 == EN_KILLFOCUS as usize => close_editor(true),
             WM_COMMAND if a >> 16 == 0 && b != 0 => press(a & 0xffff),
             WM_GETMINMAXINFO => {

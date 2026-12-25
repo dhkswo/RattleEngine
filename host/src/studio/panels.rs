@@ -75,6 +75,7 @@ pub struct Docks {
     pub filter: HWND,
     pub trouble: bool, // only lines that tell of something wrong
     pub log: String,
+    pub seek: [HWND; 2], // what to look for among the files and among the assets
     pub files_list: HWND,
     pub files: Vec<Row>,
     pub file: String, // the chosen one
@@ -247,13 +248,18 @@ pub fn make_docks(make: &Maker, main: HWND, dpi: i32, saved: &str) -> Docks {
         let filter = make.one_line(main);
         SendMessageW(filter, EM_SETCUEBANNER, 1, wide("기록에서 찾기").as_ptr() as LPARAM);
         let (files_list, assets_list) = (list_of(FILES, &[300]), list_of(ASSETS, &[300]));
+        let seek = ["이름이나 폴더로 찾기", "이름이나 종류로 찾기"].map(|hint| {
+            let w = make.one_line(main);
+            SendMessageW(w, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as LPARAM);
+            w
+        });
         let past_list = list_of(PAST, &[300]);
         let picture = make.control(main, "RattlePicture", "", 0, 0);
         let about = make.many_lines(main, true);
         let numbers: Vec<i32> = saved.split_whitespace().filter_map(|n| n.parse().ok()).collect();
         Docks {
             sizes: numbers.try_into().unwrap_or([230, 310, 200, 400]), pulled: None, low: Low::Log, chat: false, low_buttons, filter, trouble: false,
-            log: String::new(), files_list, files: Vec::new(), file: String::new(), assets_list, assets: Vec::new(), asset: String::new(), past_list, past_at: 0, picture, about,
+            log: String::new(), seek, files_list, files: Vec::new(), file: String::new(), assets_list, assets: Vec::new(), asset: String::new(), past_list, past_at: 0, picture, about,
             preview: Preview::default(), graph: play::Frame::default(), carried: None, over: None,
             // Not as any game is, so that the first look at one sets every button.
             scene: Scene { undo: true, redo: true, ..Scene::default() }, rows: Vec::new(), props: Vec::new(), folded: Vec::new(), search, list, title, props_list, meaning, editor,
@@ -359,10 +365,10 @@ pub fn refresh_docks(shared: &Shared) {
 }
 
 // The docks below: the log takes news by itself, files are looked for again, and a picture comes when it is made.
-fn refresh_low(shared: &Shared) {
-    let Some((low, files, files_list, old, assets_list, had, about, picture, key)) = with(|u| {
+pub fn refresh_low(shared: &Shared) {
+    let Some((low, seek, files, files_list, old, assets_list, had, about, picture, key)) = with(|u| {
         let d = &u.docks;
-        (d.low, d.files.clone(), d.files_list, d.assets.clone(), d.assets_list, d.preview.key.clone(), d.about, d.picture, d.asset.clone())
+        (d.low, d.seek, d.files.clone(), d.files_list, d.assets.clone(), d.assets_list, d.preview.key.clone(), d.about, d.picture, d.asset.clone())
     }) else {
         return;
     };
@@ -373,13 +379,14 @@ fn refresh_low(shared: &Shared) {
         };
         if low == Low::Files {
             let new = assets::files(&with(|u| text_of(u.custom)).filter(|c| !c.trim().is_empty()).unwrap_or("Custom".into()));
+            let new = assets::sift(new, &text_of(seek[0]));
             if new != files {
                 let n = new.len();
                 with(|u| u.docks.files = new);
                 show(files_list, n);
             }
         }
-        let new = with(|u| u.docks.scene.assets.clone()).unwrap_or_default();
+        let new = assets::sift(with(|u| u.docks.scene.assets.clone()).unwrap_or_default(), &text_of(seek[1]));
         if new != old {
             let n = new.len();
             with(|u| u.docks.assets = new);
@@ -413,6 +420,36 @@ fn refresh_low(shared: &Shared) {
             arrange_main();
         }
     }
+}
+
+// Keys in the boxes that look for files and assets: Enter takes the first that was found, the down arrow goes to the list, Esc empties the box.
+pub fn seek_key(w: HWND, key: usize) -> bool {
+    let Some(Some((which, list, first, shared))) = with(|u| {
+        let d = &u.docks;
+        let (which, list) = [(Which::Files, d.files_list), (Which::Assets, d.assets_list)][d.seek.iter().position(|s| *s == w)?];
+        Some((which, list, rows_of(u, which).iter().position(|r| !r.key.is_empty()), u.shared.clone()))
+    }) else {
+        return false;
+    };
+    match key as u16 {
+        VK_ESCAPE => set_text(w, ""),
+        VK_RETURN | VK_DOWN => {
+            if let Some(at) = first {
+                select(&shared, which, at);
+                unsafe {
+                    if key as u16 == VK_DOWN {
+                        let mut on: LVITEMW = zeroed();
+                        (on.state, on.stateMask) = (LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                        SetFocus(list);
+                        SendMessageW(list, LVM_SETITEMSTATE, at, &on as *const _ as LPARAM);
+                    }
+                    SendMessageW(list, LVM_ENSUREVISIBLE, at, 0);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 // New lines of the log.
@@ -958,10 +995,22 @@ pub fn shortcut(key: usize, text: bool) -> bool {
         return false;
     }
     let ctrl = held(VK_CONTROL);
+    // Ctrl+F looks among what one is looking at.
+    let low = with(|u| {
+        let (d, on) = (&u.docks, unsafe { GetFocus() });
+        [(Low::Files, d.files_list, d.seek[0]), (Low::Assets, d.assets_list, d.seek[1])].into_iter().find(|l| d.low == l.0 && (on == l.1 || on == l.2)).map(|l| l.2)
+    });
     match key as u16 {
         VK_F5 => press(PLAY),
         VK_F6 => press(RUN),
         VK_F7 => press(STEP),
+        VK_F if ctrl && low.flatten().is_some() => {
+            let seek = low.flatten().unwrap_or(null_mut());
+            unsafe {
+                SetFocus(seek);
+                SendMessageW(seek, EM_SETSEL, 0, -1);
+            }
+        }
         _ if text || playing || !with(|u| [u.view, u.docks.list, u.docks.props_list]).is_some_and(|w| w.contains(&unsafe { GetFocus() })) => return false,
         VK_O if ctrl => press(OPEN),
         VK_N if ctrl => press(NEW),
@@ -1137,6 +1186,7 @@ pub fn arrange_docks(r: &RECT) {
     }) else {
         return;
     };
+    let seek = with(|u| u.docks.seek).unwrap_or([null_mut(); 2]);
     let [search, list, title, props_list, meaning, filter, files_list, assets_list, picture, about, past_list] = d;
     let s = |n: i32| n * dpi / 96;
     let show = |w: HWND, on: bool| unsafe { ShowWindow(w, if on { SW_SHOWNA } else { SW_HIDE }) };
@@ -1159,7 +1209,7 @@ pub fn arrange_docks(r: &RECT) {
     place(status, x + s(288), y + gap + s(3), width - s(292), s(20));
     let y = y + gap + s(28);
     let inside = r.bottom - gap - y;
-    for (w, on) in [(log, Low::Log), (command, Low::Log), (filter, Low::Log), (buttons[5], Low::Log), (buttons[6], Low::Log), (files_list, Low::Files),
+    for (w, on) in [(log, Low::Log), (command, Low::Log), (filter, Low::Log), (buttons[5], Low::Log), (buttons[6], Low::Log), (files_list, Low::Files), (seek[0], Low::Files), (seek[1], Low::Assets),
         (buttons[7], Low::Files), (buttons[8], Low::Files), (buttons[9], Low::Files), (assets_list, Low::Assets), (past_list, Low::Past)]
     {
         show(w, on == low);
@@ -1178,7 +1228,8 @@ pub fn arrange_docks(r: &RECT) {
             place(buttons[6], x + width - s(54), r.bottom - gap - s(24), s(54), s(24));
         }
         Low::Files => {
-            place(files_list, x, y, width - s(96), inside);
+            place(seek[0], x, y, width - s(96), s(24));
+            place(files_list, x, y + s(28), width - s(96), inside - s(28));
             for (i, b) in buttons[7..10].iter().enumerate() {
                 place(*b, x + width - s(90), y + i as i32 * s(30), s(90), s(26));
             }
@@ -1196,7 +1247,8 @@ pub fn arrange_docks(r: &RECT) {
         Low::Assets => {
             let side = s(180).min(width / 4);
             let rest = width - side - gap * 2;
-            place(assets_list, x, y, side, inside);
+            place(seek[1], x, y, side, s(24));
+            place(assets_list, x, y + s(28), side, inside - s(28));
             place(picture, x + side + gap, y, rest / 2, inside - s(30));
             place(buttons[if wav { 10 } else { 11 }], x + side + gap, r.bottom - gap - s(26), s(130), s(26));
             place(about, x + side + gap * 2 + rest / 2, y, rest - rest / 2, inside);

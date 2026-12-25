@@ -579,6 +579,20 @@ fn fuzz() {
     assert!(failed > 10000 && failed < 50000, "{failed}");
 }
 
+// A cube of triangles looks just like a box, from every side.
+#[test]
+fn meshes() {
+    let mut e = Engine::new();
+    good(&mut e, "mesh cube v -0.5 -0.5 -0.5 0.5 -0.5 -0.5 0.5 -0.5 0.5 -0.5 -0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 0.5 0.5 0.5 -0.5 0.5 0.5 f 0 1 2 0 2 3 4 7 6 4 6 5 3 2 6 3 6 7 1 0 4 1 4 5 2 1 5 2 5 6 0 3 7 0 7 4");
+    good(&mut e, "spawn it size=3,2,4 color=0xc04040\nworld look=0,0,0");
+    for cam in ["0,0,9", "0,0,-9", "9,0,0", "-9,0,0", "5,6,7", "-7,5,-6", "4,-7,5", "-5,-6,-6"] {
+        good(&mut e, &format!("world cam={cam}\ndo @it.shape = box;"));
+        let solid = e.run(b"shot a.png 61 41").file;
+        good(&mut e, "do @it.shape = mesh; @it.mesh = cube;");
+        assert!(solid == e.run(b"shot a.png 61 41").file, "from {cam}");
+    }
+}
+
 // Sorting the items by tiles of the picture and by the sun's view only saves time.
 #[test]
 fn sorted_pictures_show_the_same() {

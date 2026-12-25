@@ -295,8 +295,8 @@ fn hit_mesh(w: &World, it: &Item, o: V3, d: V3) -> Option<(i64, V3)> {
         if facing > 0 {
             let s = fixed::sub(start, a);
             let q = fixed::cross(s, d);
-            let u = -fixed::dot(e2, q);
-            let v = fixed::dot(e1, q);
+            let u = fixed::dot(e2, q);
+            let v = -fixed::dot(e1, q);
             if u >= -1 && v >= -1 && u + v <= facing + 1 {
                 let t = div(fixed::dot(n, s), facing);
                 if t >= 0 && t < best {

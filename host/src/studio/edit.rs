@@ -30,6 +30,34 @@ fn commands(text: &[u8]) -> Vec<(usize, usize)> {
     out
 }
 
+// The same text, but each asset stands before the first thing that wears it.
+fn raised(text: &[u8]) -> Vec<u8> {
+    const WORN: [(&str, &str); 5] = [("tex", "texture"), ("model", "model"), ("mesh", "mesh"), ("anim", "anim"), ("fx", "effect")];
+    let mut text = text.to_vec();
+    let mut i = 0;
+    loop {
+        let fields = data::fields(&text);
+        let Some(f) = fields.get(i) else { return text };
+        i += 1;
+        let Some((_, kind)) = WORN.iter().find(|w| w.0 == f.name) else { continue };
+        let all = commands(&text);
+        let user = all.iter().find(|c| c.0 <= f.start && f.start < c.1).map_or(0, |c| c.0);
+        let made = all.iter().position(|&(a, b)| {
+            let mut words = text[a..b].split(|c| c.is_ascii_whitespace() || *c == b'{').filter(|w| !w.is_empty());
+            words.next() == Some(kind.as_bytes()) && words.next() == Some(f.value.as_bytes())
+        });
+        let Some(mut first) = made.filter(|m| all[*m].0 > user) else { continue };
+        let end = all[first].1;
+        while first > 0 && all[first - 1].0 > user && text[all[first - 1].0..].starts_with(b"//") {
+            first -= 1; // what is said of it goes along
+        }
+        let start = all[first].0;
+        let rest = &text[(end + 1).min(text.len())..];
+        // The fields before this one stay where they are in the list, since an asset has none.
+        text = [&text[..user], &text[start..end], b"\n", &text[user..start], rest].concat();
+    }
+}
+
 fn spawns(text: &[u8], custom: &str) -> Vec<Spawn> {
     let mut app = App::new();
     app.custom = custom.to_string();
@@ -825,9 +853,14 @@ impl Editor {
         if new == self.text {
             return false;
         }
+        let mut new = new;
         if let Err(why) = data::check(&self.path, &self.custom, &self.text, &new) {
-            self.note = why;
-            return false;
+            // Perhaps it only names an asset that the file makes further down.
+            new = raised(&new);
+            if data::check(&self.path, &self.custom, &self.text, &new).is_err() {
+                self.note = why;
+                return false;
+            }
         }
         if std::fs::read(&self.path).unwrap_or_default() != self.text {
             self.note = "그사이 다른 쪽에서 파일을 바꿨습니다. 다시 해 주세요.".into();
@@ -2072,6 +2105,23 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         // An effect goes onto a thing, or stands on the ground by itself.
         assert!(b.go(Edit::Drop("effect f".into(), 0.75, 0.5)) && b.text().contains("spawn #x pos=3,1,0 tex=t color=0xffffff fx=f\n"), "{}", b.text());
         assert!(b.go(Edit::Drop("effect f".into(), 0.05, 0.9)) && b.text().contains(" shape=none fx=f pos="), "{}", b.text());
+    }
+
+    #[test]
+    fn an_asset_made_further_down_moves_up() {
+        let mut b = Bench::new("raise");
+        std::fs::write(&b.path, "world sky=1\nspawn a // one\nspawn b\n\n// warm\neffect f 1 9 {\n  y = p;\n}\nspawn c fx=f").unwrap();
+        b.open();
+        b.go(Edit::Select("e2".into()));
+        assert!(b.go(Edit::Use("effect f".into())), "{}", b.ed.note);
+        assert_eq!(b.text(), "world sky=1\nspawn a // one\n// warm\neffect f 1 9 {\n  y = p;\n}\nspawn b fx=f\n\nspawn c fx=f");
+        // At the end of the file too, and only when it has to.
+        std::fs::write(&b.path, "spawn a\nspawn b\ntexture t 16 { color = u; }").unwrap();
+        b.open();
+        b.go(Edit::Select("e1".into()));
+        assert!(b.go(Edit::Set("tex".into(), "t".into())), "{}", b.ed.note);
+        assert_eq!(b.text(), "texture t 16 { color = u; }\nspawn a tex=t\nspawn b\n");
+        assert!(!b.go(Edit::Set("tex".into(), "nothing".into())));
     }
 
     #[test]

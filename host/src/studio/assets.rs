@@ -29,6 +29,18 @@ pub fn rows(app: &App) -> Vec<Row> {
     out
 }
 
+// The right half below the left one.
+fn stacked(f: &Frame) -> Frame {
+    let (wide, line) = (f.width / 2, (f.width * 3 + 3) & !3);
+    let next = (wide * 3 + 3) & !3;
+    let mut bgr = vec![0; next * f.height * 2];
+    for y in 0..f.height * 2 {
+        let from = y % f.height * line + y / f.height * wide * 3;
+        bgr[y * next..][..wide * 3].copy_from_slice(&f.bgr[from..][..wide * 3]);
+    }
+    Frame { width: wide, height: f.height * 2, bgr }
+}
+
 pub fn look(app: &mut App, key: &str) -> Preview {
     let name = key.split(' ').nth(1).unwrap_or_default();
     let text = app.engine.peek(format!("asset {name}").as_bytes()).text;
@@ -39,6 +51,10 @@ pub fn look(app: &mut App, key: &str) -> Preview {
         p.wav = file;
     } else {
         p.frame = picture(&file).unwrap_or_default();
+        // Eight moments beside each other are small in a narrow panel.
+        if key.starts_with("effect ") {
+            p.frame = stacked(&p.frame);
+        }
     }
     p
 }

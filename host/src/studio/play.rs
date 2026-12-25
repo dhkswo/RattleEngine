@@ -446,25 +446,39 @@ pub fn one_picture(game: &str, out: &str, w: &str, h: &str) {
         app.run(b"step 30");
         let (w, h) = (w.parse().map_err(|_| "width")?, h.parse().map_err(|_| "height")?);
         let mut gpu = Gpu::new()?;
-        let e = &app.engine;
         let mut light = None;
-        let mut next = || {
-            let mut scene = render::next_scene(&e.world, &e.bank, w as i64, h as i64, &light);
+        let draw = |e: &Engine, gpu: &mut Gpu, light: &mut Option<Probes>| {
+            let mut scene = render::next_scene(&e.world, &e.bank, w as i64, h as i64, light);
             let f = gpu.draw(e, &scene, w, h);
-            light = scene.probes.take();
+            *light = scene.probes.take();
             f
         };
-        let mut f = next()?;
+        let mut f = draw(&app.engine, &mut gpu, &mut light)?;
         let start = Instant::now();
         for _ in 0..10 {
-            f = next()?;
+            f = draw(&app.engine, &mut gpu, &mut light)?;
         }
         let ms = start.elapsed().as_secs_f64() * 100.0;
+        // The same while the game goes on, without what its ticks take.
+        let (mut moving, before) = (Duration::ZERO, gpu.sides);
+        for _ in 0..30 {
+            app.run(b"step 1");
+            let start = Instant::now();
+            draw(&app.engine, &mut gpu, &mut light)?;
+            moving += start.elapsed();
+        }
+        let sides = (gpu.sides.0 - before.0, gpu.sides.1 - before.1);
+        // The shadows that were kept have to look as new ones do.
+        let old = draw(&app.engine, &mut gpu, &mut light)?;
+        gpu.forget();
+        let new = draw(&app.engine, &mut gpu, &mut light)?;
+        let off = old.bgr.iter().zip(&new.bgr).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let moving = moving.as_secs_f64() * 1000.0 / 30.0;
         let stride = (w * 3 + 3) & !3;
         let rgb: Vec<u8> = f.bgr.chunks(stride).flat_map(|row| row[..w * 3].chunks(3).flat_map(|p| [p[2], p[1], p[0]])).collect();
         std::fs::write(out, rattle_engine::png::encode(&rgb, w, h)).map_err(|e| e.to_string())?;
         let cards: Vec<String> = crate::gpu::cards().iter().map(|c| format!("\n{} own_mb={}", c.0, c.1 >> 20)).collect();
-        Ok(format!("{} software={} ms={ms:.2}{}", gpu.name, gpu.soft, cards.concat()))
+        Ok(format!("{} software={} ms={ms:.2} moving_ms={moving:.2} lamp_sides={}/{} off={off}{}", gpu.name, gpu.soft, sides.0, sides.1, cards.concat()))
     })();
     let _ = std::fs::write(format!("{out}.txt"), answer.unwrap_or_else(|e: String| format!("error: {e}")));
 }

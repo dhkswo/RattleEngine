@@ -200,7 +200,7 @@ vec3 sky(vec3 d, float disc) {
 const THING_FS: &str = "
 uniform sampler2DArrayShadow map; uniform vec3 map_right, map_up, map_sun; uniform vec3 map_mids[3]; uniform vec4 map_sizes[3]; uniform float shadows;
 uniform vec3 forward; uniform float flat_lens;
-uniform sampler2DArrayShadow lamp_map; uniform int lamps, shadowed; uniform vec4 lamp_at[16]; uniform vec3 lamp_color[16];
+uniform sampler2DArrayShadow lamp_map; uniform int lamps, shadowed; uniform vec4 lamp_at[16], lamp_kept[16]; uniform vec3 lamp_color[16];
 uniform samplerBuffer probes; uniform float indirect;
 uniform samplerBuffer around; uniform sampler2DArray smalls; uniform float pixel; flat in vec2 mirror;
 out vec4 result;
@@ -214,8 +214,8 @@ vec3 shine(vec3 own, vec3 f0, vec3 n, vec3 d, vec3 from, float rough, float meta
 }
 // The sides are +x -x +y -y +z -z, with the axes that `SIDES` has.
 float reached(int i, vec3 place, vec3 n) {
-  if (shadows < 0.5 || i >= shadowed) return 1.0;
-  vec3 p = place - lamp_at[i].xyz; float far = lamp_at[i].w;
+  if (shadows < 0.5 || i >= shadowed || lamp_kept[i].x <= 0.0) return 1.0;
+  vec3 p = place - lamp_at[i].xyz; float far = lamp_kept[i].x;
   p += n * length(p) * (3.0 / 256.0);
   vec3 a = abs(p); vec3 v; int side;
   if (a.x >= a.y && a.x >= a.z) { side = p.x > 0.0 ? 0 : 1; v = vec3(p.y, p.z, a.x); }
@@ -225,7 +225,7 @@ float reached(int i, vec3 place, vec3 n) {
   float deep = ((far + 0.02) - 2.0 * far * 0.02 / z) / (far - 0.02) * 0.5 + 0.5;
   vec2 uv = v.xy / v.z * 0.96 * 0.5 + 0.5; float sum = 0.0;
   for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++)
-    sum += float((2 - abs(x)) * (2 - abs(y))) * texture(lamp_map, vec4(uv + vec2(x, y) * 1.2 / 256.0, float(i * 6 + side), deep));
+    sum += float((2 - abs(x)) * (2 - abs(y))) * texture(lamp_map, vec4(uv + vec2(x, y) * 1.2 / 256.0, lamp_kept[i].y * 6.0 + float(side), deep));
   return sum / 16.0;
 }
 float lit(vec3 place, vec3 n) {
@@ -598,7 +598,18 @@ pub struct Gpu {
     map_frames: Vec<u32>,
     lamp_map: u32,
     lamp_frames: Vec<u32>, // six for each lamp
+    kept: Vec<Kept>, // whose shadows they hold
+    pub sides: (u64, u64), // of lamps, that were drawn, of those that were needed
+    count: u64, // pictures
     sheets: Sheets,
+}
+
+// The shadows of a lamp that were drawn for an earlier picture. A side is drawn again only if something in it changed.
+struct Kept {
+    lamp: i64,
+    far: f64, // how far they reach, a little more than the light, so that a fire may flicker
+    sides: [u64; 6], // prints of what each shows; 0 = nothing yet
+    used: u64, // the last picture that needed them
 }
 
 // Where each side of a lamp looks, and what is right and up there.
@@ -815,7 +826,7 @@ impl Gpu {
             let (map, map_frames) = depths(&more, MAP, PARTS)?;
             let (lamp_map, lamp_frames) = depths(&more, SIDE, MOST_LAMPS * 6)?;
             Ok(Gpu {
-                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, probes, shadowed: usize::MAX, waited: std::time::Duration::ZERO, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
+                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, probes, shadowed: usize::MAX, waited: std::time::Duration::ZERO, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames, kept: Vec::new(), sides: (0, 0), count: 0,
                 sheets: Sheets::default(),
             })
         }
@@ -951,23 +962,44 @@ impl Gpu {
             }
         }
         // What each side of each lamp sees. A lamp whose light is out of view needs no shadows.
-        let mut lit = Vec::new();
-        for (i, lamp) in air.lamps.iter().enumerate() {
-            let (at, reach) = (along(three(lamp.at), eye, -1.0), real(lamp.reach));
-            lit.push(shadows && i < self.shadowed && inside(at, reach));
-            for t in all.iter().filter(|t| lit[i] && !t.it.glow && t.it.id != lamp.id) {
+        self.count += 1;
+        let lit: Vec<bool> = air.lamps.iter().take(MOST_LAMPS).enumerate().map(|(i, l)| shadows && i < self.shadowed && inside(along(three(l.at), eye, -1.0), real(l.reach))).collect();
+        let mut prints: Vec<u64> = vec![0; if lit.contains(&true) { all.len() } else { 0 }];
+        let mut made = HashMap::new();
+        let mut due: Vec<(usize, usize, usize)> = Vec::new(); // the lamp, its place among the kept, the side
+        for (i, lamp) in air.lamps.iter().enumerate().filter(|l| lit.get(l.0) == Some(&true)) {
+            let slot = self.slot(lamp.id, real(lamp.reach), &air.lamps, &lit);
+            let (at, far) = (along(three(lamp.at), eye, -1.0), self.kept[slot].far);
+            let mut seen: [Vec<(usize, f64)>; 6] = Default::default();
+            let mut now = [mix(&[lamp.at[0], lamp.at[1], lamp.at[2]]); 6];
+            for (n, t) in all.iter().enumerate().filter(|t| !t.1.it.glow && t.1.it.id != lamp.id) {
                 let to = along(t.mid, at, -1.0);
                 let r = real(t.it.round).max(0.001);
-                let far = dot(to, to).sqrt();
-                if far - r > reach {
+                let away = dot(to, to).sqrt();
+                if away - r > far {
                     continue;
                 }
                 for (k, [ahead, right, up]) in SIDES.into_iter().enumerate() {
                     let z = dot(to, ahead);
                     let edge = z * 1.05 + r * 1.5;
                     if z > -r && dot(to, right).abs() < edge && dot(to, up).abs() < edge {
-                        add(&mut groups, PARTS + 1 + i * 6 + k, t, r / (far - r).max(0.01) * SIDE as f64 / 2.0);
+                        if prints[n] == 0 {
+                            prints[n] = casts(t.it, w, bank, &mut made);
+                        }
+                        now[k] = (now[k].rotate_left(5) ^ prints[n]).wrapping_mul(MIX);
+                        seen[k].push((n, r / (away - r).max(0.01) * SIDE as f64 / 2.0));
                     }
+                }
+            }
+            for k in 0..6 {
+                self.sides.1 += 1;
+                if self.kept[slot].sides[k] != now[k].max(1) {
+                    self.sides.0 += 1;
+                    self.kept[slot].sides[k] = now[k].max(1);
+                    for (n, dots) in &seen[k] {
+                        add(&mut groups, PARTS + 1 + due.len(), &all[*n], *dots);
+                    }
+                    due.push((i, slot, k));
                 }
             }
         }
@@ -1043,24 +1075,23 @@ impl Gpu {
             }
 
             // ---- shadows of lamps ----
-            if shadows && lit.iter().any(|l| *l) {
+            if !due.is_empty() {
                 let p = &self.map_program;
                 (m.UseProgram)(p.id);
                 p.one(m, "to_map", 2.0);
                 glViewport(0, 0, SIDE, SIDE);
                 glEnable(GL_POLYGON_OFFSET_FILL);
                 glPolygonOffset(1.5, 2.0);
-                for (i, lamp) in air.lamps.iter().enumerate().filter(|l| lit[l.0]) {
-                    p.three(m, "map_mid", &small(along(three(lamp.at), eye, -1.0)));
-                    p.four(m, "map_size", &[0.0, 0.02, real(lamp.reach).max(0.03) as f32, 0.0]);
-                    for (k, [ahead, right, up]) in SIDES.into_iter().enumerate() {
-                        (m.BindFramebuffer)(FRAMEBUFFER, self.lamp_frames[i * 6 + k]);
-                        glClear(GL_DEPTH_BUFFER_BIT);
-                        p.three(m, "map_sun", &small(ahead));
-                        p.three(m, "map_right", &small(right));
-                        p.three(m, "map_up", &small(up));
-                        run(p, PARTS + 1 + i * 6 + k);
-                    }
+                for (n, (i, slot, k)) in due.iter().enumerate() {
+                    let [ahead, right, up] = SIDES[*k];
+                    p.three(m, "map_mid", &small(along(three(air.lamps[*i].at), eye, -1.0)));
+                    p.four(m, "map_size", &[0.0, 0.02, self.kept[*slot].far as f32, 0.0]);
+                    (m.BindFramebuffer)(FRAMEBUFFER, self.lamp_frames[slot * 6 + k]);
+                    glClear(GL_DEPTH_BUFFER_BIT);
+                    p.three(m, "map_sun", &small(ahead));
+                    p.three(m, "map_right", &small(right));
+                    p.three(m, "map_up", &small(up));
+                    run(p, PARTS + 1 + n);
                 }
                 glDisable(GL_POLYGON_OFFSET_FILL);
             }
@@ -1110,7 +1141,10 @@ impl Gpu {
             if !air.lamps.is_empty() {
                 let at: Vec<f32> = air.lamps.iter().flat_map(|l| small(along(three(l.at), eye, -1.0)).into_iter().chain([real(l.reach) as f32])).collect();
                 let color: Vec<f32> = air.lamps.iter().flat_map(|l| small(three(l.color))).collect();
+                // Without shadows that were drawn at some time, a lamp's light goes everywhere.
+                let kept: Vec<f32> = air.lamps.iter().flat_map(|l| self.kept.iter().position(|k| k.lamp == l.id).map_or([0.0; 4], |n| [self.kept[n].far as f32, n as f32, 0.0, 0.0])).collect();
                 p.four(m, "lamp_at", &at);
+                p.four(m, "lamp_kept", &kept);
                 p.three(m, "lamp_color", &color);
             }
             (m.ActiveTexture)(GL_TEXTURE0 + 3);
@@ -1231,6 +1265,34 @@ impl Gpu {
                 return Err(format!("OpenGL error {wrong:#x}"));
             }
             Ok(Frame { width, height, bgr })
+        }
+    }
+
+    // The place of a lamp's shadows: its own from before, a new one, or that of the lamp which hasn't been needed for longest.
+    fn slot(&mut self, lamp: i64, reach: f64, lamps: &[render::Lamp], lit: &[bool]) -> usize {
+        let at = self.kept.iter().position(|k| k.lamp == lamp).unwrap_or_else(|| {
+            let new = Kept { lamp, far: 0.0, sides: [0; 6], used: 0 };
+            if self.kept.len() < MOST_LAMPS {
+                self.kept.push(new);
+                return self.kept.len() - 1;
+            }
+            let needed = |k: &Kept| lamps.iter().zip(lit).any(|(l, on)| *on && l.id == k.lamp);
+            let old = (0..MOST_LAMPS).filter(|n| !needed(&self.kept[*n])).min_by_key(|n| self.kept[*n].used).unwrap_or(0);
+            self.kept[old] = new;
+            old
+        });
+        let k = &mut self.kept[at];
+        k.used = self.count;
+        if reach > k.far || reach < k.far * 0.6 {
+            (k.far, k.sides) = ((reach * 1.2).max(0.03), [0; 6]);
+        }
+        at
+    }
+
+    // Draws every lamp's shadows again for the next picture.
+    pub fn forget(&mut self) {
+        for k in &mut self.kept {
+            k.sides = [0; 6];
         }
     }
 
@@ -1456,6 +1518,25 @@ impl Gpu {
     }
 }
 
+const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+fn mix(all: &[i64]) -> u64 {
+    all.iter().fold(MIX, |h, v| (h.rotate_left(5) ^ *v as u64).wrapping_mul(MIX))
+}
+
+// Changes with everything that a thing's shadow depends on. `made` holds the prints of meshes and textures, which many things share.
+fn casts(it: &Item, w: &rattle_engine::world::World, bank: &rattle_engine::make::Bank, made: &mut HashMap<(bool, usize), u64>) -> u64 {
+    let mut h = mix(&[it.shape, it.center[0], it.center[1], it.center[2], it.half[0], it.half[1], it.half[2], it.round]);
+    h ^= mix(it.axes.as_flattened()).rotate_left(17);
+    if let Some(m) = w.meshes.get(it.mesh).filter(|_| it.shape == 3) {
+        h ^= made.entry((true, it.mesh)).or_insert_with(|| mix(m.v.as_flattened()) ^ m.f.iter().flatten().fold(MIX, |h, v| (h ^ *v as u64).wrapping_mul(MIX))).rotate_left(29);
+    }
+    if it.holes && it.skin > 0 {
+        h ^= mix(&[it.tile, *made.entry((false, it.skin)).or_insert_with(|| print(&bank.textures[it.skin - 1])) as i64]).rotate_left(53);
+    }
+    h.max(1)
+}
+
 fn print(t: &rattle_engine::make::Texture) -> u64 {
     t.levels[0].px.iter().fold(t.levels[0].size as u64, |h, p| (h ^ u32::from_le_bytes(*p) as u64).wrapping_mul(0x100000001b3))
 }
@@ -1512,7 +1593,7 @@ impl Program {
 
 const NAMES: &[&str] = &[
     "right", "up", "forward", "lens", "flat_", "map_right", "map_up", "map_sun", "map_mid", "map_size", "to_map", "skin", "skinned", "top", "low", "sun", "sunshine",
-    "from_sky", "from_ground", "fog", "map", "map_mids", "map_sizes", "shadows", "flat_lens", "lamps", "lamp_at", "lamp_color", "lamp_map", "plain", "deep", "near_by", "from",
+    "from_sky", "from_ground", "fog", "map", "map_mids", "map_sizes", "shadows", "flat_lens", "lamps", "lamp_at", "lamp_kept", "lamp_color", "lamp_map", "plain", "deep", "near_by", "from",
     "how", "corners", "glow", "around", "smalls", "pixel", "probes", "indirect", "shadowed",
 ];
 

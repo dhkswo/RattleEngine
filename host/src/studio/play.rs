@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rattle_engine::bounce::Probes;
+use rattle_engine::bounce::{self, Probes};
 use rattle_engine::engine::{Engine, aim};
 use rattle_engine::fixed::ONE;
 use rattle_engine::schema::{CAM, INDIRECT, LOOK, PITCH, PLAYER, POS, RATE, ROLL, YAW};
@@ -59,6 +59,7 @@ pub struct Status {
 pub struct Pace {
     pub ticks: u32,
     pub draw: u32,
+    pub wait: u32, // of `draw`, for the card to finish
     pub lines: u32, // rows of the picture
 }
 
@@ -238,6 +239,8 @@ struct Painter {
     drawn: bool, // once at least
     light: Option<Probes>, // that bounced in the picture before
     grade: Grade,
+    steady: Steady,
+    waited: Duration, // for the card, by the last picture
     settings: Settings,
 }
 
@@ -263,6 +266,52 @@ impl Grade {
         }
         (self.plain, self.since) = (!self.plain, now);
         true
+    }
+}
+
+// How large a picture this computer draws in time, from what the last ones took.
+#[derive(Default)]
+struct Steady {
+    spent: Vec<Duration>,
+    from: Option<(usize, Duration)>, // the size before the last step down, and what a picture took then
+    rest: Option<Instant>, // until then smaller is no help
+}
+
+impl Steady {
+    // After a picture of `height` rows: how many the next may have, if that changes. `wanted`: the rows there is room for.
+    fn next(&mut self, grade: &mut Grade, card: bool, height: usize, wanted: usize, took: Duration, time: Duration, now: Instant) -> Option<usize> {
+        // One slow picture says nothing, so the middle one of a few counts.
+        self.spent.push(took);
+        if self.spent.len() < 7 {
+            return None;
+        }
+        self.spent.sort();
+        let took = self.spent[3];
+        self.spent.clear();
+        let late = took > time * 17 / 20;
+        // Below so many rows, less light is better than a coarser picture.
+        let fine = if card { 540 } else { 240 };
+        // Where two thirds of the time don't depend on the size, a smaller picture is only a worse one.
+        let in_vain = self.from.filter(|&(rows, was)| {
+            let (fewer, faster) = (1.0 - (height as f64 / rows as f64).powi(2), 1.0 - took.as_secs_f64() / was.as_secs_f64());
+            late && faster < fewer / 3.0
+        });
+        if in_vain.is_some() {
+            self.rest = Some(now + Duration::from_secs(30));
+        }
+        self.from = None;
+        if grade.judge(late && (height <= fine || in_vain.is_some()), took < time / 2 && height >= wanted.min(fine * 2), now) {
+            return in_vain.map(|i| i.0);
+        }
+        if let Some((rows, _)) = in_vain {
+            return Some(rows);
+        }
+        if late && height > 120 && self.rest.is_none_or(|r| now >= r) {
+            self.from = Some((height, took));
+            let part = (time.as_secs_f64() * 0.75 / took.as_secs_f64()).sqrt().clamp(0.5, 0.875);
+            return Some(((height as f64 * part) as usize).max(120));
+        }
+        (took < time * 3 / 5 && height < wanted).then(|| (height + height / 8).min(wanted))
     }
 }
 
@@ -338,14 +387,29 @@ impl Painter {
         if let Some(Ok(card)) = &mut self.card {
             card.shadowed = [0, 0, 4, usize::MAX][quality as usize & 3];
         }
-        let light = self.light.take().filter(|_| goes);
+        let mut light = self.light.take().filter(|_| goes);
+        // While the card draws with the bounced light of the picture before, another thread works out the next.
+        let ahead = light.is_some() && e.world.settings[INDIRECT] > 0 && matches!(self.card, Some(Ok(_)));
+        let indirect = e.world.settings[INDIRECT];
+        if ahead {
+            e.world.settings[INDIRECT] = 0;
+        }
         let mut scene = render::next_scene(&e.world, &e.bank, width as i64, height as i64, &light);
+        if ahead {
+            e.world.settings[INDIRECT] = indirect;
+            scene.probes = light.take();
+        }
         if quality < 3 {
             scene.mirrors.of.fill(0);
             scene.mirrors.seen.clear();
         }
-        let frame = self.paint(shared, e, &scene, width, height);
-        self.light = scene.probes.take();
+        let (e, seen) = (&mut *e, &scene);
+        let (frame, next) = std::thread::scope(|s| {
+            let (world, bank) = (&e.world, &e.bank);
+            let next = ahead.then(|| s.spawn(move || bounce::probes(world, bank, seen, &seen.probes)));
+            (self.paint(shared, e, seen, width, height), next.and_then(|n| n.join().ok()))
+        });
+        self.light = next.or(scene.probes.take());
         e.world.settings = old;
         frame
     }
@@ -353,6 +417,7 @@ impl Painter {
     fn paint(&mut self, shared: &Shared, e: &Engine, scene: &render::Scene, width: usize, height: usize) -> Frame {
         if let Some(Ok(card)) = &mut self.card {
             let done = card.draw(e, scene, width, height);
+            self.waited = card.waited;
             if !std::mem::replace(&mut self.drawn, true) || done.is_err() {
                 self.settled();
             }
@@ -504,7 +569,7 @@ struct Game {
 pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
     let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), padded: false, map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), ticked: Duration::ZERO, wrote: false, quiet: false, sounded: 0 };
     let (mut frames, mut second, mut fps) = (0, Instant::now(), 0);
-    let mut painter = Painter { card: None, drawn: false, light: None, grade: Grade::new(), settings: Settings::new() };
+    let mut painter = Painter { card: None, drawn: false, light: None, grade: Grade::new(), steady: Steady::default(), waited: Duration::ZERO, settings: Settings::new() };
     let mut carded = false;
     #[cfg(windows)]
     let mut pads = crate::pad::Pads::default();
@@ -575,6 +640,7 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
                 }
                 None => aim(&mut e.world, &eye),
             };
+            painter.waited = Duration::ZERO;
             let mut frame = painter.draw(&shared, e, (height * size.0 / size.1).max(1), height, goes);
             if g.debug {
                 g.editor.paint(&e.world, &old, &mut frame);
@@ -591,23 +657,19 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
             let ticked = std::mem::take(&mut g.ticked);
             if goes {
                 let mut all = lock(&shared.pace);
-                all.push_back(Pace { ticks: ticked.as_micros() as u32, draw: took.as_micros() as u32, lines: height as u32 });
+                all.push_back(Pace { ticks: ticked.as_micros() as u32, draw: took.as_micros() as u32, wait: painter.waited.as_micros() as u32, lines: height as u32 });
                 while all.len() > PACES {
                     all.pop_front();
                 }
             }
             // As sharp as this computer can draw in time.
             let time = Duration::from_micros(1_000_000 / if most > 0 { most as u64 } else { 60 });
-            // Below so many rows, less light is better than a coarser picture.
-            let fine = if card { 540 } else { 240 };
-            if !goes {
-                // This one says nothing about the pictures of a running game.
-            } else if painter.grade.judge(took > time * 17 / 20 && height <= fine, took < time / 3 && height >= size.1.min(fine * 2), Instant::now()) {
-                // The next picture shows what that changed.
-            } else if took > time * 17 / 20 && height > 120 {
-                g.lines = height - height / 8;
-            } else if took < time / 2 && g.lines < if card { MOST_LINES } else { 720 } {
-                g.lines += g.lines / 8;
+            // Only the pictures of a running game say how fast the next ones are.
+            if goes {
+                let wanted = size.1.min(if card { MOST_LINES } else { 720 }).max(1);
+                if let Some(lines) = painter.steady.next(&mut painter.grade, card, height, wanted, took, time, Instant::now()) {
+                    g.lines = lines;
+                }
             }
         }
         if second.elapsed() >= Duration::from_secs(1) {
@@ -947,6 +1009,37 @@ mod tests {
 
     // Slow machines may stay below, but never above, and the ticks don't change.
     #[test]
+    fn keeps_pictures_large_enough() {
+        // What a picture costs: so much whatever its size, so much for 1080 rows, and a slow one now and then.
+        let play = |same: f64, by_size: f64, plain: f64| {
+            let (mut steady, mut grade, mut lines) = (Steady::default(), Grade::new(), 1080);
+            let (time, mut now, mut least) = (Duration::from_micros(16_667), Instant::now(), 1080);
+            for i in 0..3000 {
+                let light = if grade.plain { plain } else { 1.0 };
+                let ms = same + by_size * light * (lines as f64 / 1080.0).powi(2) + if i % 9 == 0 { 12.0 } else { 0.0 };
+                let took = Duration::from_secs_f64(ms / 1000.0);
+                now += took.max(time);
+                if let Some(n) = steady.next(&mut grade, true, lines, 1080, took, time, now) {
+                    lines = n;
+                }
+                least = least.min(lines);
+            }
+            (lines, least)
+        };
+        // A slow picture now and then costs nothing, and neither does work that a smaller picture doesn't save.
+        assert_eq!(play(9.0, 2.0, 1.0), (1080, 1080));
+        let (last, least) = play(20.0, 0.5, 1.0);
+        assert!(last >= 900 && least >= 540, "{last} {least}");
+        let (last, _) = play(40.0, 100.0, 1.0);
+        assert!((200..=800).contains(&last), "{last}");
+        // A card that is too slow for the size gets one that it draws in time.
+        let (last, _) = play(2.0, 50.0, 0.8);
+        assert!((350..=640).contains(&last), "{last}");
+        let (last, _) = play(1.0, 600.0, 0.9);
+        assert!((120..=200).contains(&last), "{last}");
+    }
+
+    #[test]
     fn keeps_to_the_most() {
         let shared = Shared::new(App::new());
         *lock(&shared.size) = (64, 36);
@@ -985,7 +1078,7 @@ mod tests {
         let mut app = App::new();
         app.load_game("../games/lantern.rw", &mut Vec::new());
         let shared = Shared::new(App::new());
-        let mut p = Painter { card: None, drawn: false, light: None, grade: Grade::new(), settings: Settings::new() };
+        let mut p = Painter { card: None, drawn: false, light: None, grade: Grade::new(), steady: Steady::default(), waited: Duration::ZERO, settings: Settings::new() };
         let mut draw = |q: i64| {
             shared.quality.store(q, Ordering::Relaxed);
             p.draw(&shared, &mut app.engine, 64, 36, false).bgr
@@ -1002,7 +1095,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let shared = Shared::new(App::new());
         shared.use_gpu.store(true, Ordering::Relaxed);
-        let mut p = Painter { card: None, drawn: false, light: None, grade: Grade::new(), settings: Settings { folder: folder.clone() } };
+        let mut p = Painter { card: None, drawn: false, light: None, grade: Grade::new(), steady: Steady::default(), waited: Duration::ZERO, settings: Settings { folder: folder.clone() } };
         assert!(!p.by_card(&shared) && lock(&shared.drawer).starts_with("CPU ("));
         assert!(!folder.join(TRYING).exists(), "no card is no crash");
         assert_eq!(p.draw(&shared, &mut app.engine, 16, 9, false).bgr.len(), 48 * 9);

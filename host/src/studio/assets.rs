@@ -105,7 +105,7 @@ pub fn figures(paces: &[Pace], time: u32) -> String {
     };
     let Some(last) = paces.last() else { return "게임을 실행하면 그림 한 장마다 걸린 시간이 나옵니다.\n".into() };
     let late = paces.iter().filter(|p| p.ticks + p.draw > time).count();
-    line("게임 계산 (초록)", |p| p.ticks) + &line("그리기 (파랑)", |p| p.draw)
+    line("게임 계산 (초록)", |p| p.ticks) + &line("그리기 (파랑)", |p| p.draw) + &line("  그중 그래픽 카드를 기다린 시간", |p| p.wait)
         + &format!("한 장에 쓸 수 있는 시간 (빨간 선)  {}ms\n늦은 그림  {}장 중 {late}장\n그림 높이  {}줄\n", ms(time), paces.len(), last.lines)
 }
 
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn draws_the_pace() {
-        let p = |ticks, draw| Pace { ticks, draw, lines: 240 };
+        let p = |ticks, draw| Pace { ticks, draw, wait: 0, lines: 240 };
         let all = [p(1000, 3000), p(2000, 18000)];
         let f = graph(&all, 10000);
         let blue = |x: usize| (0..f.height).filter(|y| f.bgr[(y * f.width + x) * 3] == 0xe8).count();

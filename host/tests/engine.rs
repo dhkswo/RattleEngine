@@ -614,7 +614,18 @@ fn light() {
     good(&mut e, "spawn lamp shape=sphere size=0.1,0.1,0.1 pos=0.5,0.5,2.5 color=0xff0000 light=4");
     let red = middle(&e);
     assert!(red[0] > night[0] + 60 && red[1] < night[1] + 5, "{red:?}");
-    good(&mut e, "do @lamp.light = 1;");
+    // What stands between them throws a shadow, unless it glows, belongs to the lamp, stands behind it or shadows are off.
+    good(&mut e, "world shadows=1\nspawn b size=0.4,0.4,0.2 pos=0.3,0.3,1.8");
+    assert_eq!(middle(&e), night);
+    for (away, back) in [("@b.glow = 1", "@b.glow = 0"), ("@b.pos = 0.6, 0.6, 2.8", "@b.pos = 0.3, 0.3, 1.8"), ("@b.visible = 0", "@b.visible = 1")] {
+        good(&mut e, &format!("do {away};"));
+        assert_eq!(middle(&e), red, "{away}");
+        good(&mut e, &format!("do {back};"));
+        assert_eq!(middle(&e), night, "{back}");
+    }
+    good(&mut e, "world shadows=0");
+    assert_eq!(middle(&e), red);
+    good(&mut e, "do destroy(@b); @lamp.light = 1;");
     assert_eq!(middle(&e), night);
     // Fog turns what is far into the horizon's color.
     good(&mut e, "world horizon=0x0000ff fog=2");

@@ -11,14 +11,18 @@ spawn left_house body=static pos=-7,3,-6 size=5,6,14 tex=brick tile=2 color=0xff
 spawn right_house body=static pos=7,2.5,-7 size=5,5,16 tex=brick tile=2 color=0xffffff
 spawn tower body=static pos=1,6,-30 size=5,12,5 tex=brick tile=2 color=0xffffff
 
-prefab post body=static size=0.14,3,0.14 color=0x303438 metal=1 rough=0.4
+prefab post body=static size=0.14,3.4,0.14 color=0x303438 metal=1 rough=0.4
+prefab arm size=0.7,0.06,0.06 color=0x303438 metal=1 rough=0.4
 prefab lamp #lamp shape=sphere size=0.34,0.34,0.34 color=0xffc070 glow=1 light=7
-spawn post_a from post pos=-3.6,1.5,2
-spawn lamp_a from lamp pos=-3.6,3.1,2
-spawn post_b from post pos=3.6,1.5,-3
-spawn lamp_b from lamp pos=3.6,3.1,-3
-spawn post_c from post pos=-3.6,1.5,-9
-spawn lamp_c from lamp pos=-3.6,3.1,-9
+spawn post_a from post pos=-3.6,1.7,2
+spawn arm_a from arm pos=-3.3,3.35,2
+spawn lamp_a from lamp pos=-3,3.1,2
+spawn post_b from post pos=3.6,1.7,-3
+spawn arm_b from arm pos=3.3,3.35,-3
+spawn lamp_b from lamp pos=3,3.1,-3
+spawn post_c from post pos=-3.6,1.7,-9
+spawn arm_c from arm pos=-3.3,3.35,-9
+spawn lamp_c from lamp pos=-3,3.1,-9
 
 spawn gold shape=sphere pos=-1.3,0.7,2.5 size=1.4,1.4,1.4 color=0xffc24a metal=1 rough=0.2
 spawn chalk shape=sphere pos=0.6,0.5,3.6 size=1,1,1 color=0xe8e4dc rough=1

@@ -686,6 +686,7 @@ pub struct Scene {
     pub sun: V3,
     wide: i64, // of a pixel at distance 1, or anywhere if ortho
     pub air: Air,
+    sides: Vec<Vec<usize>>, // for each lamp, the items that may keep its light from something; none without shadows
 }
 
 pub fn scene(w: &World, bank: &Bank, width: i64, height: i64) -> Scene {
@@ -708,7 +709,8 @@ pub fn sorted(w: &World, bank: &Bank, width: i64, height: i64, sort: bool) -> Sc
     let shade = shade(&all, sun, sort);
     let wide = camera.high * 2 / height;
     let air = air(w, sun);
-    Scene { all, camera, width, height, tiles, shade, sun, wide, air }
+    let sides = if s[SHADOWS] == 0 { Vec::new() } else { beside(&all, &air.lamps) };
+    Scene { all, camera, width, height, tiles, shade, sun, wide, air, sides }
 }
 
 // What the pixel before met and what shaded it, each plus 1, or 0.
@@ -748,7 +750,15 @@ fn color(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Bef
         let above = fixed::along(at, hit.n, 655);
         lit = w.settings[SHADOWS] == 0 || !shaded(w, bank, &scene.all, scene.shade.over(above), &mut before.shade, above, scene.sun);
     }
-    let v = surface(it, &scene.air, own, at, n, d, scene.sun, lit);
+    let mut hidden = 0;
+    let mut i = 0;
+    while i < scene.sides.len() {
+        if behind(w, bank, scene, i, at, hit.n) {
+            hidden = hidden | 1 << i;
+        }
+        i += 1;
+    }
+    let v = surface(it, &scene.air, own, at, n, d, scene.sun, lit, hidden);
     shown(if fog == 0 { curve(v) } else { hazy(&scene.air, curve(v), hit.t, fog) })
 }
 
@@ -760,6 +770,7 @@ fn color(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Bef
 const MOST_LAMPS: usize = 16;
 
 pub struct Lamp {
+    pub id: i64, // the entity, which doesn't stand in its own light
     pub at: V3,
     pub color: V3,
     pub reach: i64,
@@ -806,6 +817,57 @@ fn between(a: V3, b: V3, t: i64) -> V3 {
     [a[0] + mul(b[0] - a[0], t), a[1] + mul(b[1] - a[1], t), a[2] + mul(b[2] - a[2], t)]
 }
 
+fn beside(all: &Vec<Item>, lamps: &Vec<Lamp>) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lamps.len() {
+        let lamp = &lamps[i];
+        let mut some = Vec::new();
+        let mut k = 0;
+        while k < all.len() {
+            let it = &all[k];
+            if !it.glow && it.id != lamp.id && within(fixed::sub(it.center, lamp.at), lamp.reach + it.round) {
+                some.push(k);
+            }
+            k += 1;
+        }
+        out.push(some);
+        i += 1;
+    }
+    out
+}
+
+fn within(v: V3, reach: i64) -> bool {
+    abs(v[0]) < reach && abs(v[1]) < reach && abs(v[2]) < reach && fixed::length(v) < reach
+}
+
+// Whether something stands between a surface and a lamp that would light it.
+fn behind(w: &World, bank: &Bank, scene: &Scene, lamp: usize, at: V3, n: V3) -> bool {
+    let l = &scene.air.lamps[lamp];
+    let above = fixed::along(at, n, 655);
+    let to = fixed::sub(l.at, above);
+    if !within(to, l.reach) || fixed::dot(to, n) <= 0 {
+        return false;
+    }
+    let far = fixed::length(to);
+    let d = fixed::normal(to);
+    let some = &scene.sides[lamp];
+    let mut k = 0;
+    while k < some.len() {
+        let it = &scene.all[some[k]];
+        let from = fixed::sub(above, it.center);
+        if near(it, from, d, far) {
+            if let Some((t, _)) = meet(w, bank, it, from, d) {
+                if t < far {
+                    return true;
+                }
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
 pub fn air(w: &World, sun: V3) -> Air {
     let s = &w.settings;
     let top = linears(s[SKY]);
@@ -825,7 +887,7 @@ pub fn air(w: &World, sun: V3) -> Air {
     while i < w.ents.len() {
         let p = &w.ents[i].p;
         if p[LIGHT] > 0 && p[VISIBLE] != 0 && !w.ents[i].dead {
-            let lamp = Lamp { at: [p[POS], p[POS + 1], p[POS + 2]], color: linears(p[COLOR_P]), reach: p[LIGHT] };
+            let lamp = Lamp { id: w.ents[i].id, at: [p[POS], p[POS + 1], p[POS + 2]], color: linears(p[COLOR_P]), reach: p[LIGHT] };
             let far = fixed::length(fixed::sub(lamp.at, cam));
             let mut k = lamps.len();
             while k > 0 && fixed::length(fixed::sub(lamps[k - 1].at, cam)) > far {
@@ -880,7 +942,7 @@ fn shine(it: &Item, own: V3, f0: V3, n: V3, d: V3, from: V3) -> V3 {
     [one(0), one(1), one(2)]
 }
 
-fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool) -> V3 {
+fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool, hidden: i64) -> V3 {
     let f0 = between([ONE / 25, ONE / 25, ONE / 25], own, it.metal);
     // From everywhere: the sky and the ground.
     let up = (n[1] + ONE) / 2;
@@ -913,7 +975,7 @@ fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool
     while i < a.lamps.len() {
         let lamp = &a.lamps[i];
         let to = fixed::sub(lamp.at, at);
-        if abs(to[0]) < lamp.reach && abs(to[1]) < lamp.reach && abs(to[2]) < lamp.reach {
+        if hidden >> i & 1 == 0 && abs(to[0]) < lamp.reach && abs(to[1]) < lamp.reach && abs(to[2]) < lamp.reach {
             let far = fixed::length(to);
             if far < lamp.reach && far > 0 {
                 let x = div(far, lamp.reach);

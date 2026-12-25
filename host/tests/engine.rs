@@ -723,7 +723,7 @@ fn mirrors_show_what_is_around() {
     for thing in ["shape=box size=3,3,1 glow=1", "shape=sphere size=3,3,3", "shape=mesh size=3,3,3", "tex=red color=0xffffff size=3,3,1"] {
         good(&mut e, &format!("texture red 16 {{ color = 0xff0000; }}\nspawn b {thing} pos=0,0,9 {}", if thing.contains("tex") { "" } else { "color=0xff0000" }));
         let red = middle(&e);
-        assert!(red[0] > 90 && red[1] < 60, "{thing}: {red:?}");
+        assert!(red[0] > 70 && red[1] < 30, "{thing}: {red:?}");
         good(&mut e, "do @m.rough = 0.7;");
         let dull = middle(&e);
         assert!(dull[0].abs_diff(dull[1]) < 10, "{dull:?}");

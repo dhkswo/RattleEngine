@@ -355,7 +355,7 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
             };
             let mut frame = draw(e, (height * size.0 / size.1).max(1), height);
             if g.debug {
-                g.editor.paint(&e.world, &mut frame);
+                g.editor.paint(&e.world, &old, &mut frame);
             }
             e.world.settings = old;
             e.eye = eye;

@@ -4,7 +4,7 @@
 use rattle_engine::fixed::ONE;
 use rattle_engine::lexer::{T_AT, T_END, T_NAME, T_TAG, T_TEXT, depth, lex};
 use rattle_engine::rig;
-use rattle_engine::schema::{CAM, FOV, LOOK, OFF, ORTHO, PARENT, PITCH, POS, ROLL, SHAPE_P, SIZE, VISIBLE, YAW};
+use rattle_engine::schema::{BODY_P, CAM, FOV, LOOK, OFF, ORTHO, PARENT, PITCH, POS, ROLL, SENSOR, SHAPE_P, SIZE, VISIBLE, YAW};
 use rattle_engine::world::World;
 
 use crate::data::{self, Field};
@@ -65,6 +65,34 @@ fn put(text: &[u8], span: (usize, usize), name: &str, value: &str) -> Vec<u8> {
         }
     };
     [&text[..from], new.as_bytes(), &text[to..]].concat()
+}
+
+// The values in a file that belong to `world`, `global`, `var` or `p:NAME`.
+fn fields_of(text: &[u8], key: &str) -> Vec<Field> {
+    let (kind, owner) = match key {
+        "world" => ("세계 설정", ""),
+        "global" => ("게임 값", ""),
+        "var" => ("기본 값", ""),
+        s => ("원형", s.strip_prefix("p:").unwrap_or("?")),
+    };
+    data::fields(text).into_iter().filter(|f| f.kind == kind && f.owner == owner).collect()
+}
+
+// Puts a value of one of these into a file.
+fn placed(text: &[u8], key: &str, name: &str, value: &str) -> Vec<u8> {
+    if let Some(f) = fields_of(text, key).into_iter().rfind(|f| f.name == name) {
+        return data::replaced(text, &f, value);
+    }
+    // A setting that the file doesn't have yet, or a prefab's property.
+    let (first, owner) = key.strip_prefix("p:").map_or((key, ""), |p| ("prefab", p));
+    let is_it = |a: usize, b: usize| {
+        let words: Vec<&[u8]> = text[a..b].split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect();
+        words.first() == Some(&first.as_bytes()) && (owner.is_empty() || words.get(1) == Some(&owner.as_bytes()))
+    };
+    match commands(text).into_iter().rfind(|(a, b)| is_it(*a, *b)) {
+        Some(span) => put(text, span, name, value),
+        None => [text, format!("\n{key} {name}={value}\n").as_bytes()].concat(),
+    }
 }
 
 // Takes a value out of a command, also if it is written in parts, as `off.x=1`.
@@ -216,13 +244,13 @@ struct Eye {
 }
 
 impl Eye {
-    fn of(w: &World, aspect: f64) -> Eye {
-        let at = three(&w.settings[CAM..]);
-        let forward = unit(add(three(&w.settings[LOOK..]), at, -1.0));
+    fn of(settings: &[i64], aspect: f64) -> Eye {
+        let at = three(&settings[CAM..]);
+        let forward = unit(add(three(&settings[LOOK..]), at, -1.0));
         let sky = if forward[0].abs() + forward[2].abs() < 0.001 { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
         let right = unit(cross(forward, sky));
-        let ortho = w.settings[ORTHO] != 0;
-        let high = if ortho { real(w.settings[ORTHO]) / 2.0 } else { (real(w.settings[FOV]).to_radians() / 2.0).tan() };
+        let ortho = settings[ORTHO] != 0;
+        let high = if ortho { real(settings[ORTHO]) / 2.0 } else { (real(settings[FOV]).to_radians() / 2.0).tan() };
         Eye { at, forward, right, up: cross(right, forward), high, wide: high * aspect, ortho }
     }
 
@@ -277,9 +305,13 @@ fn pick(w: &World, eye: &Eye, x: f64, y: f64) -> Option<(f64, i64)> {
 
 type Boxed = (usize, ([f64; 3], [[f64; 3]; 3], [f64; 3]));
 
+fn is_seen(p: &[i64]) -> bool {
+    p[VISIBLE] != 0 && p[SHAPE_P] != 0
+}
+
 // All that can be seen.
 fn boxes(w: &World) -> Vec<Boxed> {
-    let seen = |i: &usize| !w.ents[*i].dead && w.ents[*i].p[VISIBLE] != 0 && w.ents[*i].p[SHAPE_P] != 0;
+    let seen = |i: &usize| !w.ents[*i].dead && is_seen(&w.ents[*i].p);
     (0..w.ents.len()).filter(seen).map(|i| (i, frame_of(w, i))).collect()
 }
 
@@ -347,6 +379,80 @@ fn mixed(f: &mut Frame, a: (f64, f64), b: (f64, f64), rgb: [u8; 3], thick: i64, 
     }
 }
 
+// The edges of a box, by its corners.
+fn frame_lines(f: &mut Frame, eye: &Eye, corner: &[[f64; 3]; 8], rgb: [u8; 3], much: f64) {
+    for (a, b) in (0..8).flat_map(|n| (0..3).map(move |k| (n, n | 1 << k))).filter(|(a, b)| a != b) {
+        if let (Some(a), Some(b)) = (eye.place(corner[a]), eye.place(corner[b])) {
+            mixed(f, a, b, rgb, 1, much);
+        }
+    }
+}
+
+const SENSES: [u8; 3] = [90, 230, 120]; // sensors, and what else collides
+const HIDES: [u8; 3] = [150, 90, 255]; // what isn't drawn
+
+// What the game has but doesn't show: sensors, hidden things, and where a thing collides if that isn't its picture.
+fn marks(w: &World, eye: &Eye, chosen: &[i64], playing: bool, frame: &mut Frame) {
+    for (i, e) in w.ents.iter().enumerate().filter(|(_, e)| !e.dead) {
+        let p = &e.p;
+        let (body, sensor, seen) = (p[BODY_P] != 0, p[BODY_P] != 0 && p[SENSOR] != 0, is_seen(p));
+        let (at, axes, half) = frame_of(w, i);
+        let turned = p[PITCH] != 0 || p[YAW] != 0 || p[ROLL] != 0;
+        // The engine's colliders never turn, and that of a model or a mesh is its box.
+        let other = body && p[SHAPE_P] >> 16 != 2 && (turned || p[SHAPE_P] >> 16 > 2);
+        if sensor || playing && body || other && chosen.contains(&e.id) {
+            let much = if sensor { 0.8 } else { 0.5 };
+            if p[SHAPE_P] >> 16 == 2 {
+                // A ball is round from everywhere.
+                let on = |k: i32| {
+                    let (s, c) = (k as f64 * std::f64::consts::TAU / 24.0).sin_cos();
+                    eye.place(add(add(at, eye.right, c * half[0]), eye.up, s * half[0]))
+                };
+                for k in 0..24 {
+                    if let (Some(a), Some(b)) = (on(k), on(k + 1)) {
+                        mixed(frame, a, b, SENSES, 1, much);
+                    }
+                }
+            } else {
+                frame_lines(frame, eye, &corners(&(at, AXIS, half)), SENSES, much);
+            }
+        }
+        if !seen {
+            if !sensor {
+                frame_lines(frame, eye, &corners(&(at, if body { AXIS } else { axes }, half)), HIDES, 0.7);
+            }
+            // Something to click on.
+            if let Some((x, y)) = eye.place(at) {
+                let (dx, dy) = (DOT * frame.height as f64 / frame.width as f64, DOT);
+                let ends = [(x - dx, y), (x, y - dy), (x + dx, y), (x, y + dy)];
+                for k in 0..4 {
+                    line(frame, ends[k], ends[(k + 1) % 4], if sensor { SENSES } else { HIDES }, 1);
+                }
+            }
+        }
+    }
+}
+
+const DOT: f64 = 0.014; // of the picture's height
+
+// The hidden thing whose mark is under the mouse.
+fn marked(w: &World, eye: &Eye, aspect: f64, x: f64, y: f64) -> Option<i64> {
+    let far = |i: usize| eye.place(three(&w.ents[i].p[POS..])).map(|(a, b)| ((a - x) * aspect).hypot(b - y));
+    let all = (0..w.ents.len()).filter(|i| !w.ents[*i].dead && !is_seen(&w.ents[*i].p)).filter_map(|i| Some((far(i)?, w.ents[i].id)));
+    all.filter(|m| m.0 < DOT * 1.4).min_by(|a, b| a.0.total_cmp(&b.0)).map(|m| m.1)
+}
+
+// The game's camera, as one sees it from elsewhere: its middle, the corners of its picture, and a mark on top.
+fn camera(eye: &Eye, game: &Eye) -> ([f64; 3], [[f64; 3]; 4], [[f64; 3]; 3]) {
+    let long = eye.tenth(game.at) * 1.2;
+    // As big from anywhere. Its picture keeps its shape, at the distance where it is `long` high.
+    let (high, wide) = (long * 0.5, long * 0.5 * game.wide / game.high);
+    let deep = if game.ortho { long } else { (high / game.high).min(long * 2.0) };
+    let mid = add(game.at, game.forward, deep);
+    let on = |x: f64, y: f64| add(add(mid, game.right, x * wide), game.up, y * high);
+    (game.at, [on(-1.0, -1.0), on(1.0, -1.0), on(1.0, 1.0), on(-1.0, 1.0)], [on(-0.5, 1.15), on(0.5, 1.15), on(0.0, 1.7)])
+}
+
 // Lines a unit apart on the ground, or ten if the eye is far, where nothing stands before them.
 fn grid(w: &World, eye: &Eye, view: &View, frame: &mut Frame) {
     const HALF: i64 = 10;
@@ -404,6 +510,8 @@ pub enum Edit {
     Tool(Tool),
     Snap(bool),
     Grid(bool),
+    Marks(bool), // of what the game doesn't show
+    CameraHere,  // the game's camera goes where the person looks from
     Focus,
     GameCamera,
     Add(String), // box, ball, floor, or a prefab's name
@@ -454,6 +562,7 @@ pub struct Scene {
     pub tool: Tool,
     pub snap: bool,
     pub grid: bool,
+    pub marks: bool,
     pub free: bool, // the view isn't the game's camera
     pub note: String, // the last thing that went wrong, or was done
     pub past: Vec<Row>, // the changes to this file; the key is what `Goto` takes
@@ -545,7 +654,7 @@ struct Band {
 }
 
 // All that a picture shows of the editor.
-pub type Looks = (Option<View>, String, Vec<i64>, Tool, bool, bool, (f64, f64));
+pub type Looks = (Option<View>, String, Vec<i64>, Tool, bool, bool, bool, (f64, f64));
 
 #[derive(Default)]
 pub struct Editor {
@@ -555,6 +664,8 @@ pub struct Editor {
     pub tool: Tool,
     pub snap: bool,
     pub no_grid: bool,
+    no_marks: bool,   // while editing
+    marks_play: bool, // while the game runs
     pub view: Option<View>,
     pub note: String,
     pub stale: bool, // someone else has changed the file
@@ -607,7 +718,11 @@ fn triple(v: [f64; 3]) -> String {
 impl Editor {
     pub fn looks(&self) -> Looks {
         let band = self.band.as_ref().filter(|b| b.drawn).map_or((-1.0, -1.0), |b| b.to);
-        (self.view.filter(|_| !self.playing), self.selected.clone(), self.also.clone(), self.tool, self.pull.is_some(), self.no_grid || self.playing, band)
+        (self.view.filter(|_| !self.playing), self.selected.clone(), self.also.clone(), self.tool, self.pull.is_some(), self.no_grid || self.playing, self.marks(), band)
+    }
+
+    fn marks(&self) -> bool {
+        if self.playing { self.marks_play } else { !self.no_marks }
     }
 
     fn id(&self) -> i64 {
@@ -780,6 +895,7 @@ impl Editor {
             Edit::Drop(key, ..) => format!("끌어 놓기: {}", key.strip_prefix("p:").unwrap_or(key)),
             Edit::Parent(child, parent) if parent.is_empty() => format!("{}: 부모에서 떼기", of(child)),
             Edit::Parent(child, parent) => format!("{}: 부모 = {}", of(child), of(parent)),
+            Edit::CameraHere => "게임 카메라 옮기기".into(),
             Edit::Copy => format!("{all}: 복제"),
             Edit::Remove => format!("{all}: 지우기"),
             Edit::Up => format!("{all}: {}", match self.tool {
@@ -836,27 +952,7 @@ impl Editor {
             let of = |id| values.iter().filter(|v| v.0 == id).map(|v| (name.to_string(), v.1.clone())).collect();
             return self.write_all(of);
         }
-        let field = self.fields().into_iter().rfind(|f| f.name == name);
-        let new = match field {
-            Some(f) => data::replaced(&self.text, &f, value),
-            None => {
-                // A setting that the file doesn't have yet, or a prefab's property.
-                let first = match self.selected.as_str() {
-                    s if s.starts_with("p:") => "prefab",
-                    s => s,
-                }.as_bytes().to_vec();
-                let name_of = self.selected.strip_prefix("p:").unwrap_or("").to_string();
-                let is_it = |a: usize, b: usize| {
-                    let words: Vec<&[u8]> = self.text[a..b].split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect();
-                    words.first() == Some(&&first[..]) && (name_of.is_empty() || words.get(1) == Some(&name_of.as_bytes()))
-                };
-                match commands(&self.text).into_iter().rfind(|(a, b)| is_it(*a, *b)) {
-                    Some(span) => put(&self.text, span, name, value),
-                    None => [&self.text[..], format!("\n{} {name}={value}\n", self.selected).as_bytes()].concat(),
-                }
-            }
-        };
-        self.write(new)
+        self.write(placed(&self.text, &self.selected, name, value))
     }
 
     // What each of the chosen things gets. If they are several, only the parts of `x,y,z` that the person changed are for the others.
@@ -929,17 +1025,6 @@ impl Editor {
         self.write(new)
     }
 
-    // The values in the file that belong to what is selected, if that isn't an entity.
-    fn fields(&self) -> Vec<Field> {
-        let (kind, owner) = match self.selected.as_str() {
-            "world" => ("세계 설정", ""),
-            "global" => ("게임 값", ""),
-            "var" => ("기본 값", ""),
-            s => ("원형", s.strip_prefix("p:").unwrap_or("?")),
-        };
-        data::fields(&self.text).into_iter().filter(|f| f.kind == kind && f.owner == owner).collect()
-    }
-
     fn free_name(&self, w: &World, base: &str, more: &str) -> String {
         let base = base.trim_end_matches(|c: char| c.is_ascii_digit());
         let base = if base.is_empty() { "thing" } else { base };
@@ -976,15 +1061,13 @@ impl Editor {
             Edit::Mark(x, y) => {
                 self.band = Some(Band { from: (x, y), to: (x, y), drawn: false, kept: self.ids() });
                 let eye = self.eye(app, aspect);
-                if let Some((_, id)) = pick(&app.engine.world, &eye, x, y) {
+                if let Some(id) = self.at_mouse(&app.engine.world, &eye, aspect, x, y) {
                     self.toggle(id);
                 }
             }
             Edit::Grid(on) => self.no_grid = !on,
-            Edit::Set(name, value) => return self.set(app, &name, &value),
-            Edit::Tool(t) => self.tool = t,
-            Edit::Snap(on) => self.snap = on,
-            Edit::GameCamera => self.view = None,
+            Edit::Marks(on) if self.playing => self.marks_play = on,
+            Edit::Marks(on) => self.no_marks = !on,
             Edit::Focus => {
                 if let Some(i) = self.index(&app.engine.world) {
                     let (at, _, half) = frame_of(&app.engine.world, i);
@@ -1010,7 +1093,7 @@ impl Editor {
             Edit::Down(x, y) => self.down(app, aspect, x, y),
             Edit::Drag(x, y) => self.drag(app, aspect, x, y),
             Edit::Up => return self.up(app),
-            Edit::Undo | Edit::Redo | Edit::Goto(_) | Edit::Add(_) | Edit::Drop(..) | Edit::Parent(..) | Edit::Copy | Edit::Remove if self.playing => {
+            Edit::Undo | Edit::Redo | Edit::Goto(_) | Edit::CameraHere | Edit::Add(_) | Edit::Drop(..) | Edit::Parent(..) | Edit::Copy | Edit::Remove if self.playing => {
                 self.note = "실행 중에는 파일을 바꾸지 않습니다. 편집으로 돌아가서 해 주세요.".into();
             }
             Edit::Undo | Edit::Redo | Edit::Goto(_) if self.unseen(app) => {
@@ -1100,6 +1183,28 @@ impl Editor {
                 return self.insert(&line, next);
             }
             Edit::Parent(child, parent) => return self.parent(app, &child, &parent),
+            Edit::CameraHere => {
+                self.read(app);
+                let Some(v) = self.view.filter(|_| !app.game.is_empty()) else { return false };
+                let w = &mut app.engine.world;
+                let old = v.enter(w);
+                let new = std::mem::replace(&mut w.settings, old);
+                let mut text = self.text.clone();
+                for (name, at) in [("cam", CAM), ("look", LOOK)] {
+                    text = placed(&text, "world", name, &triple(three(&new[at..])));
+                }
+                if new[ORTHO] != w.settings[ORTHO] {
+                    text = placed(&text, "world", "ortho", &number(real(new[ORTHO])));
+                }
+                if self.write(text) {
+                    self.view = None;
+                    return true;
+                }
+            }
+            Edit::Set(name, value) => return self.set(app, &name, &value),
+            Edit::Tool(t) => self.tool = t,
+            Edit::Snap(on) => self.snap = on,
+            Edit::GameCamera => self.view = None,
             Edit::Copy => {
                 self.read(app);
                 let Some(mut spans) = self.spans() else { return false };
@@ -1158,11 +1263,11 @@ impl Editor {
         match &self.view {
             Some(v) if !self.playing => {
                 let old = v.enter(w);
-                let eye = Eye::of(w, aspect);
+                let eye = Eye::of(&w.settings, aspect);
                 w.settings = old;
                 eye
             }
-            _ => Eye::of(w, aspect),
+            _ => Eye::of(&w.settings, aspect),
         }
     }
 
@@ -1196,8 +1301,21 @@ impl Editor {
                 return;
             }
         }
-        self.choose(pick(w, &eye, x, y).map_or(String::new(), |(_, id)| format!("e{id}")));
+        let key = match self.at_mouse(w, &eye, aspect, x, y) {
+            Some(id) => format!("e{id}"),
+            None => String::new(),
+        };
+        // The game's camera belongs to the world's settings.
+        let game = (self.marks() && self.view.is_some() && !self.playing).then(|| eye.place(Eye::of(&w.settings, aspect).at)).flatten();
+        let camera = game.is_some_and(|(a, b)| ((a - x) * aspect).hypot(b - y) < 0.03);
+        self.choose(if camera { "world".into() } else { key });
         self.band = Some(Band { from: (x, y), to: (x, y), drawn: false, kept: Vec::new() }).filter(|_| !self.playing);
+    }
+
+    // The thing under the mouse. The mark of a hidden one comes before what is behind it.
+    fn at_mouse(&self, w: &World, eye: &Eye, aspect: f64, x: f64, y: f64) -> Option<i64> {
+        let mark = if self.marks() { marked(w, eye, aspect, x, y) } else { None };
+        mark.or_else(|| pick(w, eye, x, y).map(|p| p.1))
     }
 
     // Chooses what is whole in the box, so that the floor under it isn't.
@@ -1211,8 +1329,9 @@ impl Editor {
         }
         let w = &app.engine.world;
         let within = |a: f64, b: f64, v: f64| a.min(b) <= v && v <= a.max(b);
+        let marks = !self.no_marks;
         let inside = |b: &Boxed| corners(&b.1).iter().all(|c| eye.place(*c).is_some_and(|p| within(band.from.0, x, p.0) && within(band.from.1, y, p.1)));
-        let mut ids: Vec<i64> = boxes(w).iter().filter(|b| inside(b)).map(|b| w.ents[b.0].id).collect();
+        let mut ids: Vec<i64> = (0..w.ents.len()).filter(|i| !w.ents[*i].dead && (marks || is_seen(&w.ents[*i].p))).map(|i| (i, frame_of(w, i))).filter(inside).map(|b| w.ents[b.0].id).collect();
         ids.retain(|id| !band.kept.contains(id));
         ids.splice(0..0, band.kept.iter().copied());
         self.selected = ids.first().map_or(String::new(), |id| format!("e{id}"));
@@ -1366,11 +1485,25 @@ impl Editor {
 
     // ---- what the windows show ----
 
-    // The box around what is selected, and the handles of the tool. The world is seen as the picture was drawn.
-    pub fn paint(&self, w: &World, frame: &mut Frame) {
-        let eye = Eye::of(w, frame.width as f64 / frame.height as f64);
+    // The box around what is selected, and the handles of the tool. The world is seen as the picture was drawn, and `game` are its own settings.
+    pub fn paint(&self, w: &World, game: &[i64], frame: &mut Frame) {
+        let aspect = frame.width as f64 / frame.height as f64;
+        let eye = Eye::of(&w.settings, aspect);
         if !self.no_grid && !self.playing {
             grid(w, &eye, &View::of(w), frame);
+        }
+        if self.marks() {
+            marks(w, &eye, &self.ids(), self.playing, frame);
+            if self.view.is_some() && !self.playing {
+                let (at, frames, top) = camera(&eye, &Eye::of(game, aspect));
+                let rgb = if self.selected == "world" { [255, 170, 40] } else { [255; 3] };
+                let edges = (0..4).flat_map(|k| [(at, frames[k]), (frames[k], frames[(k + 1) % 4])]).chain((0..3).map(|k| (top[k], top[(k + 1) % 3])));
+                for (a, b) in edges {
+                    if let (Some(a), Some(b)) = (eye.place(a), eye.place(b)) {
+                        line(frame, a, b, rgb, 1);
+                    }
+                }
+            }
         }
         if let Some(b) = self.band.as_ref().filter(|b| b.drawn) {
             let ((ax, ay), (bx, by)) = (b.from, b.to);
@@ -1381,12 +1514,7 @@ impl Editor {
         let Some(i) = self.index(w) else { return };
         for id in self.ids().into_iter().rev() {
             let Ok(k) = usize::try_from(w.index(id)) else { continue };
-            let corner = corners(&frame_of(w, k));
-            for (a, b) in (0..8).flat_map(|n| (0..3).map(move |k| (n, n | 1 << k))).filter(|(a, b)| a != b) {
-                if let (Some(a), Some(b)) = (eye.place(corner[a]), eye.place(corner[b])) {
-                    line(frame, a, b, if k == i { [255, 170, 40] } else { [255, 225, 150] }, 1);
-                }
-            }
+            frame_lines(frame, &eye, &corners(&frame_of(w, k)), if k == i { [255, 170, 40] } else { [255, 225, 150] }, 1.0);
         }
         let at = three(&w.ents[i].p[POS..]);
         if self.tool == Tool::Select || self.playing {
@@ -1459,7 +1587,7 @@ impl Editor {
         let past = [first].into_iter().chain(self.past.changes.iter().enumerate().map(|(i, c)| Row { key: (i + 1).to_string(), label: c.what.clone(), depth: 0 })).collect();
         let news = self.past.done.checked_sub(1).map_or(String::new(), |i| self.past.changes[i].news.clone());
         Scene {
-            rows, marked, grid: !self.no_grid, title, props, prefabs, assets: crate::assets::rows(app), selected: self.selected.clone(), playing: self.playing, undo: self.past.done > 0, redo: self.past.done < self.past.changes.len(),
+            rows, marked, grid: !self.no_grid, marks: self.marks(), title, props, prefabs, assets: crate::assets::rows(app), selected: self.selected.clone(), playing: self.playing, undo: self.past.done > 0, redo: self.past.done < self.past.changes.len(),
             past: if app.game.is_empty() { Vec::new() } else { past }, done: self.past.done, news,
             tool: self.tool, snap: self.snap, free: self.view.is_some() && !self.playing, note: self.note.clone(),
         }
@@ -1492,7 +1620,7 @@ impl Editor {
             }
             return out;
         }
-        let fields = self.fields();
+        let fields = fields_of(&self.text, &self.selected);
         if self.selected == "world" {
             let own = |n: &str| fields.iter().any(|f| f.name.split('.').next() == Some(n));
             return pairs(&show(&app.engine.peek(b"world").text)).into_iter().map(|(n, v)| plain("세계 설정", n.clone(), v, own(&n))).collect();
@@ -1680,11 +1808,11 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         let v = b.ed.view.unwrap();
         assert!((v.target[0] - 1.25).abs() < 0.001 && v.far > 2.5);
         let old = v.enter(&mut b.app.engine.world);
-        let eye = Eye::of(&b.app.engine.world, 1.0);
+        let eye = Eye::of(&b.app.engine.world.settings, 1.0);
         let mid = eye.place([1.25, 1.0, 0.0]).unwrap();
         assert!((mid.0 - 0.5).abs() < 0.001 && (mid.1 - 0.5).abs() < 0.001, "{mid:?}");
         let mut f = Frame { width: 64, height: 64, bgr: vec![0; 64 * 64 * 3] };
-        b.ed.paint(&b.app.engine.world, &mut f);
+        b.ed.paint(&b.app.engine.world, &b.app.engine.world.settings, &mut f);
         assert!(f.bgr.chunks(3).filter(|p| *p == [40, 170, 255]).count() > 60);
         b.app.engine.world.settings = old;
         // The ray through a place comes back to that place.
@@ -1736,18 +1864,18 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         // Both things, but not the floor that is only partly in it.
         b.go(Edit::Down(0.35, 0.2));
         b.go(Edit::Drag(0.352, 0.2));
-        assert!(b.ed.looks().6.0 < 0.0, "too short to be meant");
+        assert!(b.ed.looks().7.0 < 0.0, "too short to be meant");
         b.go(Edit::Drag(0.95, 0.75));
         assert_eq!(b.ed.scene(&mut b.app).marked, ["e2", "e3"]);
         let mut f = Frame { width: 64, height: 64, bgr: vec![0; 64 * 64 * 3] };
-        b.ed.paint(&b.app.engine.world, &mut f);
+        b.ed.paint(&b.app.engine.world, &b.app.engine.world.settings, &mut f);
         assert!(f.bgr.chunks(3).filter(|p| *p == [255; 3]).count() > 100);
         // It may shrink again, also to the other side.
         b.go(Edit::Drag(0.6, 0.75));
         assert_eq!(b.ed.ids(), [2]);
         b.go(Edit::Drag(0.1, 0.1));
         assert!(b.ed.selected.is_empty());
-        assert!(!b.go(Edit::Up) && b.text() == TEXT && b.ed.looks().6.0 < 0.0);
+        assert!(!b.go(Edit::Up) && b.text() == TEXT && b.ed.looks().7.0 < 0.0);
         // With Ctrl, what was chosen stays.
         b.go(Edit::Select("e1".into()));
         b.go(Edit::Mark(0.65, 0.1));
@@ -1838,6 +1966,67 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
     }
 
     #[test]
+    fn shows_what_is_hidden() {
+        let mut b = Bench::new("marks");
+        let more = "spawn gate body=static sensor=1 shape=none pos=-3,1,0 size=1,2,1\nspawn goal shape=none pos=-3,4,0\nspawn slab body=static pos=3,4,0 yaw=45\n";
+        std::fs::write(&b.path, TEXT.replace("world cam", &format!("{more}world cam"))).unwrap();
+        b.open();
+        b.ed.scene(&mut b.app);
+        let count = |b: &Bench, game: &[i64], rgb: [u8; 3]| {
+            let mut f = Frame { width: 200, height: 200, bgr: vec![0; 200 * 200 * 3] };
+            b.ed.paint(&b.app.engine.world, game, &mut f);
+            let near = |p: &[u8]| (0..3).all(|k| p[2 - k].abs_diff(rgb[k]) < 2);
+            f.bgr.chunks(3).filter(|p| near(p)).count()
+        };
+        let own = b.app.engine.world.settings.clone();
+        let half = SENSES.map(|c| c / 2);
+        b.go(Edit::Grid(false));
+        assert!(count(&b, &own, SENSES) > 10 && count(&b, &own, HIDES) > 10 && count(&b, &own, half) == 0);
+        // Its mark is what one clicks on, though nothing is there to see. A collider that isn't as it looks shows when chosen.
+        let eye = b.ed.eye(&mut b.app, 1.0);
+        for (at, key) in [([-3.0, 1.0, 0.0], "e4"), ([-3.0, 4.0, 0.0], "e5"), ([3.0, 4.0, 0.0], "e6")] {
+            let (x, y) = eye.place(at).unwrap();
+            b.go(Edit::Down(x, y));
+            b.go(Edit::Up);
+            assert_eq!(b.ed.selected, key);
+        }
+        assert!(count(&b, &own, half) > 10);
+        b.go(Edit::Down(0.02, 0.02));
+        b.go(Edit::Drag(0.45, 0.75));
+        b.go(Edit::Up);
+        assert_eq!(b.ed.ids(), [4, 5]);
+        b.go(Edit::Marks(false));
+        b.go(Edit::Select(String::new()));
+        assert!(count(&b, &own, SENSES) + count(&b, &own, HIDES) == 0);
+        let (x, y) = eye.place([-3.0, 4.0, 0.0]).unwrap();
+        b.go(Edit::Down(x, y));
+        b.go(Edit::Up);
+        assert!(b.ed.selected.is_empty());
+        // The game's camera from elsewhere, and then put where the person looks from.
+        b.go(Edit::Marks(true));
+        assert!(!b.go(Edit::CameraHere), "it is there already");
+        b.go(Edit::Zoom(-4.0));
+        b.go(Edit::Turn(0.2, 0.2));
+        let v = b.ed.view.unwrap();
+        let old = v.enter(&mut b.app.engine.world);
+        assert!(count(&b, &old, [255; 3]) > 20 && old == own);
+        b.app.engine.world.settings = old;
+        let (x, y) = b.ed.eye(&mut b.app, 1.0).place([0.0, 1.0, 10.0]).unwrap();
+        b.go(Edit::Down(x, y));
+        b.go(Edit::Up);
+        assert_eq!(b.ed.selected, "world");
+        assert!(b.go(Edit::CameraHere) && b.ed.view.is_none(), "{}", b.ed.note);
+        let now = View::of(&b.app.engine.world);
+        assert!((now.yaw - v.yaw).abs() < 0.01 && (now.pitch - v.pitch).abs() < 0.01 && (now.far - v.far).abs() < 0.01, "{}", b.text());
+        assert!(!b.text().contains("ortho") && b.go(Edit::Undo) && b.text().contains("world cam=0,1,10 look=0,1,0\n"));
+        // While the game runs there are none until one asks.
+        b.ed.playing = true;
+        assert!(!b.ed.marks());
+        b.go(Edit::Marks(true));
+        assert!(b.ed.marks() && !b.go(Edit::CameraHere));
+    }
+
+    #[test]
     fn names_and_tags() {
         let mut b = Bench::new("names");
         b.go(Edit::Select("e2".into()));
@@ -1870,12 +2059,12 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         // The grid lies on the ground and not on what stands there.
         let mut f = Frame { width: 200, height: 200, bgr: vec![0; 200 * 200 * 3] };
         b.ed.choose(String::new());
-        b.ed.paint(&b.app.engine.world, &mut f);
+        b.ed.paint(&b.app.engine.world, &b.app.engine.world.settings, &mut f);
         let lit = |x: usize, y: usize| f.bgr[(y * 200 + x) * 3] > 0;
         assert!((130..200).any(|y| lit(100, y)) && !(0..95).any(|y| lit(100, y)));
         b.go(Edit::Grid(false));
         let mut f = Frame { width: 200, height: 200, bgr: vec![0; 200 * 200 * 3] };
-        b.ed.paint(&b.app.engine.world, &mut f);
+        b.ed.paint(&b.app.engine.world, &b.app.engine.world.settings, &mut f);
         assert!(f.bgr.iter().all(|c| *c == 0));
     }
 

@@ -150,6 +150,7 @@ fn is_on(u: &Ui, id: usize) -> bool {
         SIZE => s.tool == Tool::Size,
         SNAP => s.snap,
         GRID => s.grid,
+        MARKS => s.marks,
         TAB_PACE => u.docks.low == Low::Pace,
         TAB_PAST => u.docks.low == Low::Past,
         TAB_LOG => u.docks.low == Low::Log,
@@ -300,7 +301,7 @@ pub fn refresh_docks(shared: &Shared) {
         }
         refresh_low(shared);
         set_text(title, if scene.title.is_empty() { "목록이나 화면에서 고르세요" } else { &scene.title });
-        if (old.tool, old.snap, old.grid, old.free, old.playing, old.undo, old.redo) != (scene.tool, scene.snap, scene.grid, scene.free, scene.playing, scene.undo, scene.redo) {
+        if (old.tool, old.snap, old.grid, old.marks, old.free, old.playing, old.undo, old.redo) != (scene.tool, scene.snap, scene.grid, scene.marks, scene.free, scene.playing, scene.undo, scene.redo) {
             let Some((buttons, view)) = with(|u| (u.buttons.clone(), u.view)) else { return };
             for b in buttons {
                 match GetDlgCtrlID(b) as usize {
@@ -800,7 +801,13 @@ pub fn pressed(shared: &Shared, main: HWND, id: usize) -> bool {
         SIZE => edit(Edit::Tool(Tool::Size)),
         SNAP => edit(Edit::Snap(!scene.snap)),
         GRID => edit(Edit::Grid(!scene.grid)),
-        GAME_VIEW => edit(Edit::GameCamera),
+        MARKS => edit(Edit::Marks(!scene.marks)),
+        GAME_VIEW if scene.free => match menu(main, &[("게임 카메라로 보기", true), ("이 시점을 게임 카메라로 저장", true)]) {
+            Some(0) => edit(Edit::GameCamera),
+            Some(1) => edit(Edit::CameraHere),
+            _ => {}
+        },
+        GAME_VIEW => {}
         UNDO => edit(Edit::Undo),
         REDO => edit(Edit::Redo),
         TAB_LOG | TAB_FILES | TAB_ASSETS | TAB_PACE | TAB_PAST => {

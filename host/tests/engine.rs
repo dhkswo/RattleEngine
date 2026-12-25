@@ -605,7 +605,7 @@ fn middle(e: &Engine) -> [i64; 3] {
 #[test]
 fn light() {
     let mut e = Engine::new();
-    good(&mut e, "world cam=0,0,5 look=0,0,0 sun=0,0,1 ambient=0 shadows=0 sky=0x000000\nspawn a size=2,2,2 color=0xffffff rough=1");
+    good(&mut e, "world cam=0,0,5 look=0,0,0 sun=0,0,1 ambient=0 shadows=0 sky=0x000000 indirect=0\nspawn a size=2,2,2 color=0xffffff rough=1");
     let day = middle(&e);
     good(&mut e, "world sun=0,0,-1");
     let night = middle(&e);
@@ -734,6 +734,44 @@ fn mirrors_show_what_is_around() {
     good(&mut e, "spawn c glow=1 pos=0,0,7 color=0x00ff00\nspawn d glow=1 pos=0,0,9 size=3,3,1 color=0xff0000");
     let p = middle(&e);
     assert!(p[1] > 200 && p[0] < 60, "{p:?}");
+}
+
+#[test]
+fn light_bounces() {
+    use rattle_engine::render;
+    // Into a hall that is open to one side, the sun shines on a wall beside the floor that the camera looks at.
+    let hall = "world cam=0,3,0.5 look=0,0,0 sun=1,0.6,0 sky=0x808080\nspawn floor size=8,0.4,8 pos=0,-0.2,0 color=0xffffff\nspawn roof size=8,0.4,8 pos=0,5,0 color=0xffffff\nspawn far size=0.4,5,8 pos=-2.5,2.4,0 color=0xff0000\nspawn shade size=0.4,2.6,8 pos=2.5,1.2,0 color=0x202020";
+    let mut e = Engine::new();
+    good(&mut e, hall);
+    let red = middle(&e);
+    assert!(red[1].abs_diff(red[2]) < 5, "{red:?}");
+    good(&mut e, "world indirect=0");
+    let plain = middle(&e);
+    assert!(red[0] - red[1] > plain[0].saturating_sub(plain[1]) + 4, "{red:?} {plain:?}");
+    // Little of the light from everywhere gets into a closed box, unless something shines in it.
+    let mut e = Engine::new();
+    good(&mut e, "world cam=0,0,0 look=0,0,-1");
+    for (i, at) in ["3,0,0", "-3,0,0", "0,3,0", "0,-3,0", "0,0,3", "0,0,-3"].iter().enumerate() {
+        good(&mut e, &format!("spawn w{i} color=0xffffff pos={at} size={}", ["1,7,7", "1,7,7", "7,1,7", "7,1,7", "7,7,1", "7,7,1"][i]));
+    }
+    let dark = middle(&e);
+    good(&mut e, "world indirect=0");
+    let plain = middle(&e);
+    assert!(dark[0] + 15 < plain[0], "{dark:?} {plain:?}");
+    good(&mut e, "world indirect=1 ambient=0\nspawn sign glow=1 color=0x00ff00 pos=0,2.3,0 size=2,0.2,2");
+    let green = middle(&e);
+    assert!(green[1] > 40 && green[0] < 10, "{green:?}");
+    // In a film the light comes to be the same after a while.
+    let first = render::scene(&e.world, &e.bank, 32, 18).probes.unwrap();
+    good(&mut e, "do @sign.color = 0xff0000;");
+    let now = render::scene(&e.world, &e.bank, 32, 18).probes.unwrap();
+    let mut film = Some(first);
+    for _ in 0..200 {
+        film = render::next_scene(&e.world, &e.bank, 32, 18, &film).probes;
+    }
+    for (a, b) in film.unwrap().all.iter().flatten().flatten().zip(now.all.iter().flatten().flatten()) {
+        assert!((a - b).abs() < 3, "{a} {b}");
+    }
 }
 
 #[test]

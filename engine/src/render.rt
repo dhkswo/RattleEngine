@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use crate::bounce::{self, Probes};
 use crate::effect;
 use crate::fixed::{self, abs, clamp, div, max, min, mul, ONE, V3};
 use crate::physics::{hit_ball, hit_box, sort_pairs};
@@ -244,7 +245,7 @@ fn still(w: &World, bank: &Bank, scratch: &mut World, model: &Model, anim: i64, 
 }
 
 // The square of a short vector has few bits, and `fixed::normal` would miss its length by some percent. So it is doubled first.
-fn unit(v: V3) -> V3 {
+pub fn unit(v: V3) -> V3 {
     let mut v = v;
     while v != [0, 0, 0] && max(abs(v[0]), max(abs(v[1]), abs(v[2]))) < ONE / 8 {
         v = [v[0] * 2, v[1] * 2, v[2] * 2];
@@ -678,7 +679,7 @@ fn wider(b: Span, p: V3) -> Span {
 }
 
 // How far an item reaches from its center along a direction.
-fn extent(it: &Item, to: V3) -> i64 {
+pub fn extent(it: &Item, to: V3) -> i64 {
     if it.shape != 1 {
         return it.round;
     }
@@ -764,8 +765,8 @@ impl Shade {
 
 // All that the pixels of one picture share.
 pub struct Scene {
-    all: Vec<Item>,
-    camera: Camera,
+    pub all: Vec<Item>,
+    pub camera: Camera,
     width: i64,
     height: i64,
     tiles: Board,
@@ -774,17 +775,27 @@ pub struct Scene {
     wide: i64, // of a pixel at distance 1, or anywhere if ortho
     pub air: Air,
     sides: Vec<Vec<usize>>, // for each lamp, the items that may keep its light from something; none without shadows
-    puffs: Vec<Puff>, // the farthest first
+    pub puffs: Vec<Puff>, // the farthest first
     haze: Board,
-    mirrors: Mirrors,
+    pub mirrors: Mirrors,
+    pub probes: Option<Probes>, // none if light doesn't bounce
 }
 
 pub fn scene(w: &World, bank: &Bank, width: i64, height: i64) -> Scene {
     sorted(w, bank, width, height, true)
 }
 
+// The next picture of a film. `light` is what the one before had in `probes`: with it, light that bounces costs less and lags a little.
+pub fn next_scene(w: &World, bank: &Bank, width: i64, height: i64, light: &Option<Probes>) -> Scene {
+    prepared(w, bank, width, height, true, light)
+}
+
 // Without `sort` every ray tries every item: slow, and the measure for what the sorted picture must be.
 pub fn sorted(w: &World, bank: &Bank, width: i64, height: i64, sort: bool) -> Scene {
+    prepared(w, bank, width, height, sort, &None)
+}
+
+fn prepared(w: &World, bank: &Bank, width: i64, height: i64, sort: bool, light: &Option<Probes>) -> Scene {
     let (all, puffs) = things(w, bank);
     let camera = camera(w, width * ONE / height);
     let s = &w.settings;
@@ -810,7 +821,11 @@ pub fn sorted(w: &World, bank: &Bank, width: i64, height: i64, sort: bool) -> Sc
     let haze = board(&spans, width / PATCH + 1, height / PATCH + 1);
     let sides = if s[SHADOWS] == 0 { Vec::new() } else { beside(&all, &air.lamps) };
     let mirrors = mirrors(&all, camera.at);
-    Scene { all, camera, width, height, tiles, shade, sun, wide, air, sides, puffs, haze, mirrors }
+    let mut out = Scene { all, camera, width, height, tiles, shade, sun, wide, air, sides, puffs, haze, mirrors, probes: None };
+    if s[INDIRECT] > 0 {
+        out.probes = Some(bounce::probes(w, bank, &out, light));
+    }
+    out
 }
 
 // What the pixel before met and what shaded it, each plus 1, or 0.
@@ -894,7 +909,7 @@ fn solid(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Bef
         // What is less smooth shows less of it, instead of a blur.
         seen = between(seen, other, min((DULL - it.rough) * 4, ONE));
     }
-    let v = surface(it, &scene.air, own, at, n, d, scene.sun, lit, hidden, seen);
+    let v = surface(it, &scene.air, own, at, n, d, scene.sun, lit, hidden, seen, around(w, scene, at, n));
     (shown(if fog == 0 { curve(v) } else { hazy(&scene.air, curve(v), hit.t, fog) }), hit.t)
 }
 
@@ -949,7 +964,7 @@ fn times(a: V3, b: V3) -> V3 {
     [mul(a[0], b[0]), mul(a[1], b[1]), mul(a[2], b[2])]
 }
 
-fn between(a: V3, b: V3, t: i64) -> V3 {
+pub fn between(a: V3, b: V3, t: i64) -> V3 {
     [a[0] + mul(b[0] - a[0], t), a[1] + mul(b[1] - a[1], t), a[2] + mul(b[2] - a[2], t)]
 }
 
@@ -1053,6 +1068,15 @@ pub fn mirrors(all: &Vec<Item>, eye: V3) -> Mirrors {
     out
 }
 
+// Whether a point is in a box or ball.
+pub fn inside(it: &Item, at: V3) -> bool {
+    let v = fixed::sub(at, it.center);
+    if abs(v[0]) > it.round || abs(v[1]) > it.round || abs(v[2]) > it.round {
+        return false;
+    }
+    if it.shape == 2 { fixed::length(v) < it.half[0] } else { it.shape == 1 && gap(it, at) == 0 }
+}
+
 // How far a point is from the item's box.
 fn gap(it: &Item, at: V3) -> i64 {
     let v = into_local(it, fixed::sub(at, it.center));
@@ -1066,8 +1090,8 @@ fn mirrored(w: &World, bank: &Bank, scene: &Scene, some: &[usize], o: V3, d: V3,
     if hit.item == 0 {
         return sky(a, d, false);
     }
-    let it = &scene.all[hit.item - 1];
     let at = fixed::along(o, d, hit.t);
+    let it = &scene.all[hit.item - 1];
     let mut base = it.color;
     if it.skin > 0 {
         let far = if scene.camera.ortho { scene.wide } else { mul(scene.wide, t + hit.t) };
@@ -1075,9 +1099,40 @@ fn mirrored(w: &World, bank: &Bank, scene: &Scene, some: &[usize], o: V3, d: V3,
         let p = bank.textures[it.skin - 1].soft(u, v, div(far + mul(hit.t, rough) / 2, du));
         base = [base[0] * p[0] as i64 / 255, base[1] * p[1] as i64 / 255, base[2] * p[2] as i64 / 255];
     }
+    let v = matt(w, bank, scene, hit, at, base, around(w, scene, at, hit.n));
+    let fog = w.settings[FOG];
+    if fog > 0 { hazy(a, v, hit.t, fog) } else { v }
+}
+
+// What a thing sends to a probe: its texture's average color, in a quarter of the light from everywhere, since most of that is hidden where it matters.
+pub fn sent(w: &World, bank: &Bank, scene: &Scene, hit: Hit, at: V3) -> V3 {
+    let it = &scene.all[hit.item - 1];
+    let mut base = it.color;
+    if it.skin > 0 {
+        let levels = &bank.textures[it.skin - 1].levels;
+        let p = levels[levels.len() - 1].px[0];
+        base = [base[0] * p[0] as i64 / 255, base[1] * p[1] as i64 / 255, base[2] * p[2] as i64 / 255];
+    }
+    let plain = between(scene.air.from_ground, scene.air.from_sky, (hit.n[1] + ONE) / 2);
+    let v = matt(w, bank, scene, hit, at, base, [plain[0] / 4, plain[1] / 4, plain[2] / 4]);
+    // Twice, for the light that has been sent back more than once.
+    if it.glow { v } else { [v[0] * 2, v[1] * 2, v[2] * 2] }
+}
+
+// The light from everywhere that falls on a point.
+fn around(w: &World, scene: &Scene, at: V3, n: V3) -> V3 {
+    let plain = between(scene.air.from_ground, scene.air.from_sky, (n[1] + ONE) / 2);
+    match &scene.probes {
+        Some(p) => between(plain, p.over(at, n, plain), w.settings[INDIRECT] * 4 / 5),
+        None => plain,
+    }
+}
+
+fn matt(w: &World, bank: &Bank, scene: &Scene, hit: Hit, at: V3, base: V3, around: V3) -> V3 {
+    let a = &scene.air;
     let mut v = [linear(base[0]), linear(base[1]), linear(base[2])];
-    if !it.glow {
-        let mut light = between(a.from_ground, a.from_sky, (hit.n[1] + ONE) / 2);
+    if !scene.all[hit.item - 1].glow {
+        let mut light = around;
         let above = fixed::along(at, hit.n, 655);
         let facing = fixed::dot(hit.n, scene.sun);
         if facing > 0 && (w.settings[SHADOWS] == 0 || !shaded(w, bank, &scene.all, scene.shade.over(above), &mut 0, above, scene.sun)) {
@@ -1096,8 +1151,7 @@ fn mirrored(w: &World, bank: &Bank, scene: &Scene, some: &[usize], o: V3, d: V3,
         }
         v = times(v, light);
     }
-    let fog = w.settings[FOG];
-    if fog > 0 { hazy(a, v, hit.t, fog) } else { v }
+    v
 }
 
 // The puffs as they look from here, the farthest first: lit all over alike, fogged, and fading before they fill the view.
@@ -1222,11 +1276,10 @@ fn shine(it: &Item, own: V3, f0: V3, n: V3, d: V3, from: V3) -> V3 {
     [one(0), one(1), one(2)]
 }
 
-fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool, hidden: i64, back: V3) -> V3 {
+fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool, hidden: i64, back: V3, around: V3) -> V3 {
     let f0 = between([ONE / 25, ONE / 25, ONE / 25], own, it.metal);
     // From everywhere: the sky and the ground.
     let up = (n[1] + ONE) / 2;
-    let around = between(a.from_ground, a.from_sky, up);
     let mut v = times(own, around);
     let dull = ONE - it.metal;
     v = [mul(v[0], dull), mul(v[1], dull), mul(v[2], dull)];
@@ -1238,7 +1291,11 @@ fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool
     let clear = mul(smooth, smooth);
     let much = clear + mul(it.metal, (ONE - clear) / 2);
     if much > 655 {
-        let seen = between(between(a.low, a.top, up), back, smooth);
+        // A blur of the sky, as far as the light around isn't kept away by other things.
+        let plain = between(a.from_ground, a.from_sky, up);
+        let free = clamp(div(around[0] + around[1] + around[2], max(plain[0] + plain[1] + plain[2], 1)), 0, ONE);
+        let blur = between(a.low, a.top, up);
+        let seen = between([mul(blur[0], free), mul(blur[1], free), mul(blur[2], free)], back, smooth);
         let rim = mul(mul(mul(e2, e2), edge), smooth);
         let mut k = 0;
         while k < 3 {

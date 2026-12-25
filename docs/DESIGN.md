@@ -16,6 +16,7 @@
 | `effect.rt` | Particles: where each is at a time | |
 | `sound.rt` | Oscillators, tunes, what is playing, the mix | |
 | `render.rt`, `png.rt` | Ray caster, picture file | |
+| `bounce.rt` | Light that comes from other things: a grid of probes | |
 | `report.rt` | `state`, `diff`, `look`, `map`, event lines | |
 | `dump.rt` | State as commands | |
 | `engine.rt` | Commands, replies, saves | Add a command |
@@ -57,6 +58,7 @@ Patterns, for a reader who knows them by name: Prototype (`Prefab`), Command and
 - One thread owns the pace of the game. Windows, the AIs' connections and that thread share one `mcp::Server` behind a lock, so the AIs and the person work on the same game. While an AI works on it, the game on screen waits.
 - A ray doesn't try every item. `scene` in `render.rt` projects each item to tiles of the picture, and to a grid as seen from the sun for shadows, and a ray tries what its tile lists. A tile may list too many, never too few: the picture is the same as from `sorted(.., false)`, which the test `sorted_pictures_show_the_same` compares. After a change there, `cargo run --release --example pictures` in `host` must print the same hash as before, unless the change is meant to be seen.
 - Light has one set of formulas: hemisphere light, a sun with a highlight, up to 16 lamps with shadows, mirrors, fog. What is smoother than `rough=0.6` sends one ray into the 48 things that look largest from it, and shows them matt; past the 32 nearest mirrors, only the sky. The card traces the same rays in its shader, from the same lists (`mirrors`). Colors are squared before the sums and rooted after. `surface` in `render.rt` has them in fixed point, `gpu.rs` in the studio in floats: change both. The card adds softer shadows, darker corners and a glow around lamps, so an AI's `shot` and the person's screen are alike but not equal.
+- Light from everywhere passes a grid of 12 x 6 x 12 probes around what the camera looks at (`bounce.rt`). Each sends 50 rays and keeps the light for six sides, and how far the next thing is on each axis, so that light doesn't come through walls. A `shot` makes them anew, so it depends on nothing before it. The studio keeps them from one picture to the next and renews an eighth each time (`next_scene`).
 - Solid particles are items like any other. Soft ones are `Puff`s: `veils` lights and sorts them once, then both renderers lay them over the picture, thickest in the middle and thinner where they meet something.
 - `gpu.rs` draws with OpenGL 3.3 into its own sheets and reads the pixels back, so the editor paints over a picture the same way with and without a card. Each failure ends in the CPU's way. A file in the settings folder stands from the first use of the card until it has drawn, so a driver that crashes does so once.
 - Pictures have their own pace, up to the most that the settings allow. Ticks keep theirs (`world rate`), so results don't depend on it. Above the tick rate, a picture shows things on their way from the last tick to this one (`Before` in `play.rs`), a tick late.

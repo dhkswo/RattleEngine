@@ -4,8 +4,9 @@
 use crate::play::Frame;
 use rattle_engine::engine::Engine;
 use rattle_engine::fixed::ONE;
-use rattle_engine::render::{self, Item};
-use rattle_engine::schema::{FOG, SHADOWS, SKY, SUN};
+use rattle_engine::bounce::MANY;
+use rattle_engine::render::{self, Item, Scene};
+use rattle_engine::schema::{FOG, INDIRECT, SHADOWS, SKY};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{null, null_mut};
@@ -200,6 +201,7 @@ const THING_FS: &str = "
 uniform sampler2DArrayShadow map; uniform vec3 map_right, map_up, map_sun; uniform vec3 map_mids[3]; uniform vec4 map_sizes[3]; uniform float shadows;
 uniform vec3 forward; uniform float flat_lens;
 uniform sampler2DArrayShadow lamp_map; uniform int lamps; uniform vec4 lamp_at[16]; uniform vec3 lamp_color[16];
+uniform samplerBuffer probes; uniform float indirect;
 uniform samplerBuffer around; uniform sampler2DArray smalls; uniform float pixel; flat in vec2 mirror;
 out vec4 result;
 float bright(vec4 p) { return dot(p.rgb, vec3(0.3008, 0.5898, 0.1094)); }
@@ -241,6 +243,31 @@ float lit(vec3 place, vec3 n) {
     return sum / 16.0;
   }
   return 1.0;
+}
+// As `over` in bounce.rt has it.
+const ivec3 MANY = ivec3(@X, @Y, @Z);
+vec3 everywhere(vec3 at, vec3 n) {
+  vec3 plain = mix(from_ground, from_sky, n.y * 0.5 + 0.5);
+  if (indirect <= 0.0) return plain;
+  vec3 lo = texelFetch(probes, 0).xyz, cell = texelFetch(probes, 1).xyz, x = (at - lo) / cell, last = vec3(MANY - 1);
+  vec3 off = max(-x, x - last); float beyond = max(off.x, max(off.y, max(off.z, 0.0)));
+  if (beyond >= 2.0) return plain;
+  x = clamp(x, vec3(0.0), last);
+  ivec3 near = min(ivec3(x), MANY - 2); vec3 part = x - vec3(near), toward = n * n;
+  ivec3 side = ivec3(n.x >= 0.0 ? 0 : 1, n.y >= 0.0 ? 2 : 3, n.z >= 0.0 ? 4 : 5);
+  float sum = 0.01; vec3 light = plain / 600.0;
+  for (int i = 0; i < 8; i++) {
+    ivec3 up = ivec3(i & 1, i >> 1 & 1, i >> 2), c = near + up; int p = 2 + ((c.z * MANY.y + c.y) * MANY.x + c.x) * 6;
+    vec3 gone = at - lo - vec3(c) * cell, w = mix(1.0 - part, part, vec3(up));
+    vec3 free = vec3(texelFetch(probes, p + (gone.x >= 0.0 ? 0 : 1)).a, texelFetch(probes, p + (gone.y >= 0.0 ? 2 : 3)).a, texelFetch(probes, p + (gone.z >= 0.0 ? 4 : 5)).a);
+    if (free.x + free.y + free.z == 0.0) continue;
+    w *= clamp(1.0 - (abs(gone) - free) / cell * 4.0, 0.0, 1.0);
+    float much = w.x * w.y * w.z * (dot(gone, n) > 0.0 ? 0.2 : 1.0);
+    if (much <= 0.0) continue;
+    light += much * (toward.x * texelFetch(probes, p + side.x).rgb + toward.y * texelFetch(probes, p + side.y).rgb + toward.z * texelFetch(probes, p + side.z).rgb);
+    sum += much;
+  }
+  return mix(plain, mix(light / sum, plain, beyond * 0.5), indirect);
 }
 // As `mirrored` in render.rt has it. Each thing takes six texels, and those of a mesh name its corners further on.
 vec3 mirrored(vec3 from, vec3 d, float far, float rough) {
@@ -299,7 +326,7 @@ vec3 mirrored(vec3 from, vec3 d, float far, float rough) {
   own *= own;
   if (mod(z.w, 2.0) < 0.5) {
     if (a.w != 2.0) n = mat3(x.xyz, y.xyz, z.xyz) * n;
-    vec3 where = from + d * best, light = mix(from_ground, from_sky, n.y * 0.5 + 0.5);
+    vec3 where = from + d * best, light = everywhere(where, n);
     float facing = dot(n, sun);
     if (facing > 0.0) light += sunshine * facing * lit(where, n);
     for (int i = 0; i < lamps; i++) {
@@ -335,13 +362,15 @@ void main() {
   if (color.a > 0.5) { result = vec4(mix(low, own, left), 0.6 * left); return; }
   vec3 f0 = mix(vec3(0.04), own, metal);
   float up = n.y * 0.5 + 0.5;
-  vec3 v = own * mix(from_ground, from_sky, up) * (1.0 - metal);
+  vec3 plain = mix(from_ground, from_sky, up), wide = everywhere(place, n);
+  vec3 v = own * wide * (1.0 - metal);
   float toward = clamp(-dot(n, d), 0.0, 1.0), smooth_ = 1.0 - rough, clear = smooth_ * smooth_;
   float much = clear + metal * (1.0 - clear) * 0.5;
   if (much > 0.01) {
     vec3 back = reflect(d, n), seen = sky(back, 0.0);
     if (mirror.y > 0.0) seen = mix(seen, mirrored(place + flat_n * 0.01, back, t, rough), min((0.6 - rough) * 4.0, 1.0));
-    seen = mix(mix(low, top, up), seen, smooth_);
+    float free = clamp(dot(wide, vec3(1.0)) / max(dot(plain, vec3(1.0)), 1e-5), 0.0, 1.0);
+    seen = mix(mix(low, top, up) * free, seen, smooth_);
     float rim = pow(1.0 - toward, 5.0) * smooth_;
     v += seen * (f0 + (1.0 - f0) * rim) * much;
   }
@@ -531,6 +560,7 @@ pub struct Gpu {
     things: u32, // the buffer of them
     puffs: (u32, u32), // an array and its buffer
     around: (u32, u32), // what mirrors show: a texture and its buffer
+    probes: (u32, u32),
     smalls: u32,
     small: Vec<(usize, u64)>, // by layer: the slot of a texture, and what it was made from
     skins: HashMap<usize, (u64, u32)>, // by slot: what it was made from, and the texture
@@ -659,7 +689,7 @@ impl Gpu {
             let lower = name.to_lowercase();
             let soft = ["llvmpipe", "softpipe", "gdi generic", "basic render", "swiftshader"].iter().any(|s| lower.contains(s));
             let head = "#version 330".to_string();
-            let thing = program(&more, THING_VS, &[&head, SKIN, LIGHT, THING_FS].concat().replace("fog, flat_;", "fog;"))?;
+            let thing = program(&more, THING_VS, &[&head, SKIN, LIGHT, THING_FS].concat().replace("fog, flat_;", "fog;").replace("@X, @Y, @Z", &MANY.map(|n| n.to_string()).join(", ")))?;
             let map_program = program(&more, THING_VS, &[&head, SKIN, MAP_FS].concat())?;
             let sky = program(&more, WHOLE_VS, &[&head, LIGHT, SKY_FS].concat())?;
             let corners = program(&more, WHOLE_VS, CORNERS_FS)?;
@@ -675,12 +705,16 @@ impl Gpu {
             (more.GenBuffers)(1, &mut puffs.1);
             (more.BindVertexArray)(puffs.0);
             (more.BindBuffer)(ARRAY_BUFFER, puffs.1);
-            let mut around = (0, 0);
-            glGenTextures(1, &mut around.0);
-            (more.GenBuffers)(1, &mut around.1);
-            (more.BindBuffer)(TEXTURE_BUFFER, around.1);
-            glBindTexture(TEXTURE_BUFFER, around.0);
-            (more.TexBuffer)(TEXTURE_BUFFER, RGBA32F, around.1);
+            let numbers = || {
+                let mut n = (0, 0);
+                glGenTextures(1, &mut n.0);
+                (more.GenBuffers)(1, &mut n.1);
+                (more.BindBuffer)(TEXTURE_BUFFER, n.1);
+                glBindTexture(TEXTURE_BUFFER, n.0);
+                (more.TexBuffer)(TEXTURE_BUFFER, RGBA32F, n.1);
+                n
+            };
+            let (around, probes) = (numbers(), numbers());
             let mut smalls = 0;
             glGenTextures(1, &mut smalls);
             glBindTexture(TEXTURE_ARRAY, smalls);
@@ -699,7 +733,7 @@ impl Gpu {
             let (map, map_frames) = depths(&more, MAP, PARTS)?;
             let (lamp_map, lamp_frames) = depths(&more, SIDE, MOST_LAMPS * 6)?;
             Ok(Gpu {
-                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
+                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, probes, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
                 sheets: Sheets::default(),
             })
         }
@@ -716,16 +750,12 @@ impl Gpu {
     }
 
     // An error if the card fails. The world's camera is the one to draw with.
-    pub fn draw(&mut self, e: &Engine, width: usize, height: usize) -> Result<Frame, String> {
+    pub fn draw(&mut self, e: &Engine, scene: &Scene, width: usize, height: usize) -> Result<Frame, String> {
         let (w, bank) = (&e.world, &e.bank);
         let size = (width as i32, height as i32);
-        let camera = render::camera(w, width as i64 * ONE / height as i64);
-        let sun = rattle_engine::fixed::normal([w.settings[SUN], w.settings[SUN + 1], w.settings[SUN + 2]]);
-        let air = render::air(w, sun);
-        let (items, puffs) = render::things(w, bank);
-        let puffs = render::veils(&puffs, &camera, &air, w.settings[FOG]);
+        let Scene { all: items, camera, sun, air, puffs, mirrors, .. } = scene;
         let eye = three(camera.at);
-        let (right, up, forward, sun) = (three(camera.right), three(camera.up), three(camera.forward), three(sun));
+        let (right, up, forward, sun) = (three(camera.right), three(camera.up), three(camera.forward), three(*sun));
         let (wide, high) = (real(camera.wide), real(camera.high));
 
         struct Thing<'a> {
@@ -738,8 +768,8 @@ impl Gpu {
         let mut all: Vec<Thing> = Vec::with_capacity(items.len());
         let (mut near, mut far, mut close) = (f64::MAX, 1.0f64, f64::MAX);
         let (mut sun_low, mut sun_high) = (f64::MAX, f64::MIN);
-        let mirrors = render::mirrors(&items, camera.at);
-        let starts = self.around(e, &items, &mirrors, eye);
+        let starts = self.around(e, items, mirrors, eye);
+        self.bounced(scene, eye);
         for (i, it) in items.iter().enumerate() {
             let mid = along(three(it.center), eye, -1.0);
             let half = three(it.half);
@@ -1006,6 +1036,10 @@ impl Gpu {
             (m.ActiveTexture)(GL_TEXTURE0 + 4);
             glBindTexture(TEXTURE_ARRAY, self.smalls);
             p.whole(m, "smalls", 4);
+            (m.ActiveTexture)(GL_TEXTURE0 + 5);
+            glBindTexture(TEXTURE_BUFFER, self.probes.0);
+            p.whole(m, "probes", 5);
+            p.one(m, "indirect", if scene.probes.is_some() { real(w.settings[INDIRECT]) as f32 * 0.8 } else { 0.0 });
             p.one(m, "pixel", (2.0 * high / height as f64) as f32);
             run(p, PARTS);
             (m.BindVertexArray)(self.empty);
@@ -1167,6 +1201,20 @@ impl Gpu {
             (m.BufferData)(TEXTURE_BUFFER, (out.len() * 4) as isize, out.as_ptr().cast(), STREAM_DRAW);
         }
         starts
+    }
+
+    // Uploads the light that bounces: where the grid stands and how wide its cells are, then six texels a probe.
+    fn bounced(&mut self, scene: &Scene, eye: [f64; 3]) {
+        let mut out: Vec<f32> = Vec::new();
+        if let Some(p) = &scene.probes {
+            out.extend(small(along(three(p.lo), eye, -1.0)).into_iter().chain([0.0]).chain(small(three(p.cell))).chain([0.0]));
+            out.extend(p.all.iter().flatten().flatten().map(|v| real(*v) as f32));
+        }
+        out.extend([0.0; 4]);
+        unsafe {
+            (self.more.BindBuffer)(TEXTURE_BUFFER, self.probes.1);
+            (self.more.BufferData)(TEXTURE_BUFFER, (out.len() * 4) as isize, out.as_ptr().cast(), STREAM_DRAW);
+        }
     }
 
     // The layer that holds a small copy of a texture.
@@ -1377,7 +1425,7 @@ impl Program {
 const NAMES: &[&str] = &[
     "right", "up", "forward", "lens", "flat_", "map_right", "map_up", "map_sun", "map_mid", "map_size", "to_map", "skin", "skinned", "top", "low", "sun", "sunshine",
     "from_sky", "from_ground", "fog", "map", "map_mids", "map_sizes", "shadows", "flat_lens", "lamps", "lamp_at", "lamp_color", "lamp_map", "plain", "deep", "near_by", "from",
-    "how", "corners", "glow", "around", "smalls", "pixel",
+    "how", "corners", "glow", "around", "smalls", "pixel", "probes", "indirect",
 ];
 
 fn program(m: &More, vs: &str, fs: &str) -> Result<Program, String> {

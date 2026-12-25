@@ -682,7 +682,7 @@ pub struct Editor {
 
 const GROUPS: [(&str, &[&str]); 4] = [
     ("변환", &["pos", "yaw", "pitch", "roll", "size", "scale"]),
-    ("모양", &["shape", "color", "tex", "tile", "model", "mesh", "anim", "pace", "once", "glow", "visible"]),
+    ("모양", &["shape", "color", "tex", "tile", "bump", "rough", "metal", "light", "model", "mesh", "anim", "pace", "once", "glow", "visible"]),
     ("물리", &["body", "mass", "vel", "bounce", "friction", "grav", "drag", "sensor", "layer", "mask"]),
     ("연결", &["parent", "off", "player", "ttl"]),
 ];

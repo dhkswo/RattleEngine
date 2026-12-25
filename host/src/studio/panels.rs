@@ -672,7 +672,7 @@ fn change(at: usize) {
         return;
     }
     unsafe {
-        if matches!(prop.name.as_str(), "color" | "sky") {
+        if matches!(prop.name.as_str(), "color" | "sky" | "horizon") {
             let now = u32::from_str_radix(prop.value.trim_start_matches("0x"), 16).unwrap_or(0xffffff);
             let mut own = [rgb(0xffffff); 16];
             let mut c: CHOOSECOLORW = zeroed();

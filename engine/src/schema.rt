@@ -77,9 +77,13 @@ pub const PLAYER: usize = 43;
 pub const GROUND: usize = 44;
 pub const ID: usize = 45;
 pub const AGE: usize = 46;
-pub const PROPS: usize = 47;
+pub const ROUGH: usize = 47;
+pub const METAL: usize = 48;
+pub const BUMP: usize = 49;
+pub const LIGHT: usize = 50;
+pub const PROPS: usize = 51;
 
-pub static PROP: [Prop; 47] = [
+pub static PROP: [Prop; 51] = [
     p(b"pos.x", NUM, 0, -16000, 16000, b"center, world units"),
     p(b"pos.y", NUM, 0, -16000, 16000, b"center, y is up"),
     p(b"pos.z", NUM, 0, -16000, 16000, b"center, +z is toward the default camera"),
@@ -127,6 +131,10 @@ pub static PROP: [Prop; 47] = [
     ro(b"ground", REF, b"entity it rests on, or 0"),
     ro(b"id", REF, b"never reused"),
     ro(b"age", INT, b"ticks since spawn"),
+    p(b"rough", NUM, 52429, 0, 1, b"0 = polished, with a small bright spot and the sky in it; 1 = dull"),
+    p(b"metal", NUM, 0, 0, 1, b"1 = a metal: no color of its own but in what it reflects"),
+    p(b"bump", NUM, 32768, 0, 4, b"how deep tex looks, its bright parts as the high ones; 0 = flat"),
+    p(b"light", NUM, 0, 0, 1000, b"a lamp of this color that reaches so many units, or 0; its light goes through things. The nearest 16 count"),
 ];
 
 pub const GRAVITY: usize = 0;
@@ -139,9 +147,11 @@ pub const AMBIENT: usize = 14;
 pub const SKY: usize = 15;
 pub const SHADOWS: usize = 16;
 pub const RATE: usize = 17;
-pub const SETTINGS: usize = 18;
+pub const HORIZON: usize = 18;
+pub const FOG: usize = 19;
+pub const SETTINGS: usize = 20;
 
-pub static SETTING: [Prop; 18] = [
+pub static SETTING: [Prop; 20] = [
     p(b"gravity.x", NUM, 0, -1000, 1000, b"units per second squared"),
     p(b"gravity.y", NUM, -20 * ONE, -1000, 1000, b"units per second squared"),
     p(b"gravity.z", NUM, 0, -1000, 1000, b"units per second squared"),
@@ -157,9 +167,11 @@ pub static SETTING: [Prop; 18] = [
     p(b"sun.y", NUM, ONE, -100, 100, b"direction toward the light"),
     p(b"sun.z", NUM, 39321, -100, 100, b"direction toward the light"),
     p(b"ambient", NUM, 22937, 0, 1, b"light in shadow"),
-    p(b"sky", COLOR, 8900331 * ONE, 0, 16777215, b"background"),
+    p(b"sky", COLOR, 8900331 * ONE, 0, 16777215, b"the sky's color overhead; all of the background if ortho"),
     p(b"shadows", BOOL, ONE, 0, 1, b"costs one more ray per pixel"),
     p(b"rate", INT, 60 * ONE, 10, 240, b"ticks per second"),
+    p(b"horizon", COLOR, -ONE, 0, 16777215, b"the sky's color low down, and the fog's; if not set, a paler sky"),
+    p(b"fog", NUM, 0, 0, 16000, b"units after which half of a color is lost to the horizon's; 0 = none"),
 ];
 
 pub static BODIES: [&[u8]; 4] = [b"none", b"static", b"dynamic", b"kinematic"];

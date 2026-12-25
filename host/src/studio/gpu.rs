@@ -410,7 +410,12 @@ void main() {
   if (textureLod(deep, uv, 0.0).r >= 1.0) { result = 1.0; return; }
   vec3 p = at(uv); vec2 px = 1.0 / vec2(textureSize(deep, 0));
   vec3 r = at(uv + vec2(px.x, 0)) - p, l = p - at(uv - vec2(px.x, 0)), u = at(uv + vec2(0, px.y)) - p, b = p - at(uv - vec2(0, px.y));
-  vec3 n = normalize(cross(abs(r.z) < abs(l.z) ? r : l, abs(u.z) < abs(b.z) ? u : b));
+  // At the picture's edge one of two neighbors is the texel itself.
+  vec2 many = vec2(textureSize(deep, 0)), here = floor(uv * many);
+  bool left = here.x >= many.x - 1.0 || here.x > 0.0 && abs(l.z) <= abs(r.z), down = here.y >= many.y - 1.0 || here.y > 0.0 && abs(b.z) <= abs(u.z);
+  vec3 n = cross(left ? l : r, down ? b : u);
+  if (!(dot(n, n) > 0.0)) { result = 1.0; return; }
+  n = normalize(n);
   if (dot(n, p) > 0.0 && flat_ < 0.5 || flat_ > 0.5 && n.z > 0.0) n = -n;
   float size = near_by / (flat_ > 0.5 ? 1.0 : p.z);
   float turn = 6.2832 * fract(52.9829 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711, 0.00584)))), sum = 0.0;
@@ -462,9 +467,26 @@ void main() {
   result = vec4(color.rgb, bright) * much; hide = vec4(much);
 }";
 
-// Halves a picture, and only what is bright the first time; or adds a smaller one to a larger one.
+// How bright the picture is on the whole, for the eye that has got used to it.
+const GLOW_VS: &str = "#version 330
+out vec2 uv; flat out float used; uniform sampler2D from; uniform float how;
+void main() {
+  uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv * 2.0 - 1.0, 1.0, 1.0); used = 0.0;
+  if (how < 0.5 || how > 1.5) return;
+  for (int i = 0; i < 24; i++) for (int j = 0; j < 16; j++) {
+    float l = dot(textureLod(from, (vec2(i, j) + 0.5) / vec2(24.0, 16.0), 0.0).rgb, vec3(0.3008, 0.5898, 0.1094));
+    if (l > 0.0) used += min(l, 1.0) / 384.0;
+  }
+}";
+
+// Halves a picture, and only what glows and is brighter than the rest the first time; or adds a smaller one to a larger one.
 const GLOW_FS: &str = "#version 330
-in vec2 uv; uniform sampler2D from; uniform float how; out vec4 result;
+in vec2 uv; flat in float used; uniform sampler2D from; uniform float how; out vec4 result;
+vec4 shining(vec4 c) {
+  // Unlit scenery in daylight has no halo, a lamp in the dark has all of it.
+  float l = dot(c.rgb, vec3(0.3008, 0.5898, 0.1094));
+  return l > 0.0 && l < 1000.0 ? vec4(c.rgb * c.a * clamp((l - 1.5 * used) / l, 0.0, 1.0), 1.0) : vec4(0.0, 0.0, 0.0, 1.0);
+}
 void main() {
   vec2 px = 1.0 / vec2(textureSize(from, 0)); vec4 v = vec4(0.0);
   if (how > 1.5) {
@@ -473,7 +495,7 @@ void main() {
   }
   for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
     vec4 c = textureLod(from, uv + (vec2(i, j) - 1.5) * px * 1.33, 0.0);
-    v += how > 0.5 ? vec4(c.rgb * c.a, 1.0) : c;
+    v += how > 0.5 ? shining(c) : c;
   }
   result = v / 16.0;
 }";
@@ -485,7 +507,8 @@ void main() {
   vec2 at = vec2(uv.x, 1.0 - uv.y); vec4 c = textureLod(from, at, 0.0); vec2 px = 1.0 / vec2(textureSize(corners, 0));
   float open = 0.0;
   for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) open += textureLod(corners, at + (vec2(i, j) - 1.5) * px, 0.0).r / 16.0;
-  vec3 v = c.rgb * mix(open, 1.0, min(c.a * 1.7, 1.0)) + textureLod(glow, at, 0.0).rgb * 0.5;
+  // The halo is around what glows. The thing itself keeps its color, as in the other renderer.
+  vec3 v = c.rgb * mix(open, 1.0, min(c.a * 1.7, 1.0)) + textureLod(glow, at, 0.0).rgb * 0.5 * (1.0 - min(c.a / 0.6, 1.0));
   // A little noise, so that a wide sky has no bands.
   float dust = fract(52.9829 * fract(dot(gl_FragCoord.xy, vec2(0.06711, 0.00584)))) - 0.5;
   result = vec4(sqrt(clamp(v, 0.0, 1.0)) + dust / 255.0, 1.0);
@@ -509,6 +532,10 @@ unsafe fn depths(m: &More, side: i32, many: usize) -> Result<(u32, Vec<u32>), St
             glDrawBuffer(GL_NONE);
             glReadBuffer(GL_NONE);
             whole(m)?;
+            // Nothing is near, until a shadow is drawn. New memory may hold anything.
+            glDepthMask(1);
+            glClearDepth(1.0);
+            glClear(GL_DEPTH_BUFFER_BIT);
         }
         Ok((map, frames))
     }
@@ -748,7 +775,7 @@ impl Gpu {
             let sky = program(&more, WHOLE_VS, &[&head, LIGHT, SKY_FS].concat())?;
             let corners = program(&more, WHOLE_VS, CORNERS_FS)?;
             let puff = program(&more, PUFF_VS, PUFF_FS)?;
-            let glow = program(&more, WHOLE_VS, GLOW_FS)?;
+            let glow = program(&more, GLOW_VS, GLOW_FS)?;
             let last = program(&more, WHOLE_VS, LAST_FS)?;
             let mut things = 0;
             (more.GenBuffers)(1, &mut things);
@@ -1087,12 +1114,14 @@ impl Gpu {
             }
             (m.ActiveTexture)(GL_TEXTURE0 + 3);
             glBindTexture(TEXTURE_BUFFER, self.around.0);
+            (m.TexBuffer)(TEXTURE_BUFFER, RGBA32F, self.around.1);
             p.whole(m, "around", 3);
             (m.ActiveTexture)(GL_TEXTURE0 + 4);
             glBindTexture(TEXTURE_ARRAY, self.smalls);
             p.whole(m, "smalls", 4);
             (m.ActiveTexture)(GL_TEXTURE0 + 5);
             glBindTexture(TEXTURE_BUFFER, self.probes.0);
+            (m.TexBuffer)(TEXTURE_BUFFER, RGBA32F, self.probes.1);
             p.whole(m, "probes", 5);
             p.one(m, "indirect", if scene.probes.is_some() { real(w.settings[INDIRECT]) as f32 * 0.8 } else { 0.0 });
             p.one(m, "pixel", (2.0 * high / height as f64) as f32);

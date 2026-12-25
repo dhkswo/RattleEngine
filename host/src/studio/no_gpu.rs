@@ -1,0 +1,20 @@
+// Stands in for gpu.rs where there are no windows: only tests run there.
+use crate::play::Frame;
+use rattle_engine::engine::Engine;
+
+pub struct Gpu {
+    pub name: String,
+    pub soft: bool,
+}
+
+impl Gpu {
+    pub fn new() -> Result<Gpu, String> {
+        Err("not on this system".into())
+    }
+
+    pub fn answer(&self) {}
+
+    pub fn draw(&mut self, _: &Engine, _: usize, _: usize) -> Result<Frame, String> {
+        Err("not on this system".into())
+    }
+}

@@ -589,6 +589,7 @@ pub struct Gpu {
     around: (u32, u32), // what mirrors show: a texture and its buffer
     probes: (u32, u32),
     pub shadowed: usize, // how many lamps throw shadows
+    pub waited: std::time::Duration, // for the card, by the last picture
     smalls: u32,
     small: Vec<(usize, u64)>, // by layer: the slot of a texture, and what it was made from
     skins: HashMap<usize, (u64, u32)>, // by slot: what it was made from, and the texture
@@ -814,7 +815,7 @@ impl Gpu {
             let (map, map_frames) = depths(&more, MAP, PARTS)?;
             let (lamp_map, lamp_frames) = depths(&more, SIDE, MOST_LAMPS * 6)?;
             Ok(Gpu {
-                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, probes, shadowed: usize::MAX, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
+                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, probes, shadowed: usize::MAX, waited: std::time::Duration::ZERO, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
                 sheets: Sheets::default(),
             })
         }
@@ -1221,7 +1222,10 @@ impl Gpu {
             let stride = (width * 3 + 3) & !3;
             let mut bgr = vec![0u8; stride * height];
             glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            // The card works while this program goes on. Here it has to be done.
+            let start = std::time::Instant::now();
             glReadPixels(0, 0, size.0, size.1, BGR, GL_UNSIGNED_BYTE, bgr.as_mut_ptr().cast());
+            self.waited = start.elapsed();
             let wrong = glGetError();
             if wrong != 0 {
                 return Err(format!("OpenGL error {wrong:#x}"));

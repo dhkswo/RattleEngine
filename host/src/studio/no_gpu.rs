@@ -7,6 +7,7 @@ pub struct Gpu {
     pub name: String,
     pub soft: bool,
     pub shadowed: usize,
+    pub waited: std::time::Duration,
 }
 
 pub fn cards() -> Vec<(String, u64)> {

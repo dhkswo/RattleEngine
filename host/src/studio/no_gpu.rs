@@ -9,6 +9,10 @@ pub struct Gpu {
     pub shadowed: usize,
 }
 
+pub fn cards() -> Vec<(String, u64)> {
+    Vec::new()
+}
+
 impl Gpu {
     pub fn new() -> Result<Gpu, String> {
         Err("not on this system".into())

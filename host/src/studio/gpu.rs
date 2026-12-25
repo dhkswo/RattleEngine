@@ -643,6 +643,59 @@ fn ball(round: usize) -> Vec<f32> {
     out
 }
 
+// DXGI_ADAPTER_DESC1.
+#[repr(C)]
+struct About {
+    name: [u16; 128],
+    ids: [u32; 4],
+    own_memory: usize,
+    system_memory: usize,
+    shared_memory: usize,
+    luid: [u32; 2],
+    flags: u32,
+}
+
+#[link(name = "dxgi")]
+unsafe extern "system" {
+    fn CreateDXGIFactory1(what: *const windows_sys::core::GUID, out: *mut *mut c_void) -> i32;
+}
+
+// The name and own memory of each graphics card in the PC, also of those that OpenGL doesn't use.
+pub fn cards() -> Vec<(String, u64)> {
+    // Places in the tables of IDXGIFactory1 and IDXGIAdapter1.
+    const RELEASE: usize = 2;
+    const ENUM_ADAPTERS_1: usize = 12;
+    const GET_DESC_1: usize = 10;
+    unsafe fn call(it: *mut c_void, at: usize) -> *const c_void {
+        unsafe { *(*it.cast::<*const *const c_void>()).add(at) }
+    }
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+    type Enum = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    type Desc = unsafe extern "system" fn(*mut c_void, *mut About) -> i32;
+    let factory_1 = windows_sys::core::GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
+    let mut out = Vec::new();
+    unsafe {
+        let mut factory = null_mut();
+        if CreateDXGIFactory1(&factory_1, &mut factory) < 0 {
+            return out;
+        }
+        let each: Enum = std::mem::transmute(call(factory, ENUM_ADAPTERS_1));
+        let mut card = null_mut();
+        while each(factory, out.len() as u32, &mut card) >= 0 {
+            let mut d: About = std::mem::zeroed();
+            let tell: Desc = std::mem::transmute(call(card, GET_DESC_1));
+            tell(card, &mut d);
+            let end = d.name.iter().position(|c| *c == 0).unwrap_or(d.name.len());
+            out.push((String::from_utf16_lossy(&d.name[..end]).trim().to_string(), d.own_memory as u64));
+            let drop: Release = std::mem::transmute(call(card, RELEASE));
+            drop(card);
+        }
+        let drop: Release = std::mem::transmute(call(factory, RELEASE));
+        drop(factory);
+    }
+    out
+}
+
 impl Gpu {
     // Has to be called, used and dropped by one thread.
     pub fn new() -> Result<Gpu, String> {

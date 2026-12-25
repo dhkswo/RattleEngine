@@ -68,6 +68,9 @@ more! {
     GenRenderbuffers(i32, *mut u32);
     BindRenderbuffer(u32, u32);
     RenderbufferStorageMultisample(u32, i32, u32, i32, i32);
+    TexBuffer(u32, u32, u32);
+    TexSubImage3D(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+    GenerateMipmap(u32);
     BlitFramebuffer(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
 }
 
@@ -100,19 +103,24 @@ const PARTS: usize = 3; // of the shadow map, each for things farther away
 const STEPS: usize = 5; // of the glow, each half as large
 const SAMPLES: i32 = 4;
 const CORNERS: [(usize, f64); 4] = [(96, 150.0), (48, 40.0), (24, 10.0), (12, 0.0)]; // around a ball of more than so many pixels
-const PER_THING: usize = 24; // numbers
+const PER_THING: usize = 26; // numbers
+const TEXTURE_BUFFER: u32 = 0x8C2A;
+const RGBA32F: u32 = 0x8814;
+const SMALL: usize = 64; // texels of a side of a texture in a mirror
+const MOST_FACES: usize = 200; // of a mesh in a mirror; one with more shows as its box
+const MOST_SMALL: usize = 64; // of those textures; what has another shows its average color
 
 // One thing: middle, half size, axes, color; then what it is made of.
 const THING_VS: &str = "#version 330
 layout(location=0) in vec3 at; layout(location=1) in vec3 side;
 layout(location=2) in vec3 mid; layout(location=3) in vec3 halved;
 layout(location=4) in vec3 ax; layout(location=5) in vec3 ay; layout(location=6) in vec3 az;
-layout(location=7) in vec4 paint; layout(location=8) in vec4 stuff; layout(location=9) in float ball;
+layout(location=7) in vec4 paint; layout(location=8) in vec4 stuff; layout(location=9) in vec3 ball;
 uniform vec3 right, up, forward; uniform vec4 lens; uniform float flat_;
 uniform vec3 map_right, map_up, map_sun, map_mid; uniform vec4 map_size; uniform float to_map;
-out vec3 place; out vec3 own_place; flat out vec3 own_half; out vec3 own_side; flat out mat3 axes; flat out vec4 color; flat out vec4 made; flat out float round_;
+out vec3 place; out vec3 own_place; flat out vec3 own_half; out vec3 own_side; flat out mat3 axes; flat out vec4 color; flat out vec4 made; flat out float round_; flat out vec2 mirror;
 void main() {
-  own_half = halved; own_place = at * halved; own_side = side; axes = mat3(ax, ay, az); color = paint; made = stuff; round_ = ball;
+  own_half = halved; own_place = at * halved; own_side = side; axes = mat3(ax, ay, az); color = paint; made = stuff; round_ = ball.x; mirror = ball.yz;
   place = mid + axes * own_place;
   if (to_map > 1.5) {
     // One of the six sides of what a lamp sees, a little wider than it has to be, for the soft edge.
@@ -137,27 +145,33 @@ in vec3 place; in vec3 own_place; flat in vec3 own_half; in vec3 own_side; flat 
 uniform sampler2D skin; uniform float skinned;
 const float PI = 3.14159265;
 struct On { vec2 uv; vec2 dx; vec2 dy; vec3 tu; vec3 tv; };
-On unwrap_at() {
-  On o; vec2 whole = vec2(0.0); vec2 size; float tile = made.w; vec3 n = own_side;
-  if (round_ > 0.5) {
-    n = normalize(own_place);
+On unwrap(vec3 n, vec3 at, vec3 own_half, float tile, bool ball, out float whole) {
+  On o; vec2 size; whole = 0.0;
+  if (ball) {
+    n = normalize(at);
     o.uv = vec2(atan(n.x, n.z) / (2.0 * PI) + 0.5, 0.5 - asin(clamp(n.y, -1.0, 1.0)) / PI);
     size = own_half.x * PI * vec2(2.0, 1.0);
     vec2 many = tile > 0.0 ? max(floor(size / tile + 0.5), vec2(1.0)) : vec2(1.0);
-    o.uv *= many; whole.x = many.x;
+    o.uv *= many; whole = many.x;
     o.tu = vec3(n.z, 0.0, -n.x); o.tv = vec3(n.x * n.y, n.y * n.y - 1.0, n.z * n.y);
+    o.dx = size / many;
   } else {
     vec3 a = abs(n); vec2 p;
-    if (a.x >= a.y && a.x >= a.z) { float s = n.x > 0.0 ? 1.0 : -1.0; p = vec2(-s * own_place.z, -own_place.y); size = 2.0 * own_half.zy; o.tu = vec3(0, 0, -s); o.tv = vec3(0, -1, 0); }
-    else if (a.y >= a.z) { float s = n.y > 0.0 ? 1.0 : -1.0; p = vec2(own_place.x, s * own_place.z); size = 2.0 * own_half.xz; o.tu = vec3(1, 0, 0); o.tv = vec3(0, 0, s); }
-    else { float s = n.z > 0.0 ? 1.0 : -1.0; p = vec2(s * own_place.x, -own_place.y); size = 2.0 * own_half.xy; o.tu = vec3(s, 0, 0); o.tv = vec3(0, -1, 0); }
+    if (a.x >= a.y && a.x >= a.z) { float s = n.x > 0.0 ? 1.0 : -1.0; p = vec2(-s * at.z, -at.y); size = 2.0 * own_half.zy; o.tu = vec3(0, 0, -s); o.tv = vec3(0, -1, 0); }
+    else if (a.y >= a.z) { float s = n.y > 0.0 ? 1.0 : -1.0; p = vec2(at.x, s * at.z); size = 2.0 * own_half.xz; o.tu = vec3(1, 0, 0); o.tv = vec3(0, 0, s); }
+    else { float s = n.z > 0.0 ? 1.0 : -1.0; p = vec2(s * at.x, -at.y); size = 2.0 * own_half.xy; o.tu = vec3(s, 0, 0); o.tv = vec3(0, -1, 0); }
     size = max(size, vec2(1e-4));
     p += size * 0.5;
     o.uv = tile > 0.0 ? p / tile : clamp(p / size, 0.0, 0.9999);
+    o.dx = tile > 0.0 ? vec2(tile) : size;
   }
+  return o; // dx: how much a copy covers
+}
+On unwrap_at() {
+  float whole; On o = unwrap(own_side, own_place, own_half, made.w, round_ > 0.5, whole);
   o.dx = dFdx(o.uv); o.dy = dFdy(o.uv);
   // Around a ball, the last copy meets the first.
-  if (whole.x > 0.0) { o.dx.x -= whole.x * round(o.dx.x / whole.x); o.dy.x -= whole.x * round(o.dy.x / whole.x); }
+  if (whole > 0.0) { o.dx.x -= whole * round(o.dx.x / whole); o.dy.x -= whole * round(o.dy.x / whole); }
   return o;
 }";
 
@@ -186,17 +200,18 @@ const THING_FS: &str = "
 uniform sampler2DArrayShadow map; uniform vec3 map_right, map_up, map_sun; uniform vec3 map_mids[3]; uniform vec4 map_sizes[3]; uniform float shadows;
 uniform vec3 forward; uniform float flat_lens;
 uniform sampler2DArrayShadow lamp_map; uniform int lamps; uniform vec4 lamp_at[16]; uniform vec3 lamp_color[16];
+uniform samplerBuffer around; uniform sampler2DArray smalls; uniform float pixel; flat in vec2 mirror;
 out vec4 result;
 float bright(vec4 p) { return dot(p.rgb, vec3(0.3008, 0.5898, 0.1094)); }
 vec3 shine(vec3 own, vec3 f0, vec3 n, vec3 d, vec3 from, float rough, float metal) {
   float facing = min(dot(n, from), 1.0);
   if (facing <= 0.0) return vec3(0.0);
-  float r2 = rough * rough; float p = max(2.0 / (r2 * r2) - 2.0, 0.25);
-  float spot = peak(clamp(dot(n, normalize(from - d)), 0.0, 1.0), p) * (p + 8.0) / 8.0;
+  float k = rough * rough * rough * rough; vec3 h = normalize(from - d), c = cross(n, h); float left = k / (k + dot(c, c));
+  float spot = dot(n, h) <= 0.0 ? 0.0 : left * left * (0.25 / k + 0.75);
   return (own * (1.0 - metal) + f0 * spot) * facing;
 }
 // The sides are +x -x +y -y +z -z, with the axes that `SIDES` has.
-float reached(int i, vec3 n) {
+float reached(int i, vec3 place, vec3 n) {
   if (shadows < 0.5) return 1.0;
   vec3 p = place - lamp_at[i].xyz; float far = lamp_at[i].w;
   p += n * length(p) * (3.0 / 256.0);
@@ -211,7 +226,7 @@ float reached(int i, vec3 n) {
     sum += float((2 - abs(x)) * (2 - abs(y))) * texture(lamp_map, vec4(uv + vec2(x, y) * 1.2 / 256.0, float(i * 6 + side), deep));
   return sum / 16.0;
 }
-float lit(vec3 n) {
+float lit(vec3 place, vec3 n) {
   if (shadows < 0.5) return 1.0;
   for (int k = 0; k < 3; k++) {
     vec4 s = map_sizes[k]; float texel = 2.0 * s.x / 2048.0;
@@ -226,6 +241,74 @@ float lit(vec3 n) {
     return sum / 16.0;
   }
   return 1.0;
+}
+// As `mirrored` in render.rt has it. Each thing takes six texels, and those of a mesh name its corners further on.
+vec3 mirrored(vec3 from, vec3 d, float far, float rough) {
+  float best = 40000.0; int it = -1; vec3 n = vec3(0.0), at = vec3(0.0);
+  int start = int(mirror.x), end = start + int(mirror.y) * 6;
+  for (int i = start; i < end; i += 6) {
+    vec4 a = texelFetch(around, i), h = texelFetch(around, i + 1);
+    vec3 o = from - a.xyz; float b = -dot(o, d);
+    if (b < -h.w || b - h.w > best) continue;
+    vec3 q = o + d * b; float gone = dot(q, q);
+    if (gone > h.w * h.w) continue;
+    vec3 hit_n; float t; vec3 own;
+    if (a.w == 2.0) {
+      float k = h.x * h.x - gone; if (k < 0.0) continue;
+      t = b - sqrt(k); if (t < 0.0) continue;
+      own = o + d * t; hit_n = own / h.x;
+    } else {
+      mat3 m = mat3(texelFetch(around, i + 2).xyz, texelFetch(around, i + 3).xyz, texelFetch(around, i + 4).xyz);
+      vec3 lo = o * m, ld = d * m;
+      if (a.w > 2.0) {
+        t = best; int f = int(texelFetch(around, i + 5).w), last = f + (int(a.w) - 3) * 3;
+        lo += ld * b;
+        for (; f < last; f += 3) {
+          vec3 x = texelFetch(around, f).xyz * h.xyz, e1 = texelFetch(around, f + 1).xyz * h.xyz - x, e2 = texelFetch(around, f + 2).xyz * h.xyz - x;
+          vec3 c = cross(e1, e2); float facing = -dot(c, ld); if (facing <= 0.0) continue;
+          vec3 s = lo - x, r = cross(s, ld); float u = dot(e2, r), v = -dot(e1, r), z = dot(c, s) / facing + b;
+          if (u >= 0.0 && v >= 0.0 && u + v <= facing && z >= 0.0 && z < t) { t = z; hit_n = normalize(c); }
+        }
+        if (t >= best) continue;
+        lo -= ld * b;
+      } else {
+        vec3 inv = 1.0 / (mix(vec3(1e-6), abs(ld), greaterThan(abs(ld), vec3(1e-6))) * mix(vec3(-1.0), vec3(1.0), greaterThanEqual(ld, vec3(0.0))));
+        vec3 t0 = -lo * inv - h.xyz * abs(inv), t1 = -lo * inv + h.xyz * abs(inv);
+        t = max(t0.x, max(t0.y, t0.z)); if (t < 0.0 || t > min(t1.x, min(t1.y, t1.z))) continue;
+        hit_n = -sign(ld) * (t == t0.x ? vec3(1, 0, 0) : t == t0.y ? vec3(0, 1, 0) : vec3(0, 0, 1));
+      }
+      own = lo + ld * t;
+    }
+    if (t >= best) continue;
+    float kind = texelFetch(around, i + 4).w;
+    if (kind > 1.5) {
+      // A texture with holes.
+      float whole; On u = unwrap(hit_n, own, h.xyz, texelFetch(around, i + 3).w, a.w == 2.0, whole);
+      if (textureLod(smalls, vec3(u.uv, texelFetch(around, i + 2).w - 1.0), 0.0).a < 0.5) continue;
+    }
+    best = t; it = i; n = hit_n; at = own;
+  }
+  if (it < 0) return sky(d, 0.0);
+  vec4 a = texelFetch(around, it), h = texelFetch(around, it + 1), x = texelFetch(around, it + 2), y = texelFetch(around, it + 3), z = texelFetch(around, it + 4);
+  vec3 own = texelFetch(around, it + 5).rgb;
+  if (x.w > 0.5) {
+    float whole; On u = unwrap(n, at, h.xyz, y.w, a.w == 2.0, whole);
+    float wide = pixel * (flat_lens > 0.5 ? 1.0 : far + best) + best * rough * 0.5;
+    own *= textureLod(smalls, vec3(u.uv, x.w - 1.0), log2(max(wide / max(min(u.dx.x, u.dx.y), 1e-4) * 64.0, 1.0))).rgb;
+  }
+  own *= own;
+  if (mod(z.w, 2.0) < 0.5) {
+    if (a.w != 2.0) n = mat3(x.xyz, y.xyz, z.xyz) * n;
+    vec3 where = from + d * best, light = mix(from_ground, from_sky, n.y * 0.5 + 0.5);
+    float facing = dot(n, sun);
+    if (facing > 0.0) light += sunshine * facing * lit(where, n);
+    for (int i = 0; i < lamps; i++) {
+      vec3 to = lamp_at[i].xyz - where; float k = length(to) / lamp_at[i].w, toward = dot(normalize(to), n);
+      if (k < 1.0 && k > 0.0 && toward > 0.0) { float l = 1.0 - k * k; light += lamp_color[i] * l * l * 1.5 * toward * reached(i, where, n); }
+    }
+    own *= light;
+  }
+  return fog > 0.0 ? mix(low, own, exp2(-best / fog)) : own;
 }
 void main() {
   vec4 p = vec4(1.0); vec3 side = round_ > 0.5 ? normalize(own_place) : own_side; vec3 bent = side;
@@ -256,15 +339,17 @@ void main() {
   float toward = clamp(-dot(n, d), 0.0, 1.0), smooth_ = 1.0 - rough, clear = smooth_ * smooth_;
   float much = clear + metal * (1.0 - clear) * 0.5;
   if (much > 0.01) {
-    vec3 seen = mix(mix(low, top, up), sky(reflect(d, n), 0.0), smooth_);
+    vec3 back = reflect(d, n), seen = sky(back, 0.0);
+    if (mirror.y > 0.0) seen = mix(seen, mirrored(place + flat_n * 0.01, back, t, rough), min((0.6 - rough) * 4.0, 1.0));
+    seen = mix(mix(low, top, up), seen, smooth_);
     float rim = pow(1.0 - toward, 5.0) * smooth_;
     v += seen * (f0 + (1.0 - f0) * rim) * much;
   }
   rough = max(rough, 0.125);
-  if (dot(n, sun) > 0.0 && dot(flat_n, sun) > 0.0) v += shine(own, f0, n, d, sun, rough, metal) * sunshine * lit(flat_n);
+  if (dot(n, sun) > 0.0 && dot(flat_n, sun) > 0.0) v += shine(own, f0, n, d, sun, rough, metal) * sunshine * lit(place, flat_n);
   for (int i = 0; i < lamps; i++) {
     vec3 to = lamp_at[i].xyz - place; float x = length(to) / lamp_at[i].w;
-    if (x < 1.0 && x > 0.0) { float l = 1.0 - x * x; v += shine(own, f0, n, d, normalize(to), rough, metal) * lamp_color[i] * l * l * 1.5 * (dot(flat_n, to) > 0.0 ? reached(i, flat_n) : 1.0); }
+    if (x < 1.0 && x > 0.0) { float l = 1.0 - x * x; v += shine(own, f0, n, d, normalize(to), rough, metal) * lamp_color[i] * l * l * 1.5 * (dot(flat_n, to) > 0.0 ? reached(i, place, flat_n) : 1.0); }
   }
   float over = max(max(v.r, v.g), v.b) - 1.0;
   result = vec4(mix(low, curve(v), left), clamp(over * 0.3, 0.0, 0.5) * left);
@@ -445,6 +530,9 @@ pub struct Gpu {
     meshes: Vec<(Vec<[i64; 3]>, usize, Shape)>,
     things: u32, // the buffer of them
     puffs: (u32, u32), // an array and its buffer
+    around: (u32, u32), // what mirrors show: a texture and its buffer
+    smalls: u32,
+    small: Vec<(usize, u64)>, // by layer: the slot of a texture, and what it was made from
     skins: HashMap<usize, (u64, u32)>, // by slot: what it was made from, and the texture
     empty: u32,
     map: u32,
@@ -587,6 +675,19 @@ impl Gpu {
             (more.GenBuffers)(1, &mut puffs.1);
             (more.BindVertexArray)(puffs.0);
             (more.BindBuffer)(ARRAY_BUFFER, puffs.1);
+            let mut around = (0, 0);
+            glGenTextures(1, &mut around.0);
+            (more.GenBuffers)(1, &mut around.1);
+            (more.BindBuffer)(TEXTURE_BUFFER, around.1);
+            glBindTexture(TEXTURE_BUFFER, around.0);
+            (more.TexBuffer)(TEXTURE_BUFFER, RGBA32F, around.1);
+            let mut smalls = 0;
+            glGenTextures(1, &mut smalls);
+            glBindTexture(TEXTURE_ARRAY, smalls);
+            (more.TexImage3D)(TEXTURE_ARRAY, 0, GL_RGBA8 as i32, SMALL as i32, SMALL as i32, MOST_SMALL as i32, 0, GL_RGBA, GL_UNSIGNED_BYTE, null());
+            glTexParameteri(TEXTURE_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR as i32);
+            glTexParameteri(TEXTURE_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+            (more.GenerateMipmap)(TEXTURE_ARRAY);
             for (k, (from, many)) in [(0, 4), (4, 4), (8, 1)].into_iter().enumerate() {
                 (more.EnableVertexAttribArray)(k as u32);
                 (more.VertexAttribPointer)(k as u32, many, FLOAT, 0, 9 * 4, (from * 4) as *const c_void);
@@ -598,7 +699,7 @@ impl Gpu {
             let (map, map_frames) = depths(&more, MAP, PARTS)?;
             let (lamp_map, lamp_frames) = depths(&more, SIDE, MOST_LAMPS * 6)?;
             Ok(Gpu {
-                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
+                window, context, more, name, soft, thing, map_program, sky, corners, puff, glow, last, cube, balls, meshes: Vec::new(), things, puffs, around, smalls, small: Vec::new(), skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
                 sheets: Sheets::default(),
             })
         }
@@ -632,11 +733,14 @@ impl Gpu {
             mid: [f64; 3],
             half: [f64; 3],
             axes: [[f64; 3]; 3],
+            mirror: [f32; 2],
         }
         let mut all: Vec<Thing> = Vec::with_capacity(items.len());
         let (mut near, mut far, mut close) = (f64::MAX, 1.0f64, f64::MAX);
         let (mut sun_low, mut sun_high) = (f64::MAX, f64::MIN);
-        for it in &items {
+        let mirrors = render::mirrors(&items, camera.at);
+        let starts = self.around(e, &items, &mirrors, eye);
+        for (i, it) in items.iter().enumerate() {
             let mid = along(three(it.center), eye, -1.0);
             let half = three(it.half);
             let axes = it.axes.map(three);
@@ -655,7 +759,8 @@ impl Gpu {
                 sun_low = sun_low.min(s - reach(sun));
                 sun_high = sun_high.max(s + reach(sun));
             }
-            all.push(Thing { it, mid, half, axes });
+            let mirror = mirrors.of[i].checked_sub(1).map_or([0.0; 2], |m| [starts[m] as f32, mirrors.seen[m].len() as f32]);
+            all.push(Thing { it, mid, half, axes, mirror });
         }
 
         // ---- where shadows are looked for ----
@@ -707,7 +812,7 @@ impl Gpu {
             } else {
                 (1, 1)
             };
-            put(groups.entry((view, kind, mesh, t.it.skin)).or_default(), t.it, t.mid, t.half, t.axes, shape);
+            put(groups.entry((view, kind, mesh, t.it.skin)).or_default(), t.it, t.mid, t.half, t.axes, shape, t.mirror);
         };
         // Whether the camera sees any of a ball.
         let inside = |at: [f64; 3], r: f64| {
@@ -895,6 +1000,13 @@ impl Gpu {
                 p.four(m, "lamp_at", &at);
                 p.three(m, "lamp_color", &color);
             }
+            (m.ActiveTexture)(GL_TEXTURE0 + 3);
+            glBindTexture(TEXTURE_BUFFER, self.around.0);
+            p.whole(m, "around", 3);
+            (m.ActiveTexture)(GL_TEXTURE0 + 4);
+            glBindTexture(TEXTURE_ARRAY, self.smalls);
+            p.whole(m, "smalls", 4);
+            p.one(m, "pixel", (2.0 * high / height as f64) as f32);
             run(p, PARTS);
             (m.BindVertexArray)(self.empty);
             let p = &self.sky;
@@ -1000,6 +1112,87 @@ impl Gpu {
         }
     }
 
+    // Uploads what each mirror sees, and says where each one's things start.
+    fn around(&mut self, e: &Engine, items: &[Item], mirrors: &render::Mirrors, eye: [f64; 3]) -> Vec<usize> {
+        let mut used: Vec<usize> = mirrors.seen.iter().flatten().map(|i| items[*i].skin).filter(|s| *s > 0).collect();
+        used.sort_unstable();
+        used.dedup();
+        // Textures that were made again took new places.
+        if self.small.len() + used.iter().filter(|s| !self.small.iter().any(|l| l.0 == **s - 1)).count() > MOST_SMALL {
+            self.small.clear();
+        }
+        let layers: HashMap<usize, usize> = used.into_iter().filter_map(|s| Some((s, self.layer(s - 1, &e.bank.textures[s - 1])?))).collect();
+        let mut out: Vec<f32> = Vec::new();
+        let mut meshes: HashMap<usize, usize> = HashMap::new();
+        for it in mirrors.seen.iter().flatten().map(|i| &items[*i]).filter(|i| i.shape == 3) {
+            let Some(mesh) = e.world.meshes.get(it.mesh).filter(|m| m.f.len() <= MOST_FACES) else { continue };
+            meshes.entry(it.mesh).or_insert_with(|| {
+                let start = out.len() / 4;
+                for v in mesh.f.iter().flatten() {
+                    out.extend(small(three(mesh.v[*v]).map(|x| x * 2.0)).into_iter().chain([0.0]));
+                }
+                start
+            });
+        }
+        let mut starts = Vec::new();
+        for list in &mirrors.seen {
+            starts.push(out.len() / 4);
+            for it in list.iter().map(|i| &items[*i]) {
+                let mesh = meshes.get(&it.mesh).filter(|_| it.shape == 3 && real(it.round) <= 512.0);
+                let shape = match mesh {
+                    Some(_) => 3 + e.world.meshes[it.mesh].f.len(),
+                    None if it.shape == 2 => 2,
+                    None => 1,
+                };
+                let layer = layers.get(&it.skin).map_or(0, |l| l + 1);
+                let mut color = it.color.map(|c| c as f32 / 255.0);
+                if layer == 0 && it.skin > 0 {
+                    let p = e.bank.textures[it.skin - 1].levels.last().map_or([255; 4], |l| l.px[0]);
+                    color = [0, 1, 2].map(|k| color[k] * p[k] as f32 / 255.0);
+                }
+                let kind = if it.glow { 1.0 } else { 0.0 } + if it.holes && layer > 0 { 2.0 } else { 0.0 };
+                let [x, y, z] = it.axes.map(three).map(small);
+                for (v, w) in [
+                    (small(along(three(it.center), eye, -1.0)), shape as f32), (small(three(it.half)), real(it.round) as f32), (x, layer as f32), (y, real(it.tile) as f32), (z, kind),
+                    (color, mesh.map_or(0.0, |m| *m as f32)),
+                ] {
+                    out.extend(v.into_iter().chain([w]));
+                }
+            }
+        }
+        out.extend([0.0; 4]);
+        unsafe {
+            let m = &self.more;
+            (m.BindBuffer)(TEXTURE_BUFFER, self.around.1);
+            (m.BufferData)(TEXTURE_BUFFER, (out.len() * 4) as isize, out.as_ptr().cast(), STREAM_DRAW);
+        }
+        starts
+    }
+
+    // The layer that holds a small copy of a texture.
+    fn layer(&mut self, slot: usize, t: &rattle_engine::make::Texture) -> Option<usize> {
+        let print = print(t);
+        let at = self.small.iter().position(|s| s.0 == slot).unwrap_or(self.small.len());
+        if self.small.get(at).is_some_and(|s| s.1 == print) {
+            return Some(at);
+        }
+        if at >= MOST_SMALL {
+            return None;
+        }
+        let l = t.levels.iter().find(|l| l.size <= SMALL)?;
+        let px: Vec<[u8; 4]> = (0..SMALL * SMALL).map(|i| l.px[i / SMALL * l.size / SMALL * l.size + i % SMALL * l.size / SMALL]).collect();
+        if at == self.small.len() { self.small.push((slot, print)) } else { self.small[at] = (slot, print) }
+        unsafe {
+            let m = &self.more;
+            (m.ActiveTexture)(GL_TEXTURE0);
+            glBindTexture(TEXTURE_ARRAY, self.smalls);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            (m.TexSubImage3D)(TEXTURE_ARRAY, 0, 0, 0, at as i32, SMALL as i32, SMALL as i32, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.as_ptr().cast());
+            (m.GenerateMipmap)(TEXTURE_ARRAY);
+        }
+        Some(at)
+    }
+
     unsafe fn mesh(&mut self, slot: usize, v: &[[i64; 3]], f: &[[usize; 3]]) {
         while self.meshes.len() <= slot {
             self.meshes.push((Vec::new(), 0, Shape { array: 0, count: 0 }));
@@ -1020,10 +1213,7 @@ impl Gpu {
 
     unsafe fn skin(&mut self, slot: usize, t: &rattle_engine::make::Texture) {
         // A texture that was made again has other pixels.
-        let mut print = t.levels[0].size as u64;
-        for p in &t.levels[0].px {
-            print = (print ^ u32::from_le_bytes(*p) as u64).wrapping_mul(0x100000001b3);
-        }
+        let print = print(t);
         let old = self.skins.get(&slot).copied();
         if old.is_some_and(|o| o.0 == print) {
             return;
@@ -1130,6 +1320,10 @@ impl Gpu {
     }
 }
 
+fn print(t: &rattle_engine::make::Texture) -> u64 {
+    t.levels[0].px.iter().fold(t.levels[0].size as u64, |h, p| (h ^ u32::from_le_bytes(*p) as u64).wrapping_mul(0x100000001b3))
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // What the context holds goes with it.
@@ -1141,7 +1335,7 @@ impl Drop for Gpu {
     }
 }
 
-fn put(list: &mut Vec<f32>, it: &Item, mid: [f64; 3], half: [f64; 3], axes: [[f64; 3]; 3], shape: i64) {
+fn put(list: &mut Vec<f32>, it: &Item, mid: [f64; 3], half: [f64; 3], axes: [[f64; 3]; 3], shape: i64, mirror: [f32; 2]) {
     list.extend(small(mid));
     list.extend(small(half));
     for a in axes {
@@ -1155,6 +1349,7 @@ fn put(list: &mut Vec<f32>, it: &Item, mid: [f64; 3], half: [f64; 3], axes: [[f6
         3 => -1.0,
         _ => 0.0,
     });
+    list.extend(mirror);
 }
 
 impl Program {
@@ -1182,7 +1377,7 @@ impl Program {
 const NAMES: &[&str] = &[
     "right", "up", "forward", "lens", "flat_", "map_right", "map_up", "map_sun", "map_mid", "map_size", "to_map", "skin", "skinned", "top", "low", "sun", "sunshine",
     "from_sky", "from_ground", "fog", "map", "map_mids", "map_sizes", "shadows", "flat_lens", "lamps", "lamp_at", "lamp_color", "lamp_map", "plain", "deep", "near_by", "from",
-    "how", "corners", "glow",
+    "how", "corners", "glow", "around", "smalls", "pixel",
 ];
 
 fn program(m: &More, vs: &str, fs: &str) -> Result<Program, String> {
@@ -1238,7 +1433,7 @@ unsafe fn shape(m: &More, things: u32, points: &[f32]) -> Shape {
 // Where the numbers of a group's things start.
 unsafe fn aim(m: &More, from: usize) {
     let mut at = 0;
-    for (k, n) in [3, 3, 3, 3, 3, 4, 4, 1].into_iter().enumerate() {
+    for (k, n) in [3, 3, 3, 3, 3, 4, 4, 3].into_iter().enumerate() {
         unsafe { (m.VertexAttribPointer)(k as u32 + 2, n, GL_FLOAT, 0, PER_THING as i32 * 4, (from + at) as *const c_void) };
         at += n as usize * 4;
     }

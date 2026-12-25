@@ -35,6 +35,29 @@ enum Which {
     Past,
 }
 
+// A number of the inspector that the mouse pulls at.
+#[derive(Clone)]
+struct Scrub {
+    name: String,
+    was: String,
+    now: String,
+    part: usize, // of `x,y,z`
+    from: i32,
+}
+
+// Going through the world while the right button is down.
+pub struct Fly {
+    last: Option<std::time::Instant>,
+    pub speed: f64, // units a second
+    orbit: bool, // the left button turns around the middle
+}
+
+impl Default for Fly {
+    fn default() -> Fly {
+        Fly { last: None, speed: 6.0, orbit: false }
+    }
+}
+
 // What a dock's edge is being pulled.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Edge {
@@ -78,6 +101,7 @@ pub struct Docks {
     pub editor: HWND, // over the value that is being changed
     pub editing: String, // its name, or nothing
     pub was: String,
+    scrub: Option<Scrub>,
     pub brushes: [HBRUSH; 2],
 }
 
@@ -175,6 +199,16 @@ pub fn edge(dc: HDC, r: &RECT) {
 
 // ---- making them ----
 
+// An empty picture makes the rows as high as they are easy to hit.
+pub fn row_height(list: HWND, dpi: i32) {
+    unsafe {
+        let old = SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, ImageList_Create(1, 21 * dpi / 96, ILC_COLOR, 1, 0));
+        if old != 0 {
+            ImageList_Destroy(old as _);
+        }
+    }
+}
+
 pub fn make_docks(make: &Maker, main: HWND, dpi: i32, saved: &str) -> Docks {
     unsafe {
         let s = |n: i32| n * dpi / 96;
@@ -187,8 +221,7 @@ pub fn make_docks(make: &Maker, main: HWND, dpi: i32, saved: &str) -> Docks {
                 SendMessageW(w, message, 0, rgb(PANEL) as isize);
             }
             SendMessageW(w, LVM_SETTEXTCOLOR, 0, rgb(TEXT) as isize);
-            // An empty picture makes the rows as high as they are easy to hit.
-            SendMessageW(w, LVM_SETIMAGELIST, LVSIL_SMALL as usize, ImageList_Create(1, s(21), ILC_COLOR, 1, 0));
+            row_height(w, dpi);
             for (i, width) in columns.iter().enumerate() {
                 let mut column: LVCOLUMNW = zeroed();
                 column.mask = LVCF_WIDTH;
@@ -224,7 +257,7 @@ pub fn make_docks(make: &Maker, main: HWND, dpi: i32, saved: &str) -> Docks {
             preview: Preview::default(), graph: play::Frame::default(), carried: None, over: None,
             // Not as any game is, so that the first look at one sets every button.
             scene: Scene { undo: true, redo: true, ..Scene::default() }, rows: Vec::new(), props: Vec::new(), folded: Vec::new(), search, list, title, props_list, meaning, editor,
-            editing: String::new(), was: String::new(), brushes: [CreateSolidBrush(rgb(BACK)), CreateSolidBrush(rgb(PANEL))],
+            editing: String::new(), was: String::new(), scrub: None, brushes: [CreateSolidBrush(rgb(BACK)), CreateSolidBrush(rgb(PANEL))],
         }
     }
 }
@@ -466,7 +499,25 @@ pub fn notified(b: LPARAM) -> LRESULT {
                     }
                 }
             }
-            LVN_BEGINDRAG if is_list => {
+            LVN_BEGINDRAG if !is_list => {
+                let d = &*(b as *const NMLISTVIEW);
+                grab(head.hwndFrom, d.iItem.max(0) as usize, d.ptAction);
+            }
+            // Typing in a list goes to the next line that starts so.
+            LVN_ODFINDITEMW => {
+                let d = &*(b as *const NMLVFINDITEMW);
+                if d.lvfi.flags & (LVFI_STRING | LVFI_PARTIAL) == 0 || d.lvfi.psz.is_null() {
+                    return -1;
+                }
+                let n = (0..).take_while(|i| *d.lvfi.psz.add(*i) != 0).count();
+                let typed = String::from_utf16_lossy(std::slice::from_raw_parts(d.lvfi.psz, n)).to_lowercase();
+                return with(|u| {
+                    let rows = rows_of(u, which);
+                    let from = d.iStart.max(0) as usize;
+                    (from..rows.len()).chain(0..from.min(rows.len())).find(|i| !rows[*i].key.is_empty() && rows[*i].label.to_lowercase().starts_with(&typed))
+                }).flatten().map_or(-1, |i| i as LRESULT);
+            }
+            LVN_BEGINDRAG => {
                 let d = &*(b as *const NMLISTVIEW);
                 let main = with(|u| {
                     let key = rows_of(u, which).get(d.iItem.max(0) as usize).map(|r| r.key.clone()).unwrap_or_default();
@@ -513,6 +564,12 @@ pub fn notified(b: LPARAM) -> LRESULT {
                 if head.code != NM_RCLICK || with(|u| u.docks.scene.marked.contains(&row.key)) != Some(true) {
                     select(&shared, which, d.iItem as usize);
                 }
+                if which == Which::Files && head.code == NM_RCLICK && !row.key.is_empty() {
+                    if let Some(main) = with(|u| u.main) {
+                        desk::file_menu(head.hwndFrom, main, &shared, &row.key);
+                    }
+                    return 0;
+                }
                 if which != Which::Things {
                     if head.code == NM_DBLCLK && !row.key.is_empty() && which != Which::Past {
                         press(if which == Which::Files { OPEN_FILE } else if row.key.starts_with("sound") || row.key.starts_with("tune") { LISTEN } else { USE });
@@ -520,10 +577,16 @@ pub fn notified(b: LPARAM) -> LRESULT {
                     return 0;
                 }
                 if head.code == NM_RCLICK && row.key.starts_with('e') {
-                    match menu(head.hwndFrom, &[("화면 가운데로 (F)", true), ("복제 (Ctrl+D)", true), ("지우기 (Delete)", true)]) {
+                    match menu(head.hwndFrom, &[("화면 가운데로 (F)", true), ("바닥에 붙이기 (End)", true), ("이름 바꾸기 (F2)", true), ("-", true), ("복사 (Ctrl+C)", true), ("잘라내기 (Ctrl+X)", true), ("붙여넣기 (Ctrl+V)", true),
+                        ("복제 (Ctrl+D)", true), ("지우기 (Delete)", true)]) {
                         Some(0) => shared.send(Input::Edit(Edit::Focus)),
-                        Some(1) => shared.send(Input::Edit(Edit::Copy)),
-                        Some(2) => shared.send(Input::Edit(Edit::Remove)),
+                        Some(1) => shared.send(Input::Edit(Edit::Ground)),
+                        Some(2) => rename(),
+                        Some(4) => clip(&shared, 'C'),
+                        Some(5) => clip(&shared, 'X'),
+                        Some(6) => clip(&shared, 'V'),
+                        Some(7) => shared.send(Input::Edit(Edit::Copy)),
+                        Some(8) => shared.send(Input::Edit(Edit::Remove)),
                         _ => {}
                     }
                 } else if head.code == NM_DBLCLK && row.key.starts_with('e') {
@@ -712,6 +775,81 @@ fn change(at: usize) {
     }
 }
 
+// Takes hold of the number under the mouse, to change it by pulling.
+fn grab(list: HWND, at: usize, point: POINT) {
+    let Some((main, prop)) = with(|u| (u.main, u.docks.props.get(at).cloned())) else { return };
+    let Some(prop) = prop.filter(|p| !p.name.is_empty() && !CHOICES.iter().any(|c| c.0 == p.name)) else { return };
+    unsafe {
+        let mut r = RECT { left: LVIR_LABEL as i32, top: 1, right: 0, bottom: 0 };
+        SendMessageW(list, LVM_GETSUBITEMRECT, at, &mut r as *mut _ as LPARAM);
+        // Which of `x,y,z` it is, by how wide the words before it are.
+        let dc = GetDC(list);
+        let old = SelectObject(dc, SendMessageW(list, WM_GETFONT, 0, 0) as _);
+        let wide_to = |text: &str| {
+            let mut size: windows_sys::Win32::Foundation::SIZE = zeroed();
+            let text: Vec<u16> = text.encode_utf16().collect();
+            GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
+            size.cx
+        };
+        let part = prop.value.match_indices(',').filter(|(i, _)| point.x > r.left + 6 + wide_to(&prop.value[..*i])).count();
+        SelectObject(dc, old);
+        ReleaseDC(list, dc);
+        if point.x < r.left && prop.value.contains(',') || crate::edit::scrubbed(&prop.name, &prop.value, part, 0.0).is_none() {
+            return;
+        }
+        close_editor(true);
+        let mut from = POINT { x: point.x, y: point.y };
+        MapWindowPoints(list, main, &mut from, 1);
+        with(|u| u.docks.scrub = Some(Scrub { name: prop.name, was: prop.value.clone(), now: prop.value, part, from: from.x }));
+        SetCapture(main);
+        SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
+    }
+}
+
+// The mouse pulls at a number: a step for every four points, ten with Shift.
+fn scrub(m: u32, x: i32) -> bool {
+    let Some((Some(mut s), dpi, shared)) = with(|u| (u.docks.scrub.clone(), u.dpi, u.shared.clone())) else { return false };
+    if m == WM_MOUSEMOVE {
+        let steps = (x - s.from) as f64 * 96.0 / dpi as f64 / 4.0 * if held(VK_SHIFT) { 10.0 } else { 1.0 };
+        if let Some(now) = crate::edit::scrubbed(&s.name, &s.was, s.part, steps).filter(|n| *n != s.now) {
+            s.now = now.clone();
+            shared.send(Input::Edit(Edit::Scrub(s.name.clone(), now)));
+            with(|u| u.docks.scrub = Some(s));
+        }
+        unsafe { SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE)) };
+    } else if m == WM_LBUTTONUP {
+        with(|u| u.docks.scrub = None);
+        unsafe { ReleaseCapture() };
+        if s.now != s.was {
+            shared.send(Input::Edit(Edit::Set(s.name, s.now)));
+        }
+    }
+    true
+}
+
+// Opens the box over the name of what is chosen.
+fn rename() {
+    if with(|u| u.docks.chat) == Some(true) {
+        press(TAB_PROPS);
+    }
+    if let Some(Some(at)) = with(|u| u.docks.props.iter().position(|p| p.name == "name")) {
+        unsafe { SendMessageW(with(|u| u.docks.props_list).unwrap_or(null_mut()), LVM_ENSUREVISIBLE, at, 0) };
+        change(at);
+    }
+}
+
+// Copies, cuts or pastes what is chosen, as the text that the game file has for it.
+fn clip(shared: &Shared, what: char) {
+    let Some(main) = with(|u| u.main) else { return };
+    if what == 'V' {
+        return shared.send(Input::Edit(Edit::Paste(desk::pasted(main))));
+    }
+    let text = lock(&shared.scene).text.clone();
+    if !text.is_empty() && desk::copy(main, &text) && what == 'X' {
+        shared.send(Input::Edit(Edit::Remove));
+    }
+}
+
 // Closes the box over a value, and keeps what was typed or not.
 pub fn close_editor(keep: bool) {
     // The name goes first: hiding the box takes the focus from it, which comes here again.
@@ -746,7 +884,13 @@ pub fn mouse(w: HWND, m: u32, a: WPARAM, b: LPARAM) {
                 SetFocus(w);
                 SetCapture(w);
                 // While the game runs, a click only gives it the keys.
-                if m == WM_LBUTTONDOWN && !playing {
+                let orbit = m == WM_LBUTTONDOWN && held(VK_MENU);
+                with(|u| u.fly.orbit = orbit);
+                if m == WM_RBUTTONDOWN && !playing {
+                    with(|u| u.fly.last = Some(std::time::Instant::now()));
+                    SetTimer(w, 1, 15, None);
+                }
+                if m == WM_LBUTTONDOWN && !playing && !orbit {
                     edit(if held(VK_CONTROL) { Edit::Mark(px, py) } else { Edit::Down(px, py) });
                 }
             }
@@ -761,8 +905,8 @@ pub fn mouse(w: HWND, m: u32, a: WPARAM, b: LPARAM) {
             WM_MOUSEMOVE => {
                 let (dx, dy) = (px - old.0, py - old.1);
                 if a & MK_LBUTTON as usize != 0 {
-                    edit(Edit::Drag(px, py));
-                } else if a & MK_MBUTTON as usize != 0 || a & (MK_RBUTTON | MK_SHIFT) as usize == (MK_RBUTTON | MK_SHIFT) as usize {
+                    edit(if with(|u| u.fly.orbit) == Some(true) { Edit::Orbit(dx, dy) } else { Edit::Drag(px, py) });
+                } else if a & MK_MBUTTON as usize != 0 || a & (MK_RBUTTON | MK_SHIFT) as usize == (MK_RBUTTON | MK_SHIFT) as usize && flying() == [0.0; 3] {
                     edit(Edit::Slide(dx, dy));
                 } else if a & MK_RBUTTON as usize != 0 {
                     edit(Edit::Turn(dx, dy));
@@ -770,10 +914,40 @@ pub fn mouse(w: HWND, m: u32, a: WPARAM, b: LPARAM) {
             }
             WM_MOUSEWHEEL => {
                 with(|u| u.mouse = old);
-                edit(Edit::Zoom((a >> 16) as i16 as f64 / 120.0));
+                let steps = (a >> 16) as i16 as f64 / 120.0;
+                if held(VK_RBUTTON) && !playing {
+                    // How fast it flies.
+                    with(|u| u.fly.speed = (u.fly.speed * 1.25f64.powf(steps)).clamp(0.5, 200.0));
+                } else {
+                    edit(Edit::Zoom(steps));
+                }
             }
             _ => {}
         }
+    }
+}
+
+// Which way the keys want to fly: right, up, forward.
+fn flying() -> [f64; 3] {
+    let way = |to: u16, from: u16| held(to) as i32 as f64 - held(from) as i32 as f64;
+    [way(VK_D, VK_A), way(VK_E, VK_Q), way(VK_W, VK_S)]
+}
+
+// Comes every few milliseconds while the right button is down over the picture.
+pub fn fly(w: HWND) {
+    let Some((Some(last), speed, shared)) = with(|u| (u.fly.last, u.fly.speed, u.shared.clone())) else { return };
+    if !held(VK_RBUTTON) {
+        with(|u| u.fly.last = None);
+        unsafe { KillTimer(w, 1) };
+        return;
+    }
+    let now = std::time::Instant::now();
+    with(|u| u.fly.last = Some(now));
+    // A window that was busy for long shouldn't throw the person far away.
+    let far = now.duration_since(last).as_secs_f64().min(0.1) * speed * if held(VK_SHIFT) { 4.0 } else { 1.0 };
+    let by = flying().map(|k| k * far);
+    if by != [0.0; 3] {
+        shared.send(Input::Edit(Edit::Fly(by)));
     }
 }
 
@@ -789,11 +963,31 @@ pub fn shortcut(key: usize, text: bool) -> bool {
         VK_F6 => press(RUN),
         VK_F7 => press(STEP),
         _ if text || playing || !with(|u| [u.view, u.docks.list, u.docks.props_list]).is_some_and(|w| w.contains(&unsafe { GetFocus() })) => return false,
+        VK_O if ctrl => press(OPEN),
+        VK_N if ctrl => press(NEW),
+        VK_F if ctrl => {
+            let search = with(|u| u.docks.search).unwrap_or(null_mut());
+            unsafe {
+                SetFocus(search);
+                SendMessageW(search, EM_SETSEL, 0, -1);
+            }
+        }
+        // Many hands do this by themselves.
+        VK_S if ctrl => shared.say("바꾸는 즉시 게임 파일에 저장되므로 따로 저장하지 않아도 됩니다."),
+        VK_A if ctrl => shared.send(Input::Edit(Edit::All)),
+        VK_C if ctrl => clip(&shared, 'C'),
+        VK_X if ctrl => clip(&shared, 'X'),
+        VK_V if ctrl => clip(&shared, 'V'),
+        VK_Z if ctrl && held(VK_SHIFT) => press(REDO),
         VK_Z if ctrl => press(UNDO),
         VK_Y if ctrl => press(REDO),
         VK_D if ctrl => shared.send(Input::Edit(Edit::Copy)),
         VK_DELETE => shared.send(Input::Edit(Edit::Remove)),
+        VK_F2 => rename(),
+        VK_END if unsafe { GetFocus() } == view => shared.send(Input::Edit(Edit::Ground)),
         _ if ctrl || unsafe { GetFocus() } != view => return false,
+        // These fly while the right button is down.
+        VK_W | VK_A | VK_S | VK_D | VK_Q | VK_E if held(VK_RBUTTON) => {}
         VK_Q => press(SELECT),
         VK_W => press(MOVE),
         VK_E => press(TURN),
@@ -1072,6 +1266,9 @@ pub fn pull(w: HWND, m: u32, b: LPARAM) -> bool {
         if m == WM_SETCURSOR {
             GetCursorPos(&mut at);
             ScreenToClient(w, &mut at);
+        }
+        if scrub(m, at.x) {
+            return true;
         }
         // An asset on its way from a list to the picture.
         if let Some((Some(key), view, shared)) = with(|u| (u.docks.carried.clone(), u.view, u.shared.clone())) {

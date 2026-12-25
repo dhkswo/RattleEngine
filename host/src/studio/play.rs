@@ -170,6 +170,34 @@ pub const KEYS: [&str; 44] = [
     "2", "3", "4", "5", "6", "7", "8", "9", "left", "right", "up", "down", "space", "shift", "ctrl", "enter",
 ];
 
+pub const PADS: usize = 2;
+
+// The keys of the gamepads. The first four are for going, the rest for whatever the game has.
+pub const PAD: [[&str; 12]; PADS] = [
+    ["pad left", "pad right", "pad up", "pad down", "pad A", "pad B", "pad X", "pad Y", "pad RB", "pad LB", "pad start", "pad back"],
+    ["pad2 left", "pad2 right", "pad2 up", "pad2 down", "pad2 A", "pad2 B", "pad2 X", "pad2 Y", "pad2 RB", "pad2 LB", "pad2 start", "pad2 back"],
+];
+
+// Which button of a pad stands for a key of the game, as places in PAD.
+pub fn padmap(names: &[String]) -> Vec<(usize, String)> {
+    const KNOWN: [(&str, usize); 13] = [
+        ("left", 0), ("right", 1), ("up", 2), ("down", 3), ("forward", 2), ("back", 3), ("jump", 4), ("space", 4), ("dash", 5), ("run", 5), ("fire", 6), ("shoot", 6), ("use", 7),
+    ];
+    let known = |name: &String| KNOWN.iter().find(|k| k.0 == name).map(|k| k.1);
+    let mut free: Vec<usize> = (4..12).filter(|b| !names.iter().any(|n| known(n) == Some(*b))).collect();
+    // WASD as names of keys go with the stick, if nothing else does.
+    let letters = if names.iter().any(|n| known(n).is_some_and(|b| b < 4)) { [""; 4] } else { ["a", "d", "w", "s"] };
+    let mut out = Vec::new();
+    for name in names {
+        if let Some(b) = known(name).or_else(|| letters.iter().position(|l| l == name)) {
+            out.push((b, name.clone()));
+        } else if !free.is_empty() {
+            out.push((free.remove(0), name.clone()));
+        }
+    }
+    out
+}
+
 // Draws with all cores.
 fn by_cores(e: &Engine, scene: &render::Scene, width: usize, height: usize) -> Frame {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(height);
@@ -460,6 +488,7 @@ struct Game {
     debug: bool,
     packed: Option<Packed>,
     held: Vec<&'static str>,
+    padded: bool, // a gamepad has been used
     map: Vec<(&'static str, String, i64)>, // key, name in the game, player or 0
     due: Instant, // when the next tick should run
     lines: usize, // of picture
@@ -472,15 +501,19 @@ struct Game {
 }
 
 pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
-    let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), ticked: Duration::ZERO, wrote: false, quiet: false, sounded: 0 };
+    let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), padded: false, map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), ticked: Duration::ZERO, wrote: false, quiet: false, sounded: 0 };
     let (mut frames, mut second, mut fps) = (0, Instant::now(), 0);
     let mut painter = Painter { card: None, drawn: false, light: None, grade: Grade::new(), settings: Settings::new() };
     let mut carded = false;
+    #[cfg(windows)]
+    let mut pads = crate::pad::Pads::default();
     let mut drawn = (u64::MAX, (0, 0), 0, g.editor.looks());
     let mut rough = false; // the last picture was drawn quickly, and wants a better one once nothing moves
     let mut shown = Instant::now(); // when the windows last got to know the scene
     let mut next = Instant::now(); // when the next picture may come
     while !g.shared.quit.load(Ordering::Relaxed) {
+        #[cfg(windows)]
+        g.pads(pads.down());
         let inputs: Vec<Input> = lock(&g.shared.inputs).drain(..).collect();
         let shared = g.shared.clone();
         let mut server = lock(&shared.server);
@@ -603,6 +636,15 @@ impl Game {
         r.ok
     }
 
+    // What the gamepads hold down now, as keys that go down and up.
+    fn pads(&mut self, down: Vec<&'static str>) {
+        self.padded |= !down.is_empty();
+        let up = self.held.iter().filter(|k| k.starts_with("pad") && !down.contains(k)).map(|k| Input::Key(k, false));
+        let new = down.iter().filter(|k| !self.held.contains(k)).map(|k| Input::Key(k, true));
+        let all: Vec<Input> = up.chain(new).collect();
+        all.into_iter().for_each(|i| self.shared.send(i));
+    }
+
     fn input(&mut self, app: &mut App, input: Input) {
         match input {
             Input::Open(path) => {
@@ -711,6 +753,9 @@ impl Game {
         // In a shared game each window plays one of them.
         let several = !app.shares() && app.engine.world.ents.iter().any(|e| e.p[PLAYER] > 0);
         self.map = if several { share(map) } else { map.into_iter().map(|(key, name)| (key, name, 0)).collect() };
+        for (i, pad) in PAD.iter().enumerate() {
+            self.map.extend(padmap(&names).into_iter().map(|(b, name)| (pad[b], name, if several { i as i64 + 1 } else { 0 })));
+        }
     }
 
     // How far the time is on its way from the last tick to the next, if pictures come faster than ticks. ONE: all the way.
@@ -798,7 +843,7 @@ impl Game {
         s.draw_ms = draw_ms.unwrap_or(s.draw_ms);
         s.entities = w.ents.len();
         s.globals = w.globals.iter().map(|g| format!("{}={}  ", show(&g.name), number(g.value))).collect();
-        s.keys = self.map.iter().map(|(key, name, by)| if *by > 0 { format!("{key}={name}({by}P)  ") } else { format!("{key}={name}  ") }).collect();
+        s.keys = self.map.iter().filter(|k| KEYS.contains(&k.0) || self.padded && k.0.starts_with("pad ")).map(|(key, name, by)| if *by > 0 { format!("{key}={name}({by}P)  ") } else { format!("{key}={name}  ") }).collect();
         s.ai = ai;
     }
 }
@@ -855,6 +900,18 @@ mod tests {
         wait("it is back", || lock(&shared.status).tick == 0 && !lock(&shared.scene).playing && lock(&shared.scene).selected.starts_with('e'));
         shared.send(Input::Quit);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn gamepads_play_any_game() {
+        let of = |names: &[&str]| padmap(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).into_iter().map(|(b, n)| format!("{}={n}", PAD[0][b])).collect::<Vec<_>>().join(" ");
+        assert_eq!(of(&["left", "right", "jump", "fire", "bomb", "q"]), "pad left=left pad right=right pad A=jump pad X=fire pad B=bomb pad Y=q");
+        assert_eq!(of(&["w", "a", "s", "d", "space"]), "pad up=w pad left=a pad down=s pad right=d pad A=space");
+        assert_eq!(of(&["left", "a"]), "pad left=left pad A=a");
+        let mut g = Game { shared: Shared::new(App::new()), running: false, debug: true, packed: None, held: vec!["pad A", "a"], padded: false, map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), ticked: Duration::ZERO, wrote: false, quiet: false, sounded: 0 };
+        g.pads(vec!["pad B"]);
+        let sent: Vec<(&str, bool)> = lock(&g.shared.inputs).iter().filter_map(|i| if let Input::Key(k, d) = i { Some((*k, *d)) } else { None }).collect();
+        assert_eq!(sent, [("pad A", false), ("pad B", true)]);
     }
 
     #[test]

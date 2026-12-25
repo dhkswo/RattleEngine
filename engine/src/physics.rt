@@ -142,7 +142,10 @@ fn substeps(bodies: &Vec<Body>, rate: i64) -> i64 {
 struct Span {
     lo: i64,
     hi: i64,
+    low: i64, // along the other axis
+    high: i64,
     i: usize,
+    rests: bool, // nothing pushes it and it feels nothing
 }
 
 fn merge_sort(items: Vec<Span>) -> Vec<Span> {
@@ -150,7 +153,7 @@ fn merge_sort(items: Vec<Span>) -> Vec<Span> {
     let mut from = items;
     let mut width = 1;
     while width < n {
-        let mut to = Vec::new();
+        let mut to = Vec::with_capacity(n);
         let mut start = 0;
         while start < n {
             let mid = if start + width < n { start + width } else { n };
@@ -178,7 +181,7 @@ fn sort_pairs(pairs: Vec<[i64; 2]>) -> Vec<[i64; 2]> {
     let mut spans = Vec::new();
     let mut i = 0;
     while i < pairs.len() {
-        spans.push(Span { lo: pairs[i][0] * 4294967296 + pairs[i][1], hi: 0, i });
+        spans.push(Span { lo: pairs[i][0] * 4294967296 + pairs[i][1], hi: 0, low: 0, high: 0, i, rests: false });
         i += 1;
     }
     let sorted = merge_sort(spans);
@@ -193,28 +196,96 @@ fn sort_pairs(pairs: Vec<[i64; 2]>) -> Vec<[i64; 2]> {
     out
 }
 
-// Pairs whose boxes, stretched by this substep's motion, overlap. Sweeps along x.
+// Pairs whose boxes, stretched by this substep's motion, overlap, in the order of where they start along x.
+// What a tick does depends on that order.
 fn broad(w: &World, bodies: &Vec<Body>, parts: i64) -> Vec<Pair> {
     let mut spans = Vec::new();
     let mut i = 0;
     while i < bodies.len() {
         let b = &bodies[i];
         let reach = b.half[0] + if b.moves { abs(b.vel[0]) / parts } else { 0 } + 64;
-        spans.push(Span { lo: b.pos[0] - reach, hi: b.pos[0] + reach, i });
+        let wide = b.half[2] + abs(b.vel[2]) / parts + 65;
+        spans.push(Span { lo: b.pos[0] - reach, hi: b.pos[0] + reach, low: b.pos[2] - wide, high: b.pos[2] + wide, i, rests: b.mass == 0 && !b.sensor });
         i += 1;
     }
     let sorted = merge_sort(spans);
+    // Along a road that follows z, everything overlaps in x. Then the other axis has less to look at.
+    let work = overlaps(&sorted);
+    if work > sorted.len() * 16 {
+        let mut turned = Vec::new();
+        i = 0;
+        while i < sorted.len() {
+            let s = sorted[i];
+            turned.push(Span { lo: s.low, hi: s.high, low: s.lo, high: s.hi, i, rests: s.rests });
+            i += 1;
+        }
+        let turned = merge_sort(turned);
+        if overlaps(&turned) < work / 2 {
+            return across(w, bodies, parts, &sorted, &turned);
+        }
+    }
     let mut out = Vec::new();
     i = 0;
     while i < sorted.len() {
+        let s = sorted[i];
         let mut j = i + 1;
-        while j < sorted.len() && sorted[j].lo <= sorted[i].hi {
-            let (a, b) = if sorted[i].i < sorted[j].i { (sorted[i].i, sorted[j].i) } else { (sorted[j].i, sorted[i].i) };
-            if may_touch(w, &bodies[a], &bodies[b], parts) {
-                out.push(Pair { a, b, touched: false });
+        while j < sorted.len() && sorted[j].lo <= s.hi {
+            let t = &sorted[j];
+            if t.low <= s.high && t.high >= s.low && !(s.rests && t.rests) {
+                let (a, b) = (min(s.i as i64, t.i as i64) as usize, max(s.i as i64, t.i as i64) as usize);
+                if may_touch(w, &bodies[a], &bodies[b], parts) {
+                    out.push(Pair { a, b, touched: false });
+                }
             }
             j += 1;
         }
+        i += 1;
+    }
+    out
+}
+
+// How many pairs a sweep over the sorted spans looks at.
+fn overlaps(sorted: &Vec<Span>) -> usize {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < sorted.len() {
+        // The first that starts after this one ends.
+        let (mut a, mut b) = (i + 1, sorted.len());
+        while a < b {
+            let mid = (a + b) / 2;
+            if sorted[mid].lo <= sorted[i].hi { a = mid + 1 } else { b = mid }
+        }
+        sum += a - i - 1;
+        i += 1;
+    }
+    sum
+}
+
+// The same pairs in the same order, found along z. `i` in `turned` is a place in `sorted`.
+fn across(w: &World, bodies: &Vec<Body>, parts: i64, sorted: &Vec<Span>, turned: &Vec<Span>) -> Vec<Pair> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < turned.len() {
+        let s = turned[i];
+        let mut j = i + 1;
+        while j < turned.len() && turned[j].lo <= s.hi {
+            let t = &turned[j];
+            if t.low <= s.high && t.high >= s.low && !(s.rests && t.rests) {
+                let (first, second) = (min(s.i as i64, t.i as i64), max(s.i as i64, t.i as i64));
+                if may_touch(w, &bodies[sorted[first as usize].i], &bodies[sorted[second as usize].i], parts) {
+                    found.push([first, second]);
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let found = sort_pairs(found);
+    let mut out = Vec::new();
+    i = 0;
+    while i < found.len() {
+        let (a, b) = (sorted[found[i][0] as usize].i as i64, sorted[found[i][1] as usize].i as i64);
+        out.push(Pair { a: min(a, b) as usize, b: max(a, b) as usize, touched: false });
         i += 1;
     }
     out

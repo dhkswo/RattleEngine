@@ -70,6 +70,7 @@ impl Engine {
         let mut d = Done { out: Out::new(), tail: Out::new(), path: Vec::new(), file: Vec::new() };
         // A failed command changes nothing. Most commands check before they write; the rest work on a world that can be put back.
         let backup = if acts(text) { Some(self.world.clone()) } else { None };
+        let tags = self.world.tags.len();
         let result = self.command(text, &mut d);
         let mut out = d.out;
         match result {
@@ -82,6 +83,10 @@ impl Engine {
             Err(f) => {
                 if let Some(world) = backup {
                     self.world = world;
+                }
+                // A new tag stands before what may be wrong after it.
+                while self.world.tags.len() > tags {
+                    self.world.tags.pop();
                 }
                 out.s(b"err ");
                 out.s(&f.code);
@@ -1231,25 +1236,28 @@ impl Engine {
     }
 }
 
-// Whether a command can write before it is sure to succeed: `do`, `step`, `raw`, lists of definitions, and functions with effects.
+// Whether a command can write before it is sure to succeed: `do`, `step until`, `raw`, lists of definitions, and functions with effects.
 fn acts(text: &[u8]) -> bool {
-    let (word, _) = first_word(text, 0);
+    let (word, after) = first_word(text, 0);
     if eq(&word, b"rule") {
         return false;
     }
     // A word this does not know may still be a command to the lexer, as `do@x` is.
-    if find_row(&COMMAND, &word) < 0 || eq(&word, b"do") || eq(&word, b"step") || eq(&word, b"var") || eq(&word, b"global") {
+    if find_row(&COMMAND, &word) < 0 || eq(&word, b"do") || eq(&word, b"var") || eq(&word, b"global") {
         return true;
     }
-    let mut a = 0;
+    // `spawn` is a function too, but as a command it adds its entity last. A copy of the world for each would make
+    // a file of thousands slow to open.
+    let mut a = if eq(&word, b"spawn") { after } else { 0 };
     while a < text.len() {
         let mut b = a;
         while b < text.len() && is_name(text[b]) {
             b += 1;
         }
         if b > a {
-            let f = find_row(&FUNC, &part(text, a, b));
-            if f == F_RAND as i64 || f >= F_SPAWN as i64 {
+            let name = part(text, a, b);
+            let f = find_row(&FUNC, &name);
+            if eq(&word, b"step") && eq(&name, b"until") || f == F_RAND as i64 || f >= F_SPAWN as i64 {
                 return true;
             }
         }

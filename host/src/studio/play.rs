@@ -373,6 +373,7 @@ impl Painter {
 pub fn one_picture(game: &str, out: &str, w: &str, h: &str) {
     let answer = (|| {
         let mut app = App::new();
+        app.custom = "Custom".into();
         let r = app.run(format!("open {game}").as_bytes());
         if !r.ok {
             return Err(show(&r.text));

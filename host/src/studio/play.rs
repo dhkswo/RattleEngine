@@ -238,6 +238,13 @@ impl Grade {
     }
 }
 
+// The card in the PC that should draw in place of `used`: one with a lot more memory of its own.
+fn faster(used: &str, cards: &[(String, u64)]) -> Option<String> {
+    let own = cards.iter().filter(|c| used.contains(&c.0)).map(|c| c.1).max()?;
+    let best = cards.iter().max_by_key(|c| c.1)?;
+    (best.1 >= 1 << 30 && best.1 / 2 > own).then(|| best.0.clone())
+}
+
 // Stands in the settings folder from the first use of the card until it has drawn. If a driver takes the program down
 // with it, the next start finds the file and leaves the card alone until the person turns it on again.
 pub const TRYING: &str = "gpu-trying.txt";
@@ -268,7 +275,11 @@ impl Painter {
                 card
             };
             *lock(&shared.drawer) = match &card {
-                Ok(g) => format!("그래픽 카드 {}", g.name),
+                Ok(g) => {
+                    let better = faster(&g.name, &crate::gpu::cards());
+                    let advice = better.map(|b| format!("\n더 빠른 카드가 있습니다: {b}. Windows 설정의 시스템, 디스플레이, 그래픽에서 이 프로그램을 추가하고 고성능으로 고른 뒤 다시 켜 주세요."));
+                    format!("그래픽 카드 {}{}", g.name, advice.unwrap_or_default())
+                }
                 Err(why) => format!("CPU ({why})"),
             };
             self.card = Some(card);
@@ -358,7 +369,8 @@ pub fn one_picture(game: &str, out: &str, w: &str, h: &str) {
         let stride = (w * 3 + 3) & !3;
         let rgb: Vec<u8> = f.bgr.chunks(stride).flat_map(|row| row[..w * 3].chunks(3).flat_map(|p| [p[2], p[1], p[0]])).collect();
         std::fs::write(out, rattle_engine::png::encode(&rgb, w, h)).map_err(|e| e.to_string())?;
-        Ok(format!("{} software={} ms={ms:.2}", gpu.name, gpu.soft))
+        let cards: Vec<String> = crate::gpu::cards().iter().map(|c| format!("\n{} own_mb={}", c.0, c.1 >> 20)).collect();
+        Ok(format!("{} software={} ms={ms:.2}{}", gpu.name, gpu.soft, cards.concat()))
     })();
     let _ = std::fs::write(format!("{out}.txt"), answer.unwrap_or_else(|e: String| format!("error: {e}")));
 }
@@ -843,6 +855,16 @@ mod tests {
         wait("it is back", || lock(&shared.status).tick == 0 && !lock(&shared.scene).playing && lock(&shared.scene).selected.starts_with('e'));
         shared.send(Input::Quit);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn knows_the_faster_card() {
+        let (arc, nvidia) = (("Intel(R) Arc(TM) Graphics".to_string(), 128 << 20), ("NVIDIA GeForce RTX 4060 Laptop GPU".to_string(), 8 << 30));
+        let both = [arc.clone(), nvidia.clone(), ("Microsoft Basic Render Driver".into(), 0)];
+        assert_eq!(faster("Intel(R) Arc(TM) Graphics", &both), Some(nvidia.0));
+        assert_eq!(faster("NVIDIA GeForce RTX 4060 Laptop GPU/PCIe/SSE2", &both), None);
+        assert_eq!(faster("Intel(R) Arc(TM) Graphics", &[arc]), None);
+        assert_eq!(faster("llvmpipe", &both), None);
     }
 
     #[test]

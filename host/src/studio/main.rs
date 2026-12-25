@@ -22,6 +22,21 @@ mod play;
 #[cfg(windows)]
 mod win;
 
+// In a PC with two graphics cards, Windows gives OpenGL the slow one unless the program's file exports these.
+// NVIDIA's and AMD's drivers read them from the file before the program starts, so they can't be a setting.
+#[cfg(windows)]
+#[used]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(windows)]
+#[used]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+#[cfg(windows)]
+std::arch::global_asm!(".section .drectve,\"yn\"", ".ascii \" -export:NvOptimusEnablement,data -export:AmdPowerXpressRequestHighPerformance,data\"", ".text");
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     if let [first, port] = &words[..]

@@ -100,7 +100,7 @@ How things look in the light (`games/lantern.rw`):
 
 ```
 spawn coin shape=sphere color=0xffc24a metal=1 rough=0.2       // mirrors the sky; rough=1 is dull
-spawn lamp shape=sphere size=0.3,0.3,0.3 color=0xffc070 glow=1 light=7   // lights what is within 7 units; also in a prefab
+spawn lamp shape=sphere size=0.3,0.3,0.3 color=0xffc070 glow=1 light=7   // lights what is within 7 units, with shadows; also in a prefab
 do @floor.bump = 1;                                            // the texture's bright parts stand out; 0 = flat
 world sky=0x1c2a52 horizon=0xb8674e fog=60 ambient=0.35        // dusk; half of a color is lost to the horizon's after 60 units
 ```

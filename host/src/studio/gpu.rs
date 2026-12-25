@@ -94,6 +94,8 @@ const MULTISAMPLE: u32 = 0x809D;
 const BGR: u32 = 0x80E0;
 
 const MAP: i32 = 2048; // texels of a side of the shadow map
+const SIDE: i32 = 256; // texels of a side of what a lamp sees
+const MOST_LAMPS: usize = 16;
 const PARTS: usize = 3; // of the shadow map, each for things farther away
 const STEPS: usize = 5; // of the glow, each half as large
 const SAMPLES: i32 = 4;
@@ -112,6 +114,12 @@ out vec3 place; out vec3 own_place; flat out vec3 own_half; out vec3 own_side; f
 void main() {
   own_half = halved; own_place = at * halved; own_side = side; axes = mat3(ax, ay, az); color = paint; made = stuff; round_ = ball;
   place = mid + axes * own_place;
+  if (to_map > 1.5) {
+    // One of the six sides of what a lamp sees, a little wider than it has to be, for the soft edge.
+    vec3 p = place - map_mid; float z = dot(p, map_sun), n = map_size.y, f = map_size.z;
+    gl_Position = vec4(dot(p, map_right) * 0.96, dot(p, map_up) * 0.96, (z * (f + n) - 2.0 * f * n) / (f - n), z);
+    return;
+  }
   if (to_map > 0.5) {
     vec3 p = place - map_mid;
     gl_Position = vec4(dot(p, map_right) / map_size.x, dot(p, map_up) / map_size.x, (map_size.y - dot(place, map_sun)) / map_size.z, 1.0);
@@ -154,11 +162,11 @@ On unwrap_at() {
 }";
 
 const MAP_FS: &str = "
-uniform vec3 map_sun;
+uniform vec3 map_sun, map_mid; uniform float to_map;
 void main() {
   if (skinned > 1.5) {
     On o = unwrap_at();
-    if (dot(axes * (round_ > 0.5 ? own_place : own_side), map_sun) < 0.0 || textureGrad(skin, o.uv, o.dx, o.dy).a < 0.5) discard;
+    if (dot(axes * (round_ > 0.5 ? own_place : own_side), to_map > 1.5 ? map_mid - place : map_sun) < 0.0 || textureGrad(skin, o.uv, o.dx, o.dy).a < 0.5) discard;
   }
 }";
 
@@ -177,7 +185,7 @@ vec3 sky(vec3 d, float disc) {
 const THING_FS: &str = "
 uniform sampler2DArrayShadow map; uniform vec3 map_right, map_up, map_sun; uniform vec3 map_mids[3]; uniform vec4 map_sizes[3]; uniform float shadows;
 uniform vec3 forward; uniform float flat_lens;
-uniform int lamps; uniform vec4 lamp_at[16]; uniform vec3 lamp_color[16];
+uniform sampler2DArrayShadow lamp_map; uniform int lamps; uniform vec4 lamp_at[16]; uniform vec3 lamp_color[16];
 out vec4 result;
 float bright(vec4 p) { return dot(p.rgb, vec3(0.3008, 0.5898, 0.1094)); }
 vec3 shine(vec3 own, vec3 f0, vec3 n, vec3 d, vec3 from, float rough, float metal) {
@@ -186,6 +194,22 @@ vec3 shine(vec3 own, vec3 f0, vec3 n, vec3 d, vec3 from, float rough, float meta
   float r2 = rough * rough; float p = max(2.0 / (r2 * r2) - 2.0, 0.25);
   float spot = peak(clamp(dot(n, normalize(from - d)), 0.0, 1.0), p) * (p + 8.0) / 8.0;
   return (own * (1.0 - metal) + f0 * spot) * facing;
+}
+// The sides are +x -x +y -y +z -z, with the axes that `SIDES` has.
+float reached(int i, vec3 n) {
+  if (shadows < 0.5) return 1.0;
+  vec3 p = place - lamp_at[i].xyz; float far = lamp_at[i].w;
+  p += n * length(p) * (3.0 / 256.0);
+  vec3 a = abs(p); vec3 v; int side;
+  if (a.x >= a.y && a.x >= a.z) { side = p.x > 0.0 ? 0 : 1; v = vec3(p.y, p.z, a.x); }
+  else if (a.y >= a.z) { side = p.y > 0.0 ? 2 : 3; v = vec3(p.z, p.x, a.y); }
+  else { side = p.z > 0.0 ? 4 : 5; v = vec3(p.x, p.y, a.z); }
+  float z = max(v.z * 0.99, 0.021);
+  float deep = ((far + 0.02) - 2.0 * far * 0.02 / z) / (far - 0.02) * 0.5 + 0.5;
+  vec2 uv = v.xy / v.z * 0.96 * 0.5 + 0.5; float sum = 0.0;
+  for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++)
+    sum += float((2 - abs(x)) * (2 - abs(y))) * texture(lamp_map, vec4(uv + vec2(x, y) * 1.2 / 256.0, float(i * 6 + side), deep));
+  return sum / 16.0;
 }
 float lit(vec3 n) {
   if (shadows < 0.5) return 1.0;
@@ -240,7 +264,7 @@ void main() {
   if (dot(n, sun) > 0.0 && dot(flat_n, sun) > 0.0) v += shine(own, f0, n, d, sun, rough, metal) * sunshine * lit(flat_n);
   for (int i = 0; i < lamps; i++) {
     vec3 to = lamp_at[i].xyz - place; float x = length(to) / lamp_at[i].w;
-    if (x < 1.0 && x > 0.0) { float l = 1.0 - x * x; v += shine(own, f0, n, d, normalize(to), rough, metal) * lamp_color[i] * l * l * 1.5; }
+    if (x < 1.0 && x > 0.0) { float l = 1.0 - x * x; v += shine(own, f0, n, d, normalize(to), rough, metal) * lamp_color[i] * l * l * 1.5 * (dot(flat_n, to) > 0.0 ? reached(i, flat_n) : 1.0); }
   }
   float over = max(max(v.r, v.g), v.b) - 1.0;
   result = vec4(mix(low, curve(v), left), clamp(over * 0.3, 0.0, 0.5) * left);
@@ -315,6 +339,29 @@ void main() {
   result = vec4(sqrt(clamp(v, 0.0, 1.0)) + dust / 255.0, 1.0);
 }";
 
+// Sheets of depth that a shader compares with, and a framebuffer for each.
+unsafe fn depths(m: &More, side: i32, many: usize) -> Result<(u32, Vec<u32>), String> {
+    unsafe {
+        let mut map = 0;
+        glGenTextures(1, &mut map);
+        glBindTexture(TEXTURE_ARRAY, map);
+        (m.TexImage3D)(TEXTURE_ARRAY, 0, DEPTH32F as i32, side, side, many as i32, 0, DEPTH, FLOAT, null());
+        for (what, how) in [(GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32), (GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32), (GL_TEXTURE_WRAP_S, EDGE), (GL_TEXTURE_WRAP_T, EDGE), (0x884C, 0x884E), (0x884D, GL_LEQUAL as i32)] {
+            glTexParameteri(TEXTURE_ARRAY, what, how);
+        }
+        let mut frames = vec![0; many];
+        (m.GenFramebuffers)(many as i32, frames.as_mut_ptr());
+        for (k, f) in frames.iter().enumerate() {
+            (m.BindFramebuffer)(FRAMEBUFFER, *f);
+            (m.FramebufferTextureLayer)(FRAMEBUFFER, DEPTH_AT, map, 0, k as i32);
+            glDrawBuffer(GL_NONE);
+            glReadBuffer(GL_NONE);
+            whole(m)?;
+        }
+        Ok((map, frames))
+    }
+}
+
 struct Program {
     id: u32,
     places: HashMap<&'static str, i32>,
@@ -361,8 +408,18 @@ pub struct Gpu {
     empty: u32,
     map: u32,
     map_frames: Vec<u32>,
+    lamp_map: u32,
+    lamp_frames: Vec<u32>, // six for each lamp
     sheets: Sheets,
 }
+
+// Where each side of a lamp looks, and what is right and up there.
+const SIDES: [[[f64; 3]; 3]; 6] = {
+    const X: [f64; 3] = [1.0, 0.0, 0.0];
+    const Y: [f64; 3] = [0.0, 1.0, 0.0];
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+    [[X, Y, Z], [[-1.0, 0.0, 0.0], Y, Z], [Y, Z, X], [[0.0, -1.0, 0.0], Z, X], [Z, X, Y], [[0.0, 0.0, -1.0], X, Y]]
+};
 
 fn real(v: i64) -> f64 {
     v as f64 / ONE as f64
@@ -486,24 +543,10 @@ impl Gpu {
             let cube = shape(&more, things, &cube());
             let balls = CORNERS.iter().map(|c| shape(&more, things, &ball(c.0))).collect();
 
-            let mut map = 0;
-            glGenTextures(1, &mut map);
-            glBindTexture(TEXTURE_ARRAY, map);
-            (more.TexImage3D)(TEXTURE_ARRAY, 0, DEPTH32F as i32, MAP, MAP, PARTS as i32, 0, DEPTH, FLOAT, null());
-            for (what, how) in [(GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32), (GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32), (GL_TEXTURE_WRAP_S, EDGE), (GL_TEXTURE_WRAP_T, EDGE), (0x884C, 0x884E), (0x884D, GL_LEQUAL as i32)] {
-                glTexParameteri(TEXTURE_ARRAY, what, how);
-            }
-            let mut map_frames = vec![0; PARTS];
-            (more.GenFramebuffers)(PARTS as i32, map_frames.as_mut_ptr());
-            for (k, f) in map_frames.iter().enumerate() {
-                (more.BindFramebuffer)(FRAMEBUFFER, *f);
-                (more.FramebufferTextureLayer)(FRAMEBUFFER, DEPTH_AT, map, 0, k as i32);
-                glDrawBuffer(GL_NONE);
-                glReadBuffer(GL_NONE);
-                whole(&more)?;
-            }
+            let (map, map_frames) = depths(&more, MAP, PARTS)?;
+            let (lamp_map, lamp_frames) = depths(&more, SIDE, MOST_LAMPS * 6)?;
             Ok(Gpu {
-                window, context, more, name, soft, thing, map_program, sky, corners, glow, last, cube, balls, meshes: Vec::new(), things, skins: HashMap::new(), empty, map, map_frames,
+                window, context, more, name, soft, thing, map_program, sky, corners, glow, last, cube, balls, meshes: Vec::new(), things, skins: HashMap::new(), empty, map, map_frames, lamp_map, lamp_frames,
                 sheets: Sheets::default(),
             })
         }
@@ -597,46 +640,65 @@ impl Gpu {
             }
         }
 
-        // Things that are drawn at once: for one view, of one shape and one texture. The last view is the camera's.
-        // Each view leaves out what it can't see, and small balls have fewer corners.
-        let mut groups: std::collections::BTreeMap<(usize, usize, usize, usize), Vec<f32>> = std::collections::BTreeMap::new();
+        // Things that are drawn at once: for one view, of one shape and one texture. The views are the sun's,
+        // the camera's, then six for each lamp. Each leaves out what it can't see, and small balls have fewer corners.
+        type Groups = std::collections::BTreeMap<(usize, usize, usize, usize), Vec<f32>>;
+        let mut groups = Groups::new();
+        // `dots`: half as wide as it looks.
+        let add = |groups: &mut Groups, view: usize, t: &Thing, dots: f64| {
+            let mesh = if t.it.shape == 3 && t.it.mesh < w.meshes.len() && real(t.it.round) <= 512.0 { t.it.mesh + 1 } else { 0 };
+            let (kind, shape) = if mesh > 0 {
+                (0, 3)
+            } else if t.it.shape == 2 {
+                (2 + CORNERS.iter().position(|c| dots > c.1).unwrap_or(CORNERS.len() - 1), 2)
+            } else {
+                (1, 1)
+            };
+            put(groups.entry((view, kind, mesh, t.it.skin)).or_default(), t.it, t.mid, t.half, t.axes, shape);
+        };
+        // Whether the camera sees any of a ball.
+        let inside = |at: [f64; 3], r: f64| {
+            let (x, y, z) = (dot(at, right).abs(), dot(at, up).abs(), dot(at, forward));
+            if camera.ortho {
+                x <= wide + r && y <= high + r
+            } else {
+                z >= -r && x <= wide * z + r * (1.0 + wide * wide).sqrt() && y <= high * z + r * (1.0 + high * high).sqrt()
+            }
+        };
         for t in &all {
-            let it = t.it;
-            let r = real(it.round).max(0.001);
-            let mesh = if it.shape == 3 && it.mesh < w.meshes.len() && r <= 512.0 { it.mesh + 1 } else { 0 };
-            for view in 0..=PARTS {
-                let dots; // half as wide as it looks
-                if view < PARTS {
-                    if !shadows || it.glow {
-                        continue;
-                    }
-                    let (from, wide) = (&mids[view * 3..view * 3 + 3], sizes[view * 4] as f64);
-                    let to = [0, 1, 2].map(|k| t.mid[k] - from[k] as f64);
-                    dots = r / wide * MAP as f64 / 2.0;
-                    if dot(to, map_right).abs() > wide + r || dot(to, map_up).abs() > wide + r || dots < 0.5 {
-                        continue;
-                    }
-                } else {
-                    let (x, y, z) = (dot(t.mid, right).abs(), dot(t.mid, up).abs(), dot(t.mid, forward));
-                    let out = if camera.ortho {
-                        x > wide + r || y > high + r
-                    } else {
-                        z < -r || x > wide * z + r * (1.0 + wide * wide).sqrt() || y > high * z + r * (1.0 + high * high).sqrt()
-                    };
-                    if out {
-                        continue;
-                    }
-                    dots = r / high * height as f64 / 2.0 / if camera.ortho { 1.0 } else { (z - r).max(0.01) };
+            let r = real(t.it.round).max(0.001);
+            for view in 0..if shadows && !t.it.glow { PARTS } else { 0 } {
+                let (from, wide) = (&mids[view * 3..view * 3 + 3], sizes[view * 4] as f64);
+                let to = [0, 1, 2].map(|k| t.mid[k] - from[k] as f64);
+                let dots = r / wide * MAP as f64 / 2.0;
+                if dot(to, map_right).abs() <= wide + r && dot(to, map_up).abs() <= wide + r && dots >= 0.5 {
+                    add(&mut groups, view, t, dots);
                 }
-                let kind = if mesh > 0 {
-                    0
-                } else if it.shape == 2 {
-                    2 + CORNERS.iter().position(|c| dots > c.1).unwrap_or(CORNERS.len() - 1)
-                } else {
-                    1
-                };
-                let list = groups.entry((view, kind, mesh, it.skin)).or_default();
-                put(list, it, t.mid, t.half, t.axes, if mesh > 0 { 3 } else if it.shape == 2 { 2 } else { 1 });
+            }
+            if inside(t.mid, r) {
+                let near = if camera.ortho { 1.0 } else { (dot(t.mid, forward) - r).max(0.01) };
+                add(&mut groups, PARTS, t, r / high * height as f64 / 2.0 / near);
+            }
+        }
+        // What each side of each lamp sees. A lamp whose light is out of view needs no shadows.
+        let mut lit = Vec::new();
+        for (i, lamp) in air.lamps.iter().enumerate() {
+            let (at, reach) = (along(three(lamp.at), eye, -1.0), real(lamp.reach));
+            lit.push(shadows && inside(at, reach));
+            for t in all.iter().filter(|t| lit[i] && !t.it.glow && t.it.id != lamp.id) {
+                let to = along(t.mid, at, -1.0);
+                let r = real(t.it.round).max(0.001);
+                let far = dot(to, to).sqrt();
+                if far - r > reach {
+                    continue;
+                }
+                for (k, [ahead, right, up]) in SIDES.into_iter().enumerate() {
+                    let z = dot(to, ahead);
+                    let edge = z * 1.05 + r * 1.5;
+                    if z > -r && dot(to, right).abs() < edge && dot(to, up).abs() < edge {
+                        add(&mut groups, PARTS + 1 + i * 6 + k, t, r / (far - r).max(0.01) * SIDE as f64 / 2.0);
+                    }
+                }
             }
         }
         let mut numbers: Vec<f32> = Vec::with_capacity(groups.values().map(Vec::len).sum());
@@ -710,6 +772,29 @@ impl Gpu {
                 glDisable(DEPTH_CLAMP);
             }
 
+            // ---- shadows of lamps ----
+            if shadows && lit.iter().any(|l| *l) {
+                let p = &self.map_program;
+                (m.UseProgram)(p.id);
+                p.one(m, "to_map", 2.0);
+                glViewport(0, 0, SIDE, SIDE);
+                glEnable(GL_POLYGON_OFFSET_FILL);
+                glPolygonOffset(1.5, 2.0);
+                for (i, lamp) in air.lamps.iter().enumerate().filter(|l| lit[l.0]) {
+                    p.three(m, "map_mid", &small(along(three(lamp.at), eye, -1.0)));
+                    p.four(m, "map_size", &[0.0, 0.02, real(lamp.reach).max(0.03) as f32, 0.0]);
+                    for (k, [ahead, right, up]) in SIDES.into_iter().enumerate() {
+                        (m.BindFramebuffer)(FRAMEBUFFER, self.lamp_frames[i * 6 + k]);
+                        glClear(GL_DEPTH_BUFFER_BIT);
+                        p.three(m, "map_sun", &small(ahead));
+                        p.three(m, "map_right", &small(right));
+                        p.three(m, "map_up", &small(up));
+                        run(p, PARTS + 1 + i * 6 + k);
+                    }
+                }
+                glDisable(GL_POLYGON_OFFSET_FILL);
+            }
+
             // ---- things and sky ----
             let lens = [wide as f32, high as f32, z0 as f32, z1 as f32];
             let flat = if camera.ortho { 1.0 } else { 0.0 };
@@ -747,6 +832,9 @@ impl Gpu {
             (m.ActiveTexture)(GL_TEXTURE0 + 1);
             glBindTexture(TEXTURE_ARRAY, self.map);
             p.whole(m, "map", 1);
+            (m.ActiveTexture)(GL_TEXTURE0 + 2);
+            glBindTexture(TEXTURE_ARRAY, self.lamp_map);
+            p.whole(m, "lamp_map", 2);
             p.whole(m, "lamps", air.lamps.len() as i32);
             if !air.lamps.is_empty() {
                 let at: Vec<f32> = air.lamps.iter().flat_map(|l| small(along(three(l.at), eye, -1.0)).into_iter().chain([real(l.reach) as f32])).collect();
@@ -1007,7 +1095,7 @@ impl Program {
 
 const NAMES: &[&str] = &[
     "right", "up", "forward", "lens", "flat_", "map_right", "map_up", "map_sun", "map_mid", "map_size", "to_map", "skin", "skinned", "top", "low", "sun", "sunshine",
-    "from_sky", "from_ground", "fog", "map", "map_mids", "map_sizes", "shadows", "flat_lens", "lamps", "lamp_at", "lamp_color", "plain", "deep", "near_by", "from",
+    "from_sky", "from_ground", "fog", "map", "map_mids", "map_sizes", "shadows", "flat_lens", "lamps", "lamp_at", "lamp_color", "lamp_map", "plain", "deep", "near_by", "from",
     "how", "corners", "glow",
 ];
 

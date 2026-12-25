@@ -14,9 +14,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFTNOWORDWRAP};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BROWSEINFOW, ShellExecuteW, SHBrowseForFolderW, SHGetPathFromIDListW};
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, BIF_NEWDIALOGSTYLE, BROWSEINFOW, ShellExecuteW, SHBrowseForFolderW, SHGetPathFromIDListW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::chat::{self, Agent, Chat, Settings};
@@ -28,6 +28,10 @@ use crate::session::App;
 #[path = "panels.rs"]
 mod panels;
 use panels::*;
+#[path = "desk.rs"]
+mod desk;
+
+const GAMES: &str = "게임 (*.rw)\0*.rw\0\0";
 
 const OPEN: usize = 1;
 const RUN: usize = 2;
@@ -86,6 +90,9 @@ struct Ui {
     shared: Arc<Shared>,
     chat: Option<Arc<Chat>>, // none in a packed game
     dpi: i32,
+    fonts: [HFONT; 2], // for words and for code
+    fly: Fly,
+    busy: usize, // how many AIs were at work
     packed: bool,
     shipping: bool,
     old_place: RECT,
@@ -225,6 +232,7 @@ pub fn main(game: Option<String>) {
     let exe = std::env::current_exe().unwrap_or_default();
     let packed = std::fs::read(&exe).ok().and_then(|bytes| pack::unpack(&bytes));
     let settings = Settings::new();
+    desk::tell_of_crashes(settings.folder.clone());
     let mut app = App::new();
     let game = if packed.is_none() { prepare(&exe, &settings, &mut app, game) } else { String::new() };
     let shared = Shared::new(app);
@@ -246,12 +254,13 @@ pub fn main(game: Option<String>) {
             class.lpszClassName = name.as_ptr();
             RegisterClassW(&class);
         }
-        let dpi = GetDpiForSystem().max(96) as i32;
-        let font = |name: &str| CreateFontW(-dpi / 8, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, wide(name).as_ptr());
-        let (ui_font, mono) = (font("Malgun Gothic"), font("Consolas"));
+        let main = Maker { instance, font: null_mut() }.window("RattleMain", "RattleStudio", 1360, 840);
+        let dpi = GetDpiForWindow(main).max(96) as i32;
+        let fonts = desk::fonts(dpi);
+        let (ui_font, mono) = (fonts[0], fonts[1]);
         let make = Maker { instance, font: ui_font };
         let s = |n: i32| n * dpi / 96;
-        let main = make.window("RattleMain", "RattleStudio", s(1360), s(840));
+        SetWindowPos(main, null_mut(), 0, 0, s(1360), s(840), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         let view = make.control(main, "RattleView", "", 0, 0);
         let names = [
             ("열기", OPEN), ("▶ 실행", PLAY), ("일시정지", RUN), ("한 틱", STEP), ("선택", SELECT), ("이동", MOVE), ("회전", TURN), ("크기", SIZE),
@@ -310,9 +319,11 @@ pub fn main(game: Option<String>) {
         set_text(claude, settings.read("claude-path.txt").trim());
 
         let is_packed = packed.is_some();
+        let window = if is_packed { String::new() } else { settings.read("window.txt") };
+        DragAcceptFiles(main, !is_packed as i32);
         let chat = if is_packed { None } else { Chat::new(shared.clone(), settings).ok() };
         UI.set(Some(Ui {
-            shared: shared.clone(), chat, dpi, packed: is_packed, shipping: is_packed, old_place: zeroed(), main, view, buttons,
+            shared: shared.clone(), chat, dpi, fonts, fly: Fly::default(), busy: 0, packed: is_packed, shipping: is_packed, old_place: zeroed(), main, view, buttons,
             status, log, command, docks, mouse: (0.0, 0.0), talk, told, ask,
             talk_buttons, who, name, role, talks: Vec::new(), listed: Vec::new(), shown: usize::MAX, board: (-1, Vec::new()), settings: options, instructions, custom, claude, fps, settings_rest,
         }));
@@ -324,13 +335,13 @@ pub fn main(game: Option<String>) {
             shared.send(Input::Open(game));
         }
         let (copy, target) = (shared.clone(), main as isize);
-        let player = std::thread::spawn(move || play::run(copy, || {
+        let player = std::thread::Builder::new().name(desk::GAME.into()).spawn(move || play::run(copy, || {
             PostMessageW(target as HWND, FRAME, 0, 0);
-        }));
+        })).expect("a thread");
         let copy = shared.clone();
         std::thread::spawn(move || sound(&copy));
         arrange_main();
-        ShowWindow(main, SW_SHOW);
+        desk::show_in_place(main, &window);
         SetFocus(view);
         SetTimer(main, 1, 100, None);
         let mut m: MSG = zeroed();
@@ -447,13 +458,16 @@ fn arrange_main() {
             // Files and playing at the left, tools next to them, and what opens other windows at the right.
             let widths = [52, 92, 76, 56, 50, 50, 50, 50, 50, 50, 50, 88, 64, 72, 48, 100, 108, 52];
             let gaps = [14, 3, 3, 14, 3, 3, 3, 14, 3, 3, 3, 14, 3, 3, 0, 3, 3, 0];
+            // A narrow window gets narrower buttons.
+            let all: i32 = widths.iter().chain(&gaps).sum::<i32>() + 16;
+            let s = |n: i32| s(n).min(n * r.right / all);
             let mut x = s(8);
             for (i, b) in buttons.iter().enumerate() {
                 if i == 15 {
                     let rest: i32 = (15..18).map(|k| widths[k] + gaps[k]).sum();
                     x = (r.right - s(rest + 8)).max(x + s(14));
                 }
-                place(*b, x, s(7), s(widths[i]), s(28));
+                place(*b, x, 7 * dpi / 96, s(widths[i]), 28 * dpi / 96);
                 x += s(widths[i] + gaps[i]);
             }
             arrange_docks(&r);
@@ -545,7 +559,23 @@ unsafe extern "system" fn main_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
             WM_COMMAND if a >> 16 == EN_CHANGE as usize && with(|u| u.docks.filter == b as HWND) == Some(true) => filter_log(),
             WM_COMMAND if a & 0xffff == VALUE && a >> 16 == EN_KILLFOCUS as usize => close_editor(true),
             WM_COMMAND if a >> 16 == 0 && b != 0 => press(a & 0xffff),
-            WM_DESTROY => PostQuitMessage(0),
+            WM_GETMINMAXINFO => {
+                if let Some(dpi) = with(|u| u.dpi) {
+                    (*(b as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 1000 * dpi / 96, y: 600 * dpi / 96 };
+                }
+            }
+            WM_DROPFILES => {
+                if let Some(shared) = with(|u| u.shared.clone()) {
+                    desk::dropped(w, &shared, a);
+                }
+            }
+            WM_DPICHANGED => desk::sharpness(w, (a & 0xffff).max(96) as i32, b as *const RECT),
+            // Alt turns the view. By itself it would open the window's menu, which then waits for a key.
+            WM_SYSCOMMAND if a & 0xfff0 == SC_KEYMENU as usize && b == 0 => {}
+            WM_DESTROY => {
+                desk::keep_place(w);
+                PostQuitMessage(0);
+            }
             _ => return DefWindowProcW(w, m, a, b),
         }
         0
@@ -560,7 +590,7 @@ fn press(id: usize) {
     unsafe {
         match id {
             OPEN => {
-                if let Some(path) = choose(main, false, "게임 (*.rw)\0*.rw\0\0", "") {
+                if let Some(path) = choose(main, "", GAMES, "") {
                     shared.send(Input::Open(path));
                 }
             }
@@ -586,16 +616,17 @@ fn front(w: HWND) {
     }
 }
 
-// Asks for a file. The dialog may change the working folder, so it is put back.
-fn choose(owner: HWND, save: bool, filter: &str, name: &str) -> Option<String> {
+// Asks for a file to open, or, if there is an `ending`, for one to save as. The dialog may change the working folder, so it is put back.
+fn choose(owner: HWND, ending: &str, filter: &str, name: &str) -> Option<String> {
     unsafe {
+        let save = !ending.is_empty();
         let folder = std::env::current_dir().ok();
         let mut buffer = vec![0u16; 1024];
         for (i, c) in name.encode_utf16().enumerate() {
             buffer[i] = c;
         }
-        let (filter, extension) = (wide(filter), wide(if save { "exe" } else { "rw" }));
-        let start = wide(&folder.as_ref().map(|f| f.join(if save { "" } else { "games" }).to_string_lossy().into_owned()).unwrap_or_default());
+        let (filter, extension) = (wide(filter), wide(if save { ending } else { "rw" }));
+        let start = wide(&folder.as_ref().map(|f| f.join(if ending == "exe" { "" } else { "games" }).to_string_lossy().into_owned()).unwrap_or_default());
         let mut o: OPENFILENAMEW = zeroed();
         o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
         o.hwndOwner = owner;
@@ -627,7 +658,7 @@ fn export(main: HWND, shared: &Shared) {
     });
     match made {
         Ok((name, bytes)) => {
-            if let Some(path) = choose(main, true, "프로그램 (*.exe)\0*.exe\0\0", &format!("{name}.exe")) {
+            if let Some(path) = choose(main, "exe", "프로그램 (*.exe)\0*.exe\0\0", &format!("{name}.exe")) {
                 match std::fs::write(&path, bytes) {
                     Ok(()) => message(main, &format!("{path}\n\n이 파일 하나만 있으면 게임이 실행됩니다.")),
                     Err(e) => message(main, &format!("쓰지 못했습니다: {e}")),
@@ -688,6 +719,7 @@ unsafe extern "system" fn view_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
                 EndPaint(w, &p);
             }
             WM_ERASEBKGND => return 1,
+            WM_TIMER => fly(w),
             WM_LBUTTONDOWN..=WM_MOUSEWHEEL | WM_MOUSEMOVE => {
                 if with(|u| u.shipping) == Some(true) { SetFocus(w); } else { mouse(w, m, a, b) }
             }
@@ -698,6 +730,10 @@ unsafe extern "system" fn view_window(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
                         PostMessageW(main, WM_CLOSE, 0, 0);
                     } else if shipping {
                         ship(false);
+                    } else if with(|u| u.docks.scene.playing) == Some(true) {
+                        press(PLAY);
+                    } else {
+                        with(|u| u.shared.send(Input::Edit(crate::edit::Edit::Select(String::new()))));
                     }
                 } else if let Some(key) = physical(a) {
                     with(|u| u.shared.send(Input::Key(key, m == WM_KEYDOWN)));
@@ -755,6 +791,13 @@ fn refresh_talk(chat: &Chat) {
     let agents = lock(&chat.agents).clone();
     let busy: Vec<(usize, bool)> = agents.iter().map(|a| (a.member, a.busy.load(Ordering::Relaxed))).collect();
     let Some((told, who, shown, listed, board)) = with(|u| (u.told, u.who, u.shown, u.listed.clone(), u.board.clone())) else { return };
+    let at_work = busy.iter().filter(|b| b.1).count();
+    if let Some((had, main)) = with(|u| (std::mem::replace(&mut u.busy, at_work), u.main))
+        && had > 0
+        && at_work == 0
+    {
+        desk::call(main);
+    }
     for a in &agents {
         let news = std::mem::take(&mut *lock(&a.log));
         if news.is_empty() {

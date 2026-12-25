@@ -248,6 +248,32 @@ impl View {
         old
     }
 
+    // The way it looks.
+    fn along(&self) -> [f64; 3] {
+        unit(add(self.target, self.at(), -1.0))
+    }
+
+    // Looks around from where the eye is.
+    fn look_around(&mut self, dx: f64, dy: f64) {
+        if self.ortho > 0.0 {
+            return self.turn(dx, dy);
+        }
+        let eye = self.at();
+        self.turn(dx / 2.0, dy / 2.0);
+        self.target = add(self.target, add(eye, self.at(), -1.0), 1.0);
+    }
+
+    // Goes right, up and forward.
+    fn fly(&mut self, by: [f64; 3]) {
+        let forward = self.along();
+        let right = unit(cross(forward, AXIS[1]));
+        self.target = add(add(add(self.target, right, by[0]), AXIS[1], by[1]), forward, by[2]);
+        if self.ortho > 0.0 {
+            self.ortho = (self.ortho - by[2]).clamp(0.5, 4000.0);
+        }
+    }
+
+    // Around what it looks at.
     fn turn(&mut self, dx: f64, dy: f64) {
         self.yaw -= dx * 4.0;
         self.pitch = (self.pitch + dy * 3.0).clamp(-1.5, 1.5);
@@ -535,6 +561,7 @@ pub enum Edit {
     Also(String),   // one more thing, or one less
     Mark(f64, f64), // the same with the mouse
     Set(String, String), // of what is selected
+    Scrub(String, String), // the same while the mouse still pulls at the value: shown, not kept
     Tool(Tool),
     Snap(bool),
     Grid(bool),
@@ -547,6 +574,9 @@ pub enum Edit {
     Parent(String, String), // what follows the second from now on; the second is empty for nothing
     Drop(String, f64, f64), // an asset, or a prefab as `p:NAME`, let go over the picture
     Copy,
+    Paste(String), // things as text, as `Scene::text` has them
+    All,
+    Ground, // puts what is chosen down on what is under it
     Remove,
     Undo,
     Redo,
@@ -554,7 +584,9 @@ pub enum Edit {
     Down(f64, f64), // the mouse, at a place in the picture
     Drag(f64, f64),
     Up,
-    Turn(f64, f64), // the view, by parts of the picture
+    Turn(f64, f64), // the view from where it is, by parts of the picture
+    Orbit(f64, f64), // the same around what is in the middle
+    Fly([f64; 3]), // right, up, forward
     Slide(f64, f64),
     Zoom(f64),
 }
@@ -596,6 +628,7 @@ pub struct Scene {
     pub past: Vec<Row>, // the changes to this file; the key is what `Goto` takes
     pub done: usize,    // where the file is among them
     pub news: String,   // what the last of them changed, line by line
+    pub text: String,   // the commands that make what is chosen, for the clipboard
 }
 
 struct Change {
@@ -706,6 +739,7 @@ pub struct Editor {
     doing: String,              // what the change that comes is called
     pull: Option<Pull>,
     band: Option<Band>,
+    scrub: Option<(String, String)>, // the name and the old value of what `Scrub` changes
 }
 
 const GROUPS: [(&str, &[&str]); 4] = [
@@ -741,6 +775,27 @@ fn number(v: f64) -> String {
 
 fn triple(v: [f64; 3]) -> String {
     v.map(number).join(",")
+}
+
+// A value after the mouse has pulled one of its numbers `steps` further. None if that isn't a number.
+pub fn scrubbed(name: &str, value: &str, part: usize, steps: f64) -> Option<String> {
+    const FINE: [&str; 15] = ["bounce", "friction", "rough", "metal", "bump", "mass", "scale", "tile", "pace", "drag", "grav", "ambient", "light", "indirect", "sun"];
+    let mut parts: Vec<String> = value.split(',').map(|v| v.trim().to_string()).collect();
+    let old: f64 = parts.get(part)?.parse().ok()?;
+    let step = if ["yaw", "pitch", "roll", "fov"].contains(&name) {
+        1.0
+    } else if FINE.contains(&name) {
+        0.01
+    } else if parts.len() == 3 {
+        0.05
+    } else if value.contains('.') {
+        0.01
+    } else {
+        1.0
+    };
+    // Whole steps, but the first keeps what the person wrote behind the point.
+    parts[part] = number(old + steps.round() * step);
+    Some(parts.join(","))
 }
 
 impl Editor {
@@ -930,6 +985,8 @@ impl Editor {
             Edit::Parent(child, parent) => format!("{}: 부모 = {}", of(child), of(parent)),
             Edit::CameraHere => "게임 카메라 옮기기".into(),
             Edit::Copy => format!("{all}: 복제"),
+            Edit::Paste(_) => "붙여넣기".into(),
+            Edit::Ground => format!("{all}: 바닥에 붙이기"),
             Edit::Remove => format!("{all}: 지우기"),
             Edit::Up => format!("{all}: {}", match self.tool {
                 Tool::Move => "이동",
@@ -996,7 +1053,11 @@ impl Editor {
             all.iter().find(|a| a.0 == name).map(|a| a.1.split(',').map(String::from).collect()).unwrap_or_default()
         };
         let parts: Vec<&str> = value.split(',').map(str::trim).collect();
-        let old = if self.also.is_empty() || parts.len() != 3 { Vec::new() } else { now(self.id()) };
+        let old = match &self.scrub {
+            _ if self.also.is_empty() || parts.len() != 3 => Vec::new(),
+            Some((n, was)) if n == name => was.split(',').map(String::from).collect(),
+            _ => now(self.id()),
+        };
         self.ids().into_iter().map(|id| {
             if id == self.id() || old.len() != 3 {
                 return (id, value.to_string());
@@ -1005,6 +1066,109 @@ impl Editor {
             let new: Vec<&str> = (0..3).map(|k| if parts[k] == old[k] { &own[k][..] } else { parts[k] }).collect();
             (id, new.join(","))
         }).collect()
+    }
+
+    // Shows a value in the game as it stands, without keeping it.
+    fn preview(&mut self, app: &mut App, name: &str, value: &str) -> bool {
+        let what = match self.selected.as_str() {
+            "world" => format!("world {name}={value}"),
+            _ if self.id() > 0 => format!("do @{}.{name} = {value};", self.id()),
+            _ => return true,
+        };
+        let r = app.run(what.as_bytes());
+        if r.ok {
+            rattle_engine::physics::follow(&mut app.engine.world);
+        } else {
+            self.note = show(&r.text);
+        }
+        r.ok
+    }
+
+    // The commands of what is chosen, each with the place where the thing stands.
+    fn text_of(&self, w: &World) -> String {
+        let ids = self.ids();
+        let mut out = String::new();
+        for (id, a, b) in self.spawns.iter().filter(|s| ids.contains(&s.0)) {
+            let Ok(i) = usize::try_from(w.index(*id)) else { continue };
+            let line = self.text[*a..tail(&self.text, (*a, *b))].to_vec();
+            let line = if w.ents[i].p[PARENT] != 0 { line } else { put(&line, (0, line.len()), "pos", &triple(three(&w.ents[i].p[POS..]))) };
+            out += &format!("{}\n", show(&line));
+        }
+        out
+    }
+
+    // Adds the things that a text spawns. Whatever else it says is left out.
+    fn paste(&mut self, app: &App, text: &str) -> bool {
+        self.read(app);
+        let text = text.replace("\r\n", "\n").into_bytes();
+        let w = &app.engine.world;
+        let mut lines: Vec<Vec<u8>> = commands(&text).into_iter().map(|(a, b)| text[a..tail(&text, (a, b))].trim_ascii().to_vec()).filter(|l| l.starts_with(b"spawn ")).collect();
+        if lines.is_empty() || app.game.is_empty() {
+            self.note = "클립보드에 물체가 없습니다. 물체를 고르고 Ctrl+C를 누르면 복사됩니다.".into();
+            return false;
+        }
+        // Beside what already stands there.
+        let place = |l: &Vec<u8>| -> Option<[f64; 3]> {
+            let v = data::fields(l).into_iter().rfind(|f| f.name == "pos")?.value;
+            let v: Vec<f64> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            v.try_into().ok()
+        };
+        let taken = |by: f64| lines.iter().filter_map(place).any(|p| {
+            w.ents.iter().any(|e| !e.dead && (0..3).all(|k| (real(e.p[POS + k]) - p[k] - if k == 0 { by } else { 0.0 }).abs() < 0.001))
+        });
+        let by = (0..100).map(f64::from).find(|n| !taken(*n)).unwrap_or(0.0);
+        let mut done = String::new();
+        for l in &mut lines {
+            if let Some((from, to)) = head(l, (0, l.len())).0 {
+                let name = show(&l[from..to]);
+                if w.named(name.as_bytes()) != 0 || done.contains(&format!("spawn {name} ")) {
+                    l.splice(from..to, self.free_name(w, &name, &done).into_bytes());
+                }
+            }
+            if let Some(p) = place(l).filter(|_| by > 0.0) {
+                *l = put(l, (0, l.len()), "pos", &triple(add(p, AXIS[0], by)));
+            }
+            done += if done.is_empty() { "" } else { "\n" };
+            done += &show(l);
+        }
+        let next = w.ents.last().map_or(0, |e| e.id) + 1;
+        let ok = self.insert(&done, next);
+        if ok {
+            self.also = (next + 1..next + lines.len() as i64).collect();
+        }
+        ok
+    }
+
+    // Down, or up, to the highest thing that carries and starts below the middle.
+    fn ground(&mut self, app: &mut App) -> bool {
+        self.note.clear();
+        let ids = self.ids();
+        let w = &mut app.engine.world;
+        let box_of = |p: &[i64]| {
+            let size = three(&p[SIZE..]);
+            (three(&p[POS..]), if p[SHAPE_P] >> 16 == 2 { [size[0] / 2.0; 3] } else { size.map(|s| s / 2.0) })
+        };
+        let mut was = Vec::new();
+        let chosen: Vec<usize> = ids.iter().filter_map(|id| usize::try_from(w.index(*id)).ok()).filter(|i| w.ents[*i].p[PARENT] == 0).collect();
+        for i in chosen {
+            let (at, half) = box_of(&w.ents[i].p);
+            let under = w.ents.iter().filter(|e| !e.dead && !ids.contains(&e.id) && e.p[BODY_P] != 0 && e.p[SENSOR] == 0).map(|e| box_of(&e.p));
+            let tops = under.filter(|(p, h)| [0, 2].iter().all(|k| (p[*k] - at[*k]).abs() < h[*k] + half[*k] - 0.001)).map(|(p, h)| p[1] + h[1]);
+            if let Some(top) = tops.filter(|t| *t <= at[1]).reduce(f64::max) {
+                was.push((i, w.ents[i].p.clone()));
+                w.ents[i].p[POS + 1] = fixed(top + half[1]);
+            }
+        }
+        if was.is_empty() {
+            self.note = "아래에 받쳐 줄 물체가 없습니다. 센서와 부딪히지 않는 물체는 빼고 찾습니다.".into();
+            return false;
+        }
+        rattle_engine::physics::follow(w);
+        let tool = std::mem::replace(&mut self.tool, Tool::Move);
+        self.pull = Some(Pull { axis: 1, start: 0.0, was, moved: true });
+        let ok = self.up(app);
+        self.tool = tool;
+        ok
     }
 
     // Another name for a thing, also where the file speaks of it, or other tags for all that are chosen.
@@ -1114,7 +1278,14 @@ impl Editor {
                     self.view = Some(v);
                 }
             }
-            Edit::Turn(dx, dy) => self.look(app, |v| v.turn(dx, dy)),
+            Edit::Turn(dx, dy) => self.look(app, |v| v.look_around(dx, dy)),
+            Edit::Orbit(dx, dy) => self.look(app, |v| v.turn(dx, dy)),
+            Edit::Fly(by) => self.look(app, |v| v.fly(by)),
+            Edit::All => {
+                let mut ids: Vec<i64> = app.engine.world.ents.iter().filter(|e| !e.dead).map(|e| e.id).collect();
+                self.selected = if ids.is_empty() { String::new() } else { format!("e{}", ids.remove(0)) };
+                self.also = ids;
+            }
             Edit::Zoom(steps) => self.look(app, |v| v.zoom(steps)),
             Edit::Slide(dx, dy) => {
                 let eye = self.eye(app, aspect);
@@ -1126,7 +1297,7 @@ impl Editor {
             Edit::Down(x, y) => self.down(app, aspect, x, y),
             Edit::Drag(x, y) => self.drag(app, aspect, x, y),
             Edit::Up => return self.up(app),
-            Edit::Undo | Edit::Redo | Edit::Goto(_) | Edit::CameraHere | Edit::Add(_) | Edit::Drop(..) | Edit::Parent(..) | Edit::Copy | Edit::Remove if self.playing => {
+            Edit::Undo | Edit::Redo | Edit::Goto(_) | Edit::CameraHere | Edit::Add(_) | Edit::Drop(..) | Edit::Parent(..) | Edit::Copy | Edit::Paste(_) | Edit::Ground | Edit::Remove if self.playing => {
                 self.note = "실행 중에는 파일을 바꾸지 않습니다. 편집으로 돌아가서 해 주세요.".into();
             }
             Edit::Undo | Edit::Redo | Edit::Goto(_) if self.unseen(app) => {
@@ -1237,7 +1408,26 @@ impl Editor {
                     return true;
                 }
             }
-            Edit::Set(name, value) => return self.set(app, &name, &value),
+            Edit::Scrub(name, value) => {
+                if self.scrub.as_ref().is_none_or(|s| s.0 != name) {
+                    self.read(app);
+                    let was = self.props(app).into_iter().find(|p| p.name == name).map(|p| p.value).unwrap_or_default();
+                    self.scrub = Some((name.clone(), was));
+                }
+                self.note.clear();
+                self.preview(app, &name, &value);
+            }
+            Edit::Set(name, value) => {
+                let done = self.set(app, &name, &value);
+                if let Some((n, was)) = self.scrub.take().filter(|_| !done && !self.playing) {
+                    let why = std::mem::take(&mut self.note);
+                    self.preview(app, &n, &was);
+                    self.note = why;
+                }
+                return done;
+            }
+            Edit::Paste(text) => return self.paste(app, &text),
+            Edit::Ground => return self.ground(app),
             Edit::Tool(t) => self.tool = t,
             Edit::Snap(on) => self.snap = on,
             Edit::GameCamera => self.view = None,
@@ -1618,13 +1808,14 @@ impl Editor {
         let title = rows.iter().find(|r| r.key == self.selected && !r.key.is_empty()).map(|r| r.label.clone()).unwrap_or_default();
         let title = if self.also.is_empty() { title } else { format!("{title} 외 {}개", self.also.len()) };
         let marked = if self.id() > 0 { self.ids().iter().map(|i| format!("e{i}")).collect() } else { vec![self.selected.clone()] };
-        let props = self.props(app);
         let first = Row { key: "0".into(), label: "처음".into(), depth: 0 };
         let past = [first].into_iter().chain(self.past.changes.iter().enumerate().map(|(i, c)| Row { key: (i + 1).to_string(), label: c.what.clone(), depth: 0 })).collect();
+        let text = self.text_of(w);
+        let props = self.props(app);
         let news = self.past.done.checked_sub(1).map_or(String::new(), |i| self.past.changes[i].news.clone());
         Scene {
             rows, marked, grid: !self.no_grid, marks: self.marks(), title, props, prefabs, assets: crate::assets::rows(app), selected: self.selected.clone(), playing: self.playing, undo: self.past.done > 0, redo: self.past.done < self.past.changes.len(),
-            past: if app.game.is_empty() { Vec::new() } else { past }, done: self.past.done, news,
+            past: if app.game.is_empty() { Vec::new() } else { past }, done: self.past.done, news, text,
             tool: self.tool, snap: self.snap, free: self.view.is_some() && !self.playing, note: self.note.clone(),
         }
     }
@@ -1839,7 +2030,7 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         assert!(b.text().contains("spawn b from ball pos=1.25,1,0\n"), "{}", b.text());
         // A frame has the box around it, and the picture's camera is the one of `view`.
         b.go(Edit::Focus);
-        b.go(Edit::Turn(0.1, 0.1));
+        b.go(Edit::Orbit(0.1, 0.1));
         b.go(Edit::Zoom(-1.0));
         let v = b.ed.view.unwrap();
         assert!((v.target[0] - 1.25).abs() < 0.001 && v.far > 2.5);
@@ -2122,6 +2313,84 @@ rule r on tick #ball { self.hp = @b.hp; }\n";
         assert!(b.go(Edit::Set("tex".into(), "t".into())), "{}", b.ed.note);
         assert_eq!(b.text(), "texture t 16 { color = u; }\nspawn a tex=t\nspawn b\n");
         assert!(!b.go(Edit::Set("tex".into(), "nothing".into())));
+    }
+
+    #[test]
+    fn copies_as_text() {
+        let mut b = Bench::new("clip");
+        b.go(Edit::Select("e2".into()));
+        b.go(Edit::Also("e3".into()));
+        let text = b.ed.scene(&mut b.app).text;
+        assert_eq!(text, "spawn b from ball pos=0,1,0\nspawn #x pos=3,1,0\n");
+        // Beside the old ones, under other names, and all chosen.
+        assert!(b.go(Edit::Paste(text.clone())) && b.text().contains("\nspawn b1 from ball pos=1,1,0\nspawn #x pos=4,1,0\n"), "{}", b.text());
+        assert!(b.ed.scene(&mut b.app).marked == ["e4", "e5"] && b.go(Edit::Paste(text.replace('\n', "\r\n"))));
+        assert!(b.text().contains("spawn b2 from ball pos=2,1,0\n"), "{}", b.text());
+        // Only things come in, whatever the text says.
+        assert!(b.go(Edit::Undo) && b.go(Edit::Undo) && b.text() == TEXT);
+        assert!(b.go(Edit::Paste("hello\nrule bad on tick { end(\"x\"); }\nspawn new pos=0,9,0 // mine\n".into())));
+        assert!(b.text().contains("spawn new pos=0,9,0\n") && !b.text().contains("bad"), "{}", b.text());
+        let now = b.text();
+        for bad in ["", "rule r on tick { }", "spawn from nothing", "spawn a pos=1,1,1,1", "spawn {"] {
+            assert!(!b.go(Edit::Paste(bad.into())) && b.text() == now && !b.ed.note.is_empty(), "{bad}: {}", b.ed.note);
+        }
+        b.go(Edit::All);
+        assert_eq!(b.ed.scene(&mut b.app).marked.len(), 4);
+    }
+
+    #[test]
+    fn stands_on_what_is_under_it() {
+        let mut b = Bench::new("ground");
+        b.go(Edit::Select("e2".into()));
+        b.go(Edit::Also("e3".into()));
+        assert!(b.go(Edit::Ground) && b.text().contains("b from ball pos=0,0.5,0\nspawn #x pos=3,0.5,0\n"), "{}", b.text());
+        assert!(!b.go(Edit::Ground), "they stand");
+        b.go(Edit::Select("e1".into()));
+        assert!(!b.go(Edit::Ground) && b.ed.note.contains("없습니다"));
+    }
+
+    #[test]
+    fn pulls_at_a_value() {
+        for (name, value, part, steps, want) in [
+            ("pos", "0,1.5,0", 1, 10.0, "0,2,0"), ("yaw", "0", 0, -45.0, "-45"), ("bounce", "0", 0, 50.0, "0.5"), ("hp", "3", 0, 2.4, "5"), ("speed", "1.25", 0, 1.0, "1.26"),
+        ] {
+            assert_eq!(scrubbed(name, value, part, steps).as_deref(), Some(want), "{name}");
+        }
+        assert!(scrubbed("name", "hero", 0, 1.0).is_none() && scrubbed("pos", "1,2,3", 3, 1.0).is_none());
+        let mut b = Bench::new("scrub");
+        b.go(Edit::Select("e3".into()));
+        b.go(Edit::Also("e2".into()));
+        // Seen at once, written only at the end, and one step back.
+        for y in ["1.5,0", "2,0", "3,0"] {
+            assert!(!b.go(Edit::Scrub("pos".into(), format!("0,{y}"))) && b.text() == TEXT);
+        }
+        assert_eq!(b.has("pos"), "0,3,0");
+        assert!(b.go(Edit::Set("pos".into(), "0,3,0".into())) && b.text().contains("ball pos=0,3,0\nspawn #x pos=3,3,0\n"), "{}", b.text());
+        assert!(b.go(Edit::Undo) && b.text() == TEXT);
+        // What the engine refuses goes back to what it was.
+        b.go(Edit::Select("e2".into()));
+        b.go(Edit::Scrub("bounce".into(), "0.5".into()));
+        assert!(!b.go(Edit::Set("bounce".into(), "x x".into())) && b.has("bounce") == "0" && !b.ed.note.is_empty());
+        b.go(Edit::Select("world".into()));
+        b.go(Edit::Scrub("fov".into(), "50".into()));
+        assert!(b.has("fov") == "50" && b.go(Edit::Set("fov".into(), "51".into())) && b.text().contains("fov=51"));
+    }
+
+    #[test]
+    fn flies_through_the_world() {
+        let mut b = Bench::new("fly");
+        let at = |b: &Bench| b.ed.view.unwrap().at();
+        b.go(Edit::Fly([1.0, 2.0, 3.0]));
+        assert!(near(at(&b), [1.0, 3.0, 7.0]), "{:?}", at(&b));
+        // The eye stays when it looks around, and goes when it goes around.
+        b.go(Edit::Turn(0.2, 0.1));
+        assert!(near(at(&b), [1.0, 3.0, 7.0]) && b.ed.view.unwrap().target[0] > 1.0);
+        b.go(Edit::Orbit(0.2, 0.1));
+        assert!(!near(at(&b), [1.0, 3.0, 7.0]) && b.text() == TEXT);
+    }
+
+    fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+        (0..3).all(|k| (a[k] - b[k]).abs() < 0.01)
     }
 
     #[test]

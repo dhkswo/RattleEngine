@@ -20,6 +20,8 @@ mod gpu;
 mod pack;
 mod play;
 #[cfg(windows)]
+mod pad;
+#[cfg(windows)]
 mod win;
 
 // In a PC with two graphics cards, Windows gives OpenGL the slow one unless the program's file exports these.

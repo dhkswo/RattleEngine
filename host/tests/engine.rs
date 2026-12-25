@@ -123,6 +123,21 @@ fn no_catching_on_seams() {
     good(&mut e, "expect @a.vel.x > 5.9 && @a.pos.x > 12.5\nexpect @b.vel.x > 5.8 && abs(@b.pos.y - 0.5) < 0.02");
 }
 
+// Everything overlaps in x here, so pairs are looked for along z.
+#[test]
+fn a_long_road() {
+    let mut e = Engine::new();
+    good(&mut e, "tags box\nspawn floor body=static pos=0,-0.5,0 size=10,1,2000");
+    for i in 0..400 {
+        good(&mut e, &format!("spawn #box body=dynamic size=1,1,1 pos={},{},{}", i % 2, 1 + i % 3, i * 2 - 400));
+    }
+    good(&mut e, "spawn wall body=static pos=0,1,500 size=10,2,1\nspawn fast #box body=dynamic pos=0,0.5,480 vel=0,0,200 friction=0\nstep 120");
+    good(&mut e, "expect count(#box) == 401\nexpect @fast.pos.z < 500");
+    for b in e.world.ents.iter().filter(|b| b.tags != 0) {
+        assert!((b.p[1] - 32768).abs() < 700, "{} at {}", b.id, b.p[1]);
+    }
+}
+
 #[test]
 fn fast_things_do_not_tunnel() {
     let mut e = Engine::new();
@@ -538,7 +553,7 @@ fn fuzz() {
         "shot a.png 16 9", "dump", "check", "help rule", "ray 0 9 0 0 -1 0", "eval 1073741824 * 1073741824 * -9, sqrt(1073741823), 1/0.00002", "world fov=5 ortho=4000", "raw tick 5", "raw spawn q id=900 mesh=9 shape=mesh", "raw next 1000", "raw contact 1 9", "raw due 9 respawn 77", "do @player.mesh = 4; @player.shape = mesh;", "get @player", "asset", "asset brick", "asset hero a.png", "asset walk", "do @guide.anim = wave; @guide.pace = -3;", "raw spawn z shape=model model=hero shown=walk back=wave mix=0.5 id=950", "get @player", "events 5", "rules"] {
         lines.push(l.to_string());
     }
-    let words: Vec<&str> = "0 1 -1 0.5 16000 -16000 1073741823 0.00001 99999999999 ( ) { } , ; = . * / % && @player @1 #hero $score self other box sphere mesh dynamic kinematic pos vel size mass bounce parent=@player ttl=1 shape=mesh rand( destroy( spawn( hero hat while if".split(' ').collect();
+    let words: Vec<&str> = "0 1 -1 0.5 16000 -16000 1073741823 0.00001 99999999999 ( ) { } , ; = . * / % && @player @1 #hero #new $score self other box sphere mesh dynamic kinematic pos vel size mass bounce parent=@player ttl=1 shape=mesh rand( destroy( spawn( hero hat while if".split(' ').collect();
     let mut dice = Dice(7);
     let mut e = Engine::new();
     let mut failed = 0;
@@ -568,12 +583,12 @@ fn fuzz() {
         if line.starts_with(b"step") {
             line = format!("step {}", dice.next(12)).into_bytes();
         }
-        let before = e.world.hash();
+        let before = (e.world.hash(), e.world.tags.len());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.run(&line)));
         let r = r.unwrap_or_else(|_| panic!("round {round}: {}", String::from_utf8_lossy(&line)));
         if !r.ok {
             failed += 1;
-            assert!(e.world.hash() == before, "{}", String::from_utf8_lossy(&line));
+            assert!((e.world.hash(), e.world.tags.len()) == before, "{}", String::from_utf8_lossy(&line));
         }
     }
     assert!(failed > 10000 && failed < 50000, "{failed}");

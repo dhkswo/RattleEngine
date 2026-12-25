@@ -55,6 +55,11 @@ fn main() {
     ok &= case("tick, courtyard game with 2 path searches", 1.0, 300, || run(&mut c, "step 1"));
     ok &= case("shot 320x180, courtyard, shadows on", 250.0, 5, || run(&mut c, "shot x.png 320 180"));
     ok &= case("look 80x24, courtyard", 10.0, 30, || run(&mut c, "look 80 24"));
+    let many: Vec<String> = (0..4000).map(|i| format!("spawn thing{i} body=static pos={},{},{}", i % 40, i / 1600, i / 40 % 40)).collect();
+    ok &= case("load 4000 things", 1000.0, 3, || {
+        let mut e = Engine::new();
+        many.iter().for_each(|line| run(&mut e, line));
+    });
     ok &= case("save + load, 1000 bodies", 10.0, 30, || {
         run(&mut b, "save s");
         run(&mut b, "load s");

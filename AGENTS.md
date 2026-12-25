@@ -103,6 +103,8 @@ spawn coin shape=sphere color=0xffc24a metal=1 rough=0.2       // mirrors what i
 spawn pond body=static size=20,1,20 color=0x304050 rough=0.05     // wet; a mirror is color=0xffffff metal=1 rough=0
 spawn lamp shape=sphere size=0.3,0.3,0.3 color=0xffc070 glow=1 light=7   // lights what is within 7 units, with shadows; also in a prefab
 do @floor.bump = 1;                                            // the texture's bright parts stand out; 0 = flat
+spawn sign size=3,1,0.1 color=0xff2080 glow=1                  // a large glowing thing lights what is near it a little, without light=
+world indirect=1                                               // the default: light bounces, a red wall tints the floor, a closed room is dark until you put a lamp in it
 world sky=0x1c2a52 horizon=0xb8674e fog=60 ambient=0.35        // dusk; half of a color is lost to the horizon's after 60 units
 ```
 

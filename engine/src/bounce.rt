@@ -1,0 +1,365 @@
+// Light that comes from other things. A grid of probes stands in what the camera sees. From each, rays look around: the sky
+// and its light where nothing is in the way, or else the light that a thing sends back. A point then takes the light that falls
+// on its side from the eight probes around it. So a room without a window is dark, and a red wall makes the floor beside it red.
+
+use alloc::vec::Vec;
+
+use crate::fixed::{self, abs, clamp, div, max, min, mul, ONE, V3};
+use crate::make::Bank;
+use crate::physics::sort_pairs;
+use crate::render::{self, Air, Item, Scene};
+use crate::schema::*;
+use crate::world::World;
+
+pub const MANY: [i64; 3] = [12, 6, 12]; // probes along x, y and z
+const MOST_THINGS: usize = 64; // that rays try, the ones that look largest
+const MOST_SIGNS: usize = 12;
+const RAYS: usize = 50;
+const PARTS: i64 = 8;
+const FREE: i64 = 1000 * ONE;
+
+// The light that falls on a side that looks along +x, -x, +y, -y, +z and -z, and how far it is to the next thing there.
+pub type Probe = [[i64; 4]; 6];
+
+pub struct Probes {
+    pub lo: V3, // where the first stands
+    pub cell: V3, // from one to the next
+    pub all: Vec<Probe>, // x first, then y, then z. One inside a thing has only zeros
+    pub turn: i64, // of `PARTS`: which probes are new
+}
+
+// The 26 neighbors of a cell in a cube, and 24 between them.
+fn directions() -> Vec<V3> {
+    let mut out = Vec::with_capacity(RAYS);
+    // The six axes come first: `look` keeps their distances.
+    let mut k = 0;
+    while k < 6 {
+        let mut d = [0, 0, 0];
+        d[k / 2] = if k % 2 == 0 { ONE } else { -ONE };
+        out.push(d);
+        k += 1;
+    }
+    let mut x = -2;
+    while x <= 2 {
+        let mut y = -2;
+        while y <= 2 {
+            let mut z = -2;
+            while z <= 2 {
+                let (a, b, c): (i64, i64, i64) = (abs(x), abs(y), abs(z));
+                let most = max(a, max(b, c));
+                let sum = a + b + c;
+                // (1,1,0), (1,1,1) and (2,1,0) in all their orders and signs.
+                if most == 1 && sum >= 2 || most == 2 && sum == 3 && a * b * c == 0 {
+                    out.push(fixed::normal([x * ONE, y * ONE, z * ONE]));
+                }
+                z += 1;
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+    out
+}
+
+// What the sky sends from a direction, so that a point with a free view gets what `surface` gave without probes.
+fn open(a: &Air, d: V3) -> V3 {
+    let mut v = [0, 0, 0];
+    let mut k = 0;
+    while k < 3 {
+        v[k] = max((a.from_sky[k] + a.from_ground[k]) / 2 + mul(a.from_sky[k] - a.from_ground[k], d[1]) * 3 / 4, 0);
+        k += 1;
+    }
+    v
+}
+
+// Along one axis: how far apart, and where the first stands.
+fn place(lo: i64, hi: i64, focus: i64, many: i64) -> (i64, i64) {
+    let mut cell = ONE / 2;
+    while cell < 4 * ONE && cell * (many - 1) < hi - lo {
+        cell *= 2;
+    }
+    let span = cell * (many - 1);
+    let first = if span >= hi - lo { (lo + hi - span) / 2 } else { clamp(focus - span / 2, lo, hi - span) };
+    // Whole cells, so that they stay where they are while the camera moves. A little beside the round numbers, where walls stand.
+    (first.div_euclid(cell) * cell + cell / 8, cell)
+}
+
+fn grid(w: &World, scene: &Scene) -> (V3, V3) {
+    let (mut lo, mut hi) = ([i64::MAX; 3], [i64::MIN; 3]);
+    let mut i = 0;
+    while i < scene.all.len() {
+        let it = &scene.all[i];
+        let mut k = 0;
+        while k < 3 && !it.glow {
+            let mut axis = [0, 0, 0];
+            axis[k] = ONE;
+            let r = render::extent(it, axis);
+            lo[k] = min(lo[k], it.center[k] - r);
+            hi[k] = max(hi[k], it.center[k] + r);
+            k += 1;
+        }
+        i += 1;
+    }
+    let c = &scene.camera;
+    let s = &w.settings;
+    let far = min(fixed::length(fixed::sub([s[LOOK], s[LOOK + 1], s[LOOK + 2]], c.at)), 16 * ONE);
+    let focus = fixed::along(c.at, c.forward, far);
+    let mut first = [0, 0, 0];
+    let mut cell = [ONE, ONE, ONE];
+    let mut k = 0;
+    while k < 3 {
+        if lo[k] <= hi[k] {
+            (first[k], cell[k]) = place(lo[k], hi[k], focus[k], MANY[k]);
+        }
+        k += 1;
+    }
+    (first, cell)
+}
+
+// For a film, `old` has the probes of the picture before: then only some look around anew, and go over into the new light bit by bit.
+pub fn probes(w: &World, bank: &Bank, scene: &Scene, old: &Option<Probes>) -> Probes {
+    let (lo, cell) = grid(w, scene);
+    let turn = match old {
+        Some(o) => (o.turn + 1) % PARTS,
+        None => 0,
+    };
+    let half = [cell[0] * (MANY[0] - 1) / 2, cell[1] * (MANY[1] - 1) / 2, cell[2] * (MANY[2] - 1) / 2];
+    let middle = [lo[0] + half[0], lo[1] + half[1], lo[2] + half[2]];
+    // The things that matter. What is small next to a cell sends back next to nothing.
+    let least = min(cell[0], cell[2]) / 4;
+    let mut order = Vec::new();
+    let mut i = 0;
+    while i < scene.all.len() {
+        let it = &scene.all[i];
+        // A lamp's own light is counted already.
+        if it.round > least && !(it.glow && is_lamp(&scene.air, it.id)) {
+            let v = fixed::sub(it.center, middle);
+            let out = [max(abs(v[0]) - half[0], 0), max(abs(v[1]) - half[1], 0), max(abs(v[2]) - half[2], 0)];
+            let far = max(fixed::length(out) - it.round, 0) + cell[0];
+            order.push([-div(it.round, far), i as i64]);
+        }
+        i += 1;
+    }
+    let order = sort_pairs(order);
+    let mut some = Vec::new();
+    i = 0;
+    while i < order.len() && i < MOST_THINGS {
+        some.push(order[i][1] as usize);
+        i += 1;
+    }
+    let ways = directions();
+    // What shines is asked for by itself: a sign is small, and rays that hit it here and miss it there would leave blots.
+    let mut signs = Vec::new();
+    i = 0;
+    while i < some.len() && signs.len() < MOST_SIGNS {
+        if scene.all[some[i]].glow {
+            signs.push(some[i]);
+        }
+        i += 1;
+    }
+    let mut all = Vec::with_capacity((MANY[0] * MANY[1] * MANY[2]) as usize);
+    let mut z = 0;
+    while z < MANY[2] {
+        let mut y = 0;
+        while y < MANY[1] {
+            let mut x = 0;
+            while x < MANY[0] {
+                let at = [lo[0] + cell[0] * x, lo[1] + cell[1] * y, lo[2] + cell[2] * z];
+                let was = match old {
+                    Some(o) => if o.cell == cell { o.standing(at) } else { None },
+                    None => None,
+                };
+                let rests = (x + y * 3 + z * 5) % PARTS != turn;
+                all.push(match was {
+                    Some(p) => if rests { p } else { mixed(p, look(w, bank, scene, &some, &signs, &ways, at)) },
+                    None => look(w, bank, scene, &some, &signs, &ways, at),
+                });
+                x += 1;
+            }
+            y += 1;
+        }
+        z += 1;
+    }
+    Probes { lo, cell, all, turn }
+}
+
+fn mixed(old: Probe, new: Probe) -> Probe {
+    // One that goes into a thing or comes out of it changes at once.
+    if old[0][3] == 0 && old[1][3] == 0 || new[0][3] == 0 && new[1][3] == 0 {
+        return new;
+    }
+    let mut out = new;
+    let mut k = 0;
+    while k < 6 {
+        let mut c = 0;
+        while c < 3 {
+            out[k][c] = (old[k][c] + new[k][c]) / 2;
+            c += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+fn is_lamp(a: &Air, id: i64) -> bool {
+    let mut i = 0;
+    while i < a.lamps.len() {
+        if a.lamps[i].id == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn look(w: &World, bank: &Bank, scene: &Scene, some: &[usize], signs: &[usize], ways: &[V3], at: V3) -> Probe {
+    let mut out = [[0i64; 4]; 6];
+    let mut k = 0;
+    while k < some.len() {
+        let it: &Item = &scene.all[some[k]];
+        if render::inside(it, at) {
+            return out;
+        }
+        k += 1;
+    }
+    let mut weights = [0i64; 6];
+    let mut i = 0;
+    while i < ways.len() {
+        let d = ways[i];
+        let hit = render::trace(w, bank, &scene.all, some, 0, at, d);
+        let light = if hit.item == 0 { open(&scene.air, d) } else if scene.all[hit.item - 1].glow && signs.contains(&(hit.item - 1)) { [0, 0, 0] } else { render::sent(w, bank, scene, hit, fixed::along(at, d, hit.t)) };
+        if i < 6 {
+            out[i][3] = if hit.item == 0 { FREE } else { min(hit.t, FREE) };
+        }
+        k = 0;
+        while k < 6 {
+            let facing = if k % 2 == 0 { d[k / 2] } else { -d[k / 2] };
+            if facing > 0 {
+                weights[k] += facing;
+                let mut c = 0;
+                while c < 3 {
+                    out[k][c] += mul(light[c], facing);
+                    c += 1;
+                }
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    k = 0;
+    while k < 6 {
+        let mut c = 0;
+        while c < 3 {
+            out[k][c] = div(out[k][c], weights[k]);
+            c += 1;
+        }
+        k += 1;
+    }
+    i = 0;
+    while i < signs.len() {
+        let it = &scene.all[signs[i]];
+        let to = fixed::sub(it.center, at);
+        let d = render::unit(to);
+        let hit = render::trace(w, bank, &scene.all, some, signs[i] + 1, at, d);
+        if hit.item == signs[i] + 1 {
+            // Its share of all that a side sees: how large it looks, over the square of how far it is.
+            let area = if it.shape == 2 {
+                mul(mul(it.half[0], it.half[0]), 205887)
+            } else {
+                4 * (mul(mul(it.half[1], it.half[2]), abs(fixed::dot(d, it.axes[0])))
+                    + mul(mul(it.half[0], it.half[2]), abs(fixed::dot(d, it.axes[1])))
+                    + mul(mul(it.half[0], it.half[1]), abs(fixed::dot(d, it.axes[2]))))
+            };
+            let far = fixed::length(to);
+            // A sign that lights a street is much brighter than a screen can show it.
+            let share = 4 * div(area, mul(mul(far, far), 205887) + area);
+            let light = render::sent(w, bank, scene, hit, fixed::along(at, d, hit.t));
+            k = 0;
+            while k < 6 {
+                let facing = mul(if k % 2 == 0 { d[k / 2] } else { -d[k / 2] }, share);
+                if facing > 0 {
+                    out[k] = [out[k][0] + mul(light[0], facing), out[k][1] + mul(light[1], facing), out[k][2] + mul(light[2], facing), out[k][3]];
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+impl Probes {
+    // The probe at a place, if one stands there.
+    fn standing(&self, at: V3) -> Option<Probe> {
+        let mut c = [0i64; 3];
+        let mut k = 0;
+        while k < 3 {
+            c[k] = (at[k] - self.lo[k]) / self.cell[k];
+            if at[k] < self.lo[k] || c[k] >= MANY[k] {
+                return None;
+            }
+            k += 1;
+        }
+        Some(self.all[((c[2] * MANY[1] + c[1]) * MANY[0] + c[0]) as usize])
+    }
+
+    // The light from around that falls on a point whose side looks along `n`. `plain` is what it is without probes.
+    pub fn over(&self, at: V3, n: V3, plain: V3) -> V3 {
+        let mut near = [0i64; 3]; // the probe before it on each axis
+        let mut part = [0i64; 3];
+        let mut out = 0; // how far it is outside of the grid, in cells
+        let mut k = 0;
+        while k < 3 {
+            let x = div(at[k] - self.lo[k], self.cell[k]);
+            let last = (MANY[k] - 1) * ONE;
+            out = max(out, max(-x, x - last));
+            let x = clamp(x, 0, last);
+            near[k] = min(x >> 16, MANY[k] - 2);
+            part[k] = x - near[k] * ONE;
+            k += 1;
+        }
+        if out >= 2 * ONE {
+            return plain;
+        }
+        let toward = [mul(n[0], n[0]), mul(n[1], n[1]), mul(n[2], n[2])];
+        // A point that no probe sees gets a little.
+        let mut sum = ONE / 100;
+        let mut light = [plain[0] / 600, plain[1] / 600, plain[2] / 600];
+        let mut i = 0;
+        while i < 8 {
+            let c = [near[0] + (i & 1), near[1] + (i >> 1 & 1), near[2] + (i >> 2)];
+            let p = &self.all[((c[2] * MANY[1] + c[1]) * MANY[0] + c[0]) as usize];
+            // Zeros mean that it is inside a thing.
+            let mut much = if p[0][3] == 0 && p[1][3] == 0 { 0 } else { ONE };
+            let mut ahead = 0;
+            k = 0;
+            while k < 3 && much > 0 {
+                much = mul(much, if c[k] == near[k] { ONE - part[k] } else { part[k] });
+                let gone = at[k] - self.lo[k] - c[k] * self.cell[k]; // from the probe to the point
+                ahead -= mul(gone, n[k]);
+                // Something stands between them, as far as the probe can tell.
+                let free = p[if gone >= 0 { k * 2 } else { k * 2 + 1 }][3];
+                if abs(gone) > free {
+                    much = mul(much, max(ONE - div(abs(gone) - free, self.cell[k] / 4), 0));
+                }
+                k += 1;
+            }
+            if ahead < 0 {
+                much /= 5;
+            }
+            if much > 0 {
+                k = 0;
+                while k < 3 {
+                    let side = &p[if n[k] >= 0 { k * 2 } else { k * 2 + 1 }];
+                    let share = mul(much, toward[k]);
+                    light = [light[0] + mul(side[0], share), light[1] + mul(side[1], share), light[2] + mul(side[2], share)];
+                    k += 1;
+                }
+                sum += much;
+            }
+            i += 1;
+        }
+        light = [div(light[0], sum), div(light[1], sum), div(light[2], sum)];
+        if out > 0 { render::between(light, plain, out / 2) } else { light }
+    }
+}

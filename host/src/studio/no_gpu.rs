@@ -1,6 +1,7 @@
 // Stands in for gpu.rs where there are no windows: only tests run there.
 use crate::play::Frame;
 use rattle_engine::engine::Engine;
+use rattle_engine::render::Scene;
 
 pub struct Gpu {
     pub name: String,
@@ -14,7 +15,7 @@ impl Gpu {
 
     pub fn answer(&self) {}
 
-    pub fn draw(&mut self, _: &Engine, _: usize, _: usize) -> Result<Frame, String> {
+    pub fn draw(&mut self, _: &Engine, _: &Scene, _: usize, _: usize) -> Result<Frame, String> {
         Err("not on this system".into())
     }
 }

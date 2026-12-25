@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use rattle_engine::bounce::Probes;
 use rattle_engine::engine::{Engine, aim};
 use rattle_engine::fixed::ONE;
 use rattle_engine::schema::{CAM, LOOK, PITCH, PLAYER, POS, RATE, ROLL, YAW};
@@ -166,12 +167,9 @@ pub const KEYS: [&str; 44] = [
 ];
 
 // Draws with all cores.
-pub fn draw(e: &mut Engine, width: usize, height: usize) -> Frame {
-    let eye = e.eye;
-    let old = aim(&mut e.world, &eye);
+fn by_cores(e: &Engine, scene: &render::Scene, width: usize, height: usize) -> Frame {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(height);
     let (world, bank) = (&e.world, &e.bank);
-    let scene = &render::scene(world, bank, width as i64, height as i64);
     // More strips than threads, since some rows are harder than others.
     let strips = threads * 4;
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -191,7 +189,6 @@ pub fn draw(e: &mut Engine, width: usize, height: usize) -> Frame {
             });
         }
     });
-    e.world.settings = old;
     let stride = (width * 3 + 3) & !3;
     let mut bgr = vec![0; stride * height];
     for (from, rgb) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
@@ -207,6 +204,7 @@ pub fn draw(e: &mut Engine, width: usize, height: usize) -> Frame {
 struct Painter {
     card: Option<Result<Gpu, String>>, // None before the first try
     drawn: bool, // once at least
+    light: Option<Probes>, // that bounced in the picture before
     settings: Settings,
 }
 
@@ -255,12 +253,21 @@ impl Painter {
         let _ = std::fs::remove_file(self.settings.folder.join(TRYING));
     }
 
-    fn draw(&mut self, shared: &Shared, e: &mut Engine, width: usize, height: usize) -> Frame {
+    // `goes`: the picture follows the one before in a running game.
+    fn draw(&mut self, shared: &Shared, e: &mut Engine, width: usize, height: usize, goes: bool) -> Frame {
+        let eye = e.eye;
+        let old = aim(&mut e.world, &eye);
+        let light = self.light.take().filter(|_| goes);
+        let mut scene = render::next_scene(&e.world, &e.bank, width as i64, height as i64, &light);
+        let frame = self.paint(shared, e, &scene, width, height);
+        self.light = scene.probes.take();
+        e.world.settings = old;
+        frame
+    }
+
+    fn paint(&mut self, shared: &Shared, e: &Engine, scene: &render::Scene, width: usize, height: usize) -> Frame {
         if let Some(Ok(card)) = &mut self.card {
-            let eye = e.eye;
-            let old = aim(&mut e.world, &eye);
-            let done = card.draw(e, width, height);
-            e.world.settings = old;
+            let done = card.draw(e, scene, width, height);
             if !std::mem::replace(&mut self.drawn, true) || done.is_err() {
                 self.settled();
             }
@@ -272,7 +279,7 @@ impl Painter {
                 }
             }
         }
-        draw(e, width, height)
+        by_cores(e, scene, width, height)
     }
 }
 
@@ -288,10 +295,18 @@ pub fn one_picture(game: &str, out: &str, w: &str, h: &str) {
         app.run(b"step 30");
         let (w, h) = (w.parse().map_err(|_| "width")?, h.parse().map_err(|_| "height")?);
         let mut gpu = Gpu::new()?;
-        let mut f = gpu.draw(&app.engine, w, h)?;
+        let e = &app.engine;
+        let mut light = None;
+        let mut next = || {
+            let mut scene = render::next_scene(&e.world, &e.bank, w as i64, h as i64, &light);
+            let f = gpu.draw(e, &scene, w, h);
+            light = scene.probes.take();
+            f
+        };
+        let mut f = next()?;
         let start = Instant::now();
         for _ in 0..10 {
-            f = gpu.draw(&app.engine, w, h)?;
+            f = next()?;
         }
         let ms = start.elapsed().as_secs_f64() * 100.0;
         let stride = (w * 3 + 3) & !3;
@@ -401,7 +416,7 @@ struct Game {
 pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
     let mut g = Game { shared, running: false, debug: true, packed: None, held: Vec::new(), map: Vec::new(), due: Instant::now(), lines: 180, before: Before::default(), editor: Editor::default(), ticked: Duration::ZERO, wrote: false, quiet: false, sounded: 0 };
     let (mut frames, mut second, mut fps) = (0, Instant::now(), 0);
-    let mut painter = Painter { card: None, drawn: false, settings: Settings::new() };
+    let mut painter = Painter { card: None, drawn: false, light: None, settings: Settings::new() };
     let mut carded = false;
     let mut drawn = (u64::MAX, (0, 0), 0, g.editor.looks());
     let mut rough = false; // the last picture was drawn quickly, and wants a better one once nothing moves
@@ -468,7 +483,7 @@ pub fn run(shared: Arc<Shared>, notify: impl Fn()) {
                 }
                 None => aim(&mut e.world, &eye),
             };
-            let mut frame = painter.draw(&shared, e, (height * size.0 / size.1).max(1), height);
+            let mut frame = painter.draw(&shared, e, (height * size.0 / size.1).max(1), height, goes);
             if g.debug {
                 g.editor.paint(&e.world, &old, &mut frame);
             }
@@ -833,10 +848,10 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let shared = Shared::new(App::new());
         shared.use_gpu.store(true, Ordering::Relaxed);
-        let mut p = Painter { card: None, drawn: false, settings: Settings { folder: folder.clone() } };
+        let mut p = Painter { card: None, drawn: false, light: None, settings: Settings { folder: folder.clone() } };
         assert!(!p.by_card(&shared) && lock(&shared.drawer).starts_with("CPU ("));
         assert!(!folder.join(TRYING).exists(), "no card is no crash");
-        assert_eq!(p.draw(&shared, &mut app.engine, 16, 9).bgr.len(), 48 * 9);
+        assert_eq!(p.draw(&shared, &mut app.engine, 16, 9, false).bgr.len(), 48 * 9);
         // The file that a crash leaves behind keeps the card off until it is turned off and on.
         std::fs::write(folder.join(TRYING), "").unwrap();
         p.card = None;
@@ -850,7 +865,7 @@ mod tests {
     fn strips_make_the_same_picture() {
         let mut app = App::new();
         app.load_game("../games/courtyard.rw", &mut Vec::new());
-        let f = draw(&mut app.engine, 81, 45);
+        let f = by_cores(&app.engine, &render::scene(&app.engine.world, &app.engine.bank, 81, 45), 81, 45);
         let (world, bank) = (&app.engine.world, &app.engine.bank);
         let rgb = render::rows(world, bank, &render::scene(world, bank, 81, 45), 0, 45);
         for (i, p) in rgb.chunks_exact(3).enumerate() {

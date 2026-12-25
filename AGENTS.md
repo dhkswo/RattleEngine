@@ -99,7 +99,8 @@ rule band on start { music(theme, 0.5); }                                      /
 How things look in the light (`games/lantern.rw`):
 
 ```
-spawn coin shape=sphere color=0xffc24a metal=1 rough=0.2       // mirrors the sky; rough=1 is dull
+spawn coin shape=sphere color=0xffc24a metal=1 rough=0.2       // mirrors what is around it and the sky; rough=1 is dull
+spawn pond body=static size=20,1,20 color=0x304050 rough=0.05     // wet; a mirror is color=0xffffff metal=1 rough=0
 spawn lamp shape=sphere size=0.3,0.3,0.3 color=0xffc070 glow=1 light=7   // lights what is within 7 units, with shadows; also in a prefab
 do @floor.bump = 1;                                            // the texture's bright parts stand out; 0 = flat
 world sky=0x1c2a52 horizon=0xb8674e fog=60 ambient=0.35        // dusk; half of a color is lost to the horizon's after 60 units

@@ -776,6 +776,7 @@ pub struct Scene {
     sides: Vec<Vec<usize>>, // for each lamp, the items that may keep its light from something; none without shadows
     puffs: Vec<Puff>, // the farthest first
     haze: Board,
+    mirrors: Mirrors,
 }
 
 pub fn scene(w: &World, bank: &Bank, width: i64, height: i64) -> Scene {
@@ -808,7 +809,8 @@ pub fn sorted(w: &World, bank: &Bank, width: i64, height: i64, sort: bool) -> Sc
     }
     let haze = board(&spans, width / PATCH + 1, height / PATCH + 1);
     let sides = if s[SHADOWS] == 0 { Vec::new() } else { beside(&all, &air.lamps) };
-    Scene { all, camera, width, height, tiles, shade, sun, wide, air, sides, puffs, haze }
+    let mirrors = mirrors(&all, camera.at);
+    Scene { all, camera, width, height, tiles, shade, sun, wide, air, sides, puffs, haze, mirrors }
 }
 
 // What the pixel before met and what shaded it, each plus 1, or 0.
@@ -884,7 +886,15 @@ fn solid(w: &World, bank: &Bank, scene: &Scene, some: &[usize], before: &mut Bef
         }
         i += 1;
     }
-    let v = surface(it, &scene.air, own, at, n, d, scene.sun, lit, hidden);
+    let back = fixed::along(d, n, 2 * clamp(-fixed::dot(n, d), 0, ONE));
+    let mut seen = sky(&scene.air, back, false);
+    let mirror = scene.mirrors.of[hit.item - 1];
+    if mirror > 0 {
+        let other = mirrored(w, bank, scene, &scene.mirrors.seen[mirror - 1], fixed::along(at, hit.n, 655), back, hit.t, it.rough);
+        // What is less smooth shows less of it, instead of a blur.
+        seen = between(seen, other, min((DULL - it.rough) * 4, ONE));
+    }
+    let v = surface(it, &scene.air, own, at, n, d, scene.sun, lit, hidden, seen);
     (shown(if fog == 0 { curve(v) } else { hazy(&scene.air, curve(v), hit.t, fog) }), hit.t)
 }
 
@@ -992,6 +1002,102 @@ fn behind(w: &World, bank: &Bank, scene: &Scene, lamp: usize, at: V3, n: V3) -> 
         k += 1;
     }
     false
+}
+
+// ---- what a smooth thing mirrors ----
+
+const MOST_MIRRORS: usize = 32; // in a picture, the nearest; the others mirror only the sky
+const MOST_MIRRORED: usize = 48; // things in each
+const DULL: i64 = ONE * 6 / 10; // as rough as this, a thing mirrors no other
+
+pub struct Mirrors {
+    pub of: Vec<usize>, // for each item, its place in `seen` plus 1, or 0
+    pub seen: Vec<Vec<usize>>, // the items that look largest from there
+}
+
+pub fn mirrors(all: &Vec<Item>, eye: V3) -> Mirrors {
+    let mut order = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].rough < DULL && !all[i].glow {
+            order.push([gap(&all[i], eye), i as i64]);
+        }
+        i += 1;
+    }
+    let mut order = sort_pairs(order);
+    order.truncate(MOST_MIRRORS);
+    let mut out = Mirrors { of: zeros(all.len()), seen: Vec::new() };
+    i = 0;
+    while i < order.len() {
+        let me = order[i][1] as usize;
+        let mut sizes = Vec::with_capacity(all.len());
+        let mut k = 0;
+        while k < all.len() {
+            if k != me {
+                let far = max(gap(&all[me], all[k].center) - all[k].round, 0) + ONE / 4;
+                sizes.push([-div(all[k].round, far), k as i64]);
+            }
+            k += 1;
+        }
+        let sizes = sort_pairs(sizes);
+        let mut some = Vec::new();
+        k = 0;
+        while k < sizes.len() && k < MOST_MIRRORED {
+            some.push(sizes[k][1] as usize);
+            k += 1;
+        }
+        out.seen.push(some);
+        out.of[me] = i + 1;
+        i += 1;
+    }
+    out
+}
+
+// How far a point is from the item's box.
+fn gap(it: &Item, at: V3) -> i64 {
+    let v = into_local(it, fixed::sub(at, it.center));
+    fixed::length([max(abs(v[0]) - it.half[0], 0), max(abs(v[1]) - it.half[1], 0), max(abs(v[2]) - it.half[2], 0)])
+}
+
+// What a mirror shows in a direction, matt and without mirrors of its own. `t` is how far the mirror is from the eye.
+fn mirrored(w: &World, bank: &Bank, scene: &Scene, some: &[usize], o: V3, d: V3, t: i64, rough: i64) -> V3 {
+    let a = &scene.air;
+    let hit = trace(w, bank, &scene.all, some, 0, o, d);
+    if hit.item == 0 {
+        return sky(a, d, false);
+    }
+    let it = &scene.all[hit.item - 1];
+    let at = fixed::along(o, d, hit.t);
+    let mut base = it.color;
+    if it.skin > 0 {
+        let far = if scene.camera.ortho { scene.wide } else { mul(scene.wide, t + hit.t) };
+        let (u, v, du) = unwrap_at(it, into_local(it, fixed::sub(at, it.center)), into_local(it, hit.n));
+        let p = bank.textures[it.skin - 1].soft(u, v, div(far + mul(hit.t, rough) / 2, du));
+        base = [base[0] * p[0] as i64 / 255, base[1] * p[1] as i64 / 255, base[2] * p[2] as i64 / 255];
+    }
+    let mut v = [linear(base[0]), linear(base[1]), linear(base[2])];
+    if !it.glow {
+        let mut light = between(a.from_ground, a.from_sky, (hit.n[1] + ONE) / 2);
+        let above = fixed::along(at, hit.n, 655);
+        let facing = fixed::dot(hit.n, scene.sun);
+        if facing > 0 && (w.settings[SHADOWS] == 0 || !shaded(w, bank, &scene.all, scene.shade.over(above), &mut 0, above, scene.sun)) {
+            light = fixed::along(light, a.sunshine, facing);
+        }
+        let mut i = 0;
+        while i < a.lamps.len() {
+            let lamp = &a.lamps[i];
+            let to = fixed::sub(lamp.at, at);
+            if within(to, lamp.reach) && fixed::dot(to, hit.n) > 0 && (scene.sides.len() == 0 || !behind(w, bank, scene, i, at, hit.n)) {
+                let x = div(fixed::length(to), lamp.reach);
+                let left = ONE - mul(x, x);
+                light = fixed::along(light, lamp.color, mul(mul(left, left) * 3 / 2, fixed::dot(hit.n, fixed::normal(to))));
+            }
+            i += 1;
+        }
+        v = times(v, light);
+    }
+    let fog = w.settings[FOG];
+    if fog > 0 { hazy(a, v, hit.t, fog) } else { v }
 }
 
 // The puffs as they look from here, the farthest first: lit all over alike, fogged, and fading before they fill the view.
@@ -1105,14 +1211,18 @@ fn shine(it: &Item, own: V3, f0: V3, n: V3, d: V3, from: V3) -> V3 {
     let half = fixed::normal(fixed::sub(from, d));
     let rough = max(it.rough, ONE / 8);
     let r2 = mul(rough, rough);
-    let p = max(div(2 * ONE, mul(r2, r2)) - 2 * ONE, ONE / 4);
-    let spot = mul(peak(clamp(fixed::dot(n, half), 0, ONE), p), (p + 8 * ONE) / 8);
+    // As GGX has it: a small spot for what is smooth, and no wide veil around it. By the sine, with 32 bits after the point,
+    // since the cosine hardly changes near 1.
+    let k = r2 * r2;
+    let c = fixed::cross(n, half);
+    let left = (k << 16) / (k + c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+    let spot = if fixed::dot(n, half) <= 0 { 0 } else { mul(mul(left, left), (ONE << 32) / (4 * k) + ONE * 3 / 4) };
     let dull = ONE - it.metal;
     let one = |k: usize| mul(mul(own[k], dull) + mul(f0[k], spot), facing);
     [one(0), one(1), one(2)]
 }
 
-fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool, hidden: i64) -> V3 {
+fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool, hidden: i64, back: V3) -> V3 {
     let f0 = between([ONE / 25, ONE / 25, ONE / 25], own, it.metal);
     // From everywhere: the sky and the ground.
     let up = (n[1] + ONE) / 2;
@@ -1128,8 +1238,7 @@ fn surface(it: &Item, a: &Air, own: V3, at: V3, n: V3, d: V3, sun: V3, lit: bool
     let clear = mul(smooth, smooth);
     let much = clear + mul(it.metal, (ONE - clear) / 2);
     if much > 655 {
-        let back = fixed::along(d, n, 2 * toward);
-        let seen = between(between(a.low, a.top, up), sky(a, back, false), smooth);
+        let seen = between(between(a.low, a.top, up), back, smooth);
         let rim = mul(mul(mul(e2, e2), edge), smooth);
         let mut k = 0;
         while k < 3 {

@@ -677,7 +677,7 @@ fn sorted_pictures_show_the_same() {
         let big = if round % 4 == 0 { 60 } else { 4 };
         let space = if round % 5 == 0 { 2 } else { 12 };
         for i in 0..1 + round % 30 {
-            let shape = ["shape=box", "shape=sphere", "shape=box tex=net", "shape=model model=man", "shape=box glow=1", "shape=mesh mesh=gem", "shape=sphere light=6 metal=1"][n(0, 7) as usize];
+            let shape = ["shape=box", "shape=sphere", "shape=box tex=net", "shape=model model=man", "shape=box glow=1", "shape=mesh mesh=gem", "shape=sphere light=6 metal=1", "metal=1 rough=0", "shape=sphere rough=0.3"][n(0, 9) as usize];
             let turn = if i % 2 == 0 { format!("yaw={} pitch={} roll={}", n(-180, 180), n(-90, 90), n(-180, 180)) } else { String::new() };
             good(&mut e, &format!("spawn {shape} {turn} size={},{},{} pos={},{},{} color=0x{:06x}", n(0, big) + 0.02, n(0, 4) + 0.02, n(0, big) + 0.02, n(-space, space), n(-space, space), n(-space, space), i * 7919 + 0x404040));
         }
@@ -711,6 +711,29 @@ fn sorted_pictures_show_the_same() {
         }
     }
     assert!(hits > 8000, "{hits}");
+}
+
+#[test]
+fn mirrors_show_what_is_around() {
+    let mut e = Engine::new();
+    good(&mut e, "world shadows=0 cam=0,0,5 look=0,0,0 sky=0x000000\nspawn m size=4,4,0.2 color=0xffffff metal=1 rough=0");
+    let bare = middle(&e);
+    assert!(bare.iter().all(|c| *c < 60), "{bare:?}");
+    // Behind the camera, so only the mirror can show it.
+    for thing in ["shape=box size=3,3,1 glow=1", "shape=sphere size=3,3,3", "shape=mesh size=3,3,3", "tex=red color=0xffffff size=3,3,1"] {
+        good(&mut e, &format!("texture red 16 {{ color = 0xff0000; }}\nspawn b {thing} pos=0,0,9 {}", if thing.contains("tex") { "" } else { "color=0xff0000" }));
+        let red = middle(&e);
+        assert!(red[0] > 70 && red[1] < 30, "{thing}: {red:?}");
+        good(&mut e, "do @m.rough = 0.7;");
+        let dull = middle(&e);
+        assert!(dull[0].abs_diff(dull[1]) < 10, "{dull:?}");
+        good(&mut e, "do @m.rough = 0; destroy(@b);\nstep 1");
+        assert_eq!(middle(&e), bare);
+    }
+    // The nearer of two hides the other.
+    good(&mut e, "spawn c glow=1 pos=0,0,7 color=0x00ff00\nspawn d glow=1 pos=0,0,9 size=3,3,1 color=0xff0000");
+    let p = middle(&e);
+    assert!(p[1] > 200 && p[0] < 60, "{p:?}");
 }
 
 #[test]
